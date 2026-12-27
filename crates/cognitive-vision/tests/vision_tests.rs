@@ -15,7 +15,8 @@ use tempfile::TempDir;
 
 use cognitive_vision::{
     ConsiderVisionEncoder, FoveaConfig, FoveatedDualStreamPreprocessor, TemporalDeltaPatchCache,
-    VisionEncoderConfig, extract_chw_patches, load_vision_safetensors, save_vision_safetensors,
+    VisionEncoderConfig, compute_laplacian_sharpness, compute_psnr_db, extract_chw_patches,
+    extract_native_crop_chw, load_vision_safetensors, resample_chw_to_wh, save_vision_safetensors,
     vision_training_loss,
 };
 
@@ -29,6 +30,7 @@ fn foveated_preprocessor_locks_onto_moving_screen_region() {
         stream_size: 32,
         fovea_crop_ratio: 0.35,
         motion_pixel_threshold: 0.05,
+        ..FoveaConfig::default()
     })
     .unwrap();
 
@@ -175,6 +177,230 @@ fn vision_encoder_trains_converges_and_roundtrips_safetensors_on_cpu() {
     bytes[last] ^= 0xFF;
     fs::write(&st_path, bytes).unwrap();
     assert!(load_vision_safetensors::<CpuBackend>(tmp.path(), &device).is_err());
+}
+
+/// Renders a realistic `1920x1080` dark-theme IDE/terminal screen with:
+/// - 1 px crisp vertical & horizontal UI divider lines across the whole screen
+/// - 14 px high-contrast code glyph strokes (1–2 px stroke width) in the central editor pane
+///
+/// Benchmarks Legacy `128x128` bilinear ratio-crop vs `128/256/384` true `1:1` Fovea +
+/// Area-Average (Box) Global + Unsharp Mask.
+#[test]
+fn sharpness_benchmark_1080p_legacy_bilinear_vs_hd_uhd_1to1() {
+    use std::time::Instant;
+
+    let (w, h) = (1920_usize, 1080_usize);
+    let mut rgb = vec![0_u8; w * h * 3];
+
+    // 1) Dark IDE background (#0D1117)
+    for px in rgb.as_chunks_mut::<3>().0 {
+        px[0] = 13;
+        px[1] = 17;
+        px[2] = 23;
+    }
+
+    // 2) Crisp 1 px vertical & horizontal UI divider gridlines (every 120 px X, every 90 px Y)
+    let v_lines: Vec<usize> = (120..w).step_by(120).collect();
+    let h_lines: Vec<usize> = (90..h).step_by(90).collect();
+    for &vx in &v_lines {
+        for y in 0..h {
+            let p = (y * w + vx) * 3;
+            rgb[p] = 220;
+            rgb[p + 1] = 228;
+            rgb[p + 2] = 236;
+        }
+    }
+    for &hy in &h_lines {
+        for x in 0..w {
+            let p = (hy * w + x) * 3;
+            rgb[p] = 220;
+            rgb[p + 1] = 228;
+            rgb[p + 2] = 236;
+        }
+    }
+
+    // 3) Crisp 14 px high-contrast code glyph strokes (1–2 px stems/bars) in center editor pane
+    //    (covers both 256x256 and 384x384 crops around [0.5, 0.5] = (960, 540))
+    let glyph_patterns: [[u8; 7]; 4] = [
+        [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111], // 'E'
+        [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001], // 'N'
+        [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110], // 'C'
+        [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001], // 'R'
+    ];
+    let palette: [[u8; 3]; 4] = [
+        [235, 240, 245], // light code fg
+        [121, 192, 255], // syntax blue
+        [255, 123, 114], // syntax coral
+        [210, 168, 255], // syntax purple
+    ];
+    for row in 0..22 {
+        let base_y = 330 + row * 19;
+        for col in 0..38 {
+            let base_x = 730 + col * 12;
+            let pat = &glyph_patterns[(row + col) % glyph_patterns.len()];
+            let color = palette[(row * 3 + col) % palette.len()];
+            for (gy, &bits) in pat.iter().enumerate() {
+                for gx in 0..5 {
+                    if (bits >> (4 - gx)) & 1 == 1 {
+                        // 1 px horizontal x 2 px vertical crisp 14 px IDE font stroke
+                        for dy in 0..2 {
+                            let px = base_x + gx * 2;
+                            let py = base_y + gy * 2 + dy;
+                            if px < w && py < h {
+                                let off = (py * w + px) * 3;
+                                rgb[off] = color[0];
+                                rgb[off + 1] = color[1];
+                                rgb[off + 2] = color[2];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let measure_line_survival = |global_chw: &[f32], s: usize| -> f32 {
+        let plane = s * s;
+        // Count how many vertical 1 px lines remain visible as local luminance peaks in Global
+        let bg_luma = (0.299 * 13.0 + 0.587 * 17.0 + 0.114 * 23.0) / 127.5 - 1.0;
+        let mut survived = 0_usize;
+        for &vx in &v_lines {
+            let gx = ((vx as f32 / w as f32) * (s as f32)).floor() as usize;
+            let gx = gx.min(s - 1);
+            // Sample top margin row y=10..80 (pure gridlines, no text clutter)
+            let gy = ((30.0_f32 / h as f32) * (s as f32)).floor() as usize;
+            let mut max_delta = 0.0_f32;
+            for dx in gx.saturating_sub(1)..=(gx + 1).min(s - 1) {
+                let idx = gy * s + dx;
+                let luma = 0.299 * global_chw[idx]
+                    + 0.587 * global_chw[plane + idx]
+                    + 0.114 * global_chw[2 * plane + idx];
+                max_delta = max_delta.max(luma - bg_luma);
+            }
+            if max_delta > 0.05 {
+                survived += 1;
+            }
+        }
+        100.0 * (survived as f32) / (v_lines.len().max(1) as f32)
+    };
+
+    let cases: [(&str, FoveaConfig); 4] = [
+        (
+            "Legacy 128 (ratio=0.35, bilinear)",
+            FoveaConfig {
+                stream_size: 128,
+                fovea_crop_ratio: 0.35,
+                motion_pixel_threshold: 0.06,
+                native_1to1: false,
+                area_downsample_global: false,
+                unsharp_amount: 0.0,
+            },
+        ),
+        (
+            "New 128 (1:1 Fovea + AreaBox)",
+            FoveaConfig {
+                stream_size: 128,
+                ..FoveaConfig::default()
+            },
+        ),
+        (
+            "HD 256 (1:1 Fovea + AreaBox)",
+            FoveaConfig {
+                stream_size: 256,
+                ..FoveaConfig::default()
+            },
+        ),
+        (
+            "UHD 384 (1:1 Fovea + AreaBox)",
+            FoveaConfig {
+                stream_size: 384,
+                ..FoveaConfig::default()
+            },
+        ),
+    ];
+
+    println!("\n=== 1920x1080 IDE/Code Sharpness & Anti-Aliasing Benchmark ===");
+    println!(
+        "{:<34} | {:>11} | {:>10} | {:>9} | {:>10} | {:>8}",
+        "Config", "Fovea Box", "Fovea PSNR", "Fovea Lap", "1px Line%", "Prep(ms)"
+    );
+
+    let mut legacy_fovea_psnr = 0.0_f32;
+    let mut legacy_fovea_lap = 0.0_f32;
+    let mut legacy_line_pct = 0.0_f32;
+    let mut hd_fovea_psnr = 0.0_f32;
+    let mut hd_fovea_lap = 0.0_f32;
+    let mut hd_line_pct = 0.0_f32;
+    let mut uhd_fovea_psnr = 0.0_f32;
+    let mut uhd_line_pct = 0.0_f32;
+
+    for (idx, (label, cfg)) in cases.into_iter().enumerate() {
+        let mut pre = FoveatedDualStreamPreprocessor::new(cfg.clone()).unwrap();
+        let t0 = Instant::now();
+        let out = pre.process_rgb(w, h, &rgb, Some([0.5, 0.5])).unwrap();
+        let prep_ms = t0.elapsed().as_secs_f32() * 1000.0;
+
+        let [x0, y0, cw, ch] = out.fovea_box;
+        let gt_crop = extract_native_crop_chw(
+            &rgb,
+            w,
+            3,
+            false,
+            x0 as usize,
+            y0 as usize,
+            cw as usize,
+            ch as usize,
+        );
+        let recon_crop = resample_chw_to_wh(&out.fovea_chw, cfg.stream_size, cw as usize, ch as usize);
+        let fov_psnr = compute_psnr_db(&gt_crop, &recon_crop);
+        let fov_lap = compute_laplacian_sharpness(&out.fovea_chw, cfg.stream_size);
+        let line_pct = measure_line_survival(&out.global_chw, cfg.stream_size);
+
+        let psnr_str = if fov_psnr.is_infinite() {
+            "INF (1:1)".to_string()
+        } else {
+            format!("{fov_psnr:6.2} dB")
+        };
+        println!(
+            "{label:<34} | {:>4}x{:<4}   | {:>10} | {:>9.4} | {:>9.1}% | {:>7.2}",
+            cw, ch, psnr_str, fov_lap, line_pct, prep_ms
+        );
+
+        match idx {
+            0 => {
+                legacy_fovea_psnr = fov_psnr;
+                legacy_fovea_lap = fov_lap;
+                legacy_line_pct = line_pct;
+            }
+            2 => {
+                hd_fovea_psnr = fov_psnr;
+                hd_fovea_lap = fov_lap;
+                hd_line_pct = line_pct;
+            }
+            3 => {
+                uhd_fovea_psnr = fov_psnr;
+                uhd_line_pct = line_pct;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(
+        legacy_fovea_psnr < 18.0,
+        "expected legacy 378x378->128x128 downsampled text to lose severe fidelity, got {legacy_fovea_psnr:.2} dB"
+    );
+    assert!(
+        hd_fovea_psnr.is_infinite() && uhd_fovea_psnr.is_infinite(),
+        "1:1 Fovea HD & UHD MUST achieve exact INF dB pixel fidelity!"
+    );
+    assert!(
+        hd_fovea_lap > legacy_fovea_lap * 1.15,
+        "1:1 HD Fovea Laplacian sharpness ({hd_fovea_lap:.4}) should clearly exceed legacy ({legacy_fovea_lap:.4})"
+    );
+    assert!(
+        hd_line_pct >= 99.0 && uhd_line_pct >= 99.0 && legacy_line_pct < 25.0,
+        "Area-Box Global must preserve ~100% of 1px UI lines while bilinear aliases them away (HD={hd_line_pct:.1}%, UHD={uhd_line_pct:.1}%, legacy={legacy_line_pct:.1}%)"
+    );
 }
 
 /// Verifies `ConsiderVisionEncoder` trains cleanly with zero NaN on real GPU (`burn/wgpu` Vulkan).

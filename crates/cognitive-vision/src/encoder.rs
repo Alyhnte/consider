@@ -19,6 +19,7 @@ use burn::module::{Module, Param};
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
 use burn::tensor::activation::{sigmoid, silu, softmax};
+use cognitive_core::CoreError;
 use serde::{Deserialize, Serialize};
 
 /// Hyperparameter configuration for `ConsiderVisionEncoder`.
@@ -82,6 +83,71 @@ impl VisionEncoderConfig {
             ffn_dim: 1024,
             out_dim,
         }
+    }
+
+    /// 1080p/1440p HD GUI & Code-Reading preset (`256x256` Area-Box Global + true `1:1` `256x256`
+    /// Fovea, `patch=16` -> `16x16=256` patches -> 2×2 PixelUnshuffle -> `64` merged tokens/stream
+    /// = `128` joint tokens). Gives **4× higher pixel area** than `128x128` at the same token count!
+    #[must_use]
+    pub fn consider_vision_hd(out_dim: usize) -> Self {
+        Self {
+            stream_size: 256,
+            patch_size: 16,
+            embed_dim: 256,
+            num_layers: 4,
+            num_heads: 8,
+            ffn_dim: 640,
+            out_dim,
+        }
+    }
+
+    /// 1440p/4K Ultra-Sharp UHD GUI preset (`384x384` Area-Box Global + true `1:1` `384x384`
+    /// Fovea, `patch=16` -> `24x24=576` patches -> 2×2 PixelUnshuffle -> `144` merged tokens/stream
+    /// = `288` joint tokens). Captures ~35% of 1080p height at exact `1:1` zero-blur fidelity.
+    #[must_use]
+    pub fn consider_vision_uhd(out_dim: usize) -> Self {
+        Self {
+            stream_size: 384,
+            patch_size: 16,
+            embed_dim: 384,
+            num_layers: 6,
+            num_heads: 8,
+            ffn_dim: 1024,
+            out_dim,
+        }
+    }
+
+    /// Validates spatial divisibility & 2D-RoPE head alignment constraints.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.patch_size == 0 || self.stream_size < self.patch_size * 2 {
+            return Err(CoreError::InvalidConfig(
+                "VisionEncoderConfig::stream_size must be >= 2 * patch_size".into(),
+            ));
+        }
+        if !self.stream_size.is_multiple_of(self.patch_size * 2) {
+            return Err(CoreError::InvalidConfig(format!(
+                "VisionEncoderConfig::stream_size ({}) must be divisible by 2 * patch_size ({})",
+                self.stream_size,
+                self.patch_size * 2
+            )));
+        }
+        if self.num_heads == 0 || !self.embed_dim.is_multiple_of(self.num_heads) {
+            return Err(CoreError::InvalidConfig(
+                "VisionEncoderConfig::embed_dim must be divisible by num_heads".into(),
+            ));
+        }
+        let head_dim = self.embed_dim / self.num_heads;
+        if !head_dim.is_multiple_of(4) {
+            return Err(CoreError::InvalidConfig(format!(
+                "VisionEncoderConfig head_dim ({head_dim}) must be divisible by 4 for 2D-RoPE"
+            )));
+        }
+        if self.out_dim == 0 || self.ffn_dim == 0 {
+            return Err(CoreError::InvalidConfig(
+                "VisionEncoderConfig out_dim and ffn_dim must be > 0".into(),
+            ));
+        }
+        Ok(())
     }
 
     #[must_use]

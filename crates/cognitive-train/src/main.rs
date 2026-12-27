@@ -84,7 +84,7 @@ fn print_usage() {
          SUBCOMMANDS:\n\
          \x20 train-tokenizer --data <path> --out <tokenizer.json> [--vocab-size 32768] [--min-freq 2]\n\
          \x20 train-codec     --wav <file_or_dir> --out-dir <dir> [--steps 200] [--batch-size 4] [--frames-per-clip 4] [--lr 0.003] [--base-channels 32] [--latent-dim 64] [--rfsq-stages 8] [--save-every 50] [--resume <dir>]\n\
-         \x20 train-vision    --out-dir <dir> [--preset tiny|nano|small] [--out-dim 64] [--steps 40] [--lr 0.003] [--resume <dir>]\n\
+         \x20 train-vision    --out-dir <dir> [--preset tiny|nano|small|hd|uhd] [--stream-size N] [--patch-size N] [--embed-dim N] [--num-layers N] [--num-heads N] [--ffn-dim N] [--out-dim 64] [--steps 40] [--lr 0.003] [--resume <dir>]\n\
          \x20 train-lm        --data <path> --tokenizer <tok.json> --out-dir <dir> [--preset tiny|nano|small|medium|base] [--d-model N] [--num-layers N] [--num-heads N] [--ffn-dim N] [--max-seq-len N] [--batch-size 4] [--seq-len 64] [--steps 500] [--lr 0.001] [--warmup-steps 20] [--codec-dir <dir>] [--duplex-manifest <jsonl>] [--save-every 100] [--resume <dir>]\n\
          \x20 export-onnx     [--lm-dir <dir>] [--codec-dir <dir>] [--vision-dir <dir>] --out-dir <dir> [--seq-len 8]\n\
          \x20 demo-pipeline   --out-dir <dir> [--steps 25]",
@@ -601,11 +601,32 @@ fn cmd_train_vision(args: &[String]) -> Result<(), CoreError> {
         println!("[cognitive-train::vision] Resumed checkpoint from `{resume_dir}`");
         (loaded, loaded_cfg)
     } else {
-        let cfg = match preset.as_str() {
+        let mut cfg = match preset.as_str() {
             "nano" => VisionEncoderConfig::consider_vision_nano(out_dim),
             "small" => VisionEncoderConfig::consider_vision_small(out_dim),
+            "hd" => VisionEncoderConfig::consider_vision_hd(out_dim),
+            "uhd" => VisionEncoderConfig::consider_vision_uhd(out_dim),
             _ => VisionEncoderConfig::tiny_test(out_dim),
         };
+        if let Some(v) = flag_val(args, "--stream-size").and_then(|s| s.parse().ok()) {
+            cfg.stream_size = v;
+        }
+        if let Some(v) = flag_val(args, "--patch-size").and_then(|s| s.parse().ok()) {
+            cfg.patch_size = v;
+        }
+        if let Some(v) = flag_val(args, "--embed-dim").and_then(|s| s.parse().ok()) {
+            cfg.embed_dim = v;
+        }
+        if let Some(v) = flag_val(args, "--num-layers").and_then(|s| s.parse().ok()) {
+            cfg.num_layers = v;
+        }
+        if let Some(v) = flag_val(args, "--num-heads").and_then(|s| s.parse().ok()) {
+            cfg.num_heads = v;
+        }
+        if let Some(v) = flag_val(args, "--ffn-dim").and_then(|s| s.parse().ok()) {
+            cfg.ffn_dim = v;
+        }
+        cfg.validate()?;
         (ConsiderVisionEncoder::<TrainBackend>::new(&cfg, &device), cfg)
     };
 

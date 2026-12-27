@@ -542,3 +542,104 @@ fn three_modality_full_duplex_session_with_live_vision() {
     assert!(out2.vision_cache_hit_rate > 0.99);
     assert!(out2.total_latency_us < COGNITIVE_TICK_BUDGET_US);
 }
+
+/// Benchmarks HD (`256x256`, `patch=16`, 128 merged tokens) and UHD (`384x384`, `patch=16`,
+/// 288 merged tokens) `StreamingVisionEngine` in `INT8` on real `1920x1080` RGBA8 frames,
+/// verifying:
+/// 1. Exact `< 1e-4` FP32 multi-threaded parity vs Burn `ConsiderVisionEncoder` on HD `256x256`
+/// 2. True `1:1` Fovea crop box (`256x256` and `384x384`)
+/// 3. Cold vs warm STC-Cacher latency & >90% patch reuse on realistic desktop typing updates
+#[test]
+fn hd_256_and_uhd_384_streaming_vision_int8_1080p_latency_benchmark() {
+    let device = Default::default();
+    let (w, h) = (1920_usize, 1080_usize);
+    let mut frame1 = vec![24_u8; w * h * 4];
+    for i in (0..frame1.len()).step_by(4) {
+        frame1[i + 3] = 255;
+    }
+    // Second frame: user types a small 40x20 edit in the center (99.9% static desktop!)
+    let mut frame2 = frame1.clone();
+    for y in 530..550 {
+        for x in 940..980 {
+            let p = (y * w + x) * 4;
+            frame2[p] = 240;
+            frame2[p + 1] = 240;
+            frame2[p + 2] = 240;
+        }
+    }
+
+    // 1) Verify exact multi-threaded FP32 parity on HD (256x256, 128 merged tokens -> multi-core path!)
+    let hd_cfg = VisionEncoderConfig::consider_vision_hd(64);
+    hd_cfg.validate().unwrap();
+    let hd_burn = ConsiderVisionEncoder::<CpuBackend>::new(&hd_cfg, &device);
+    let tmp_hd = TempDir::new().unwrap();
+    save_vision_safetensors(&hd_burn, &hd_cfg, tmp_hd.path()).unwrap();
+
+    let n = hd_cfg.num_patches_per_stream();
+    let p_dim = hd_cfg.patch_raw_dim();
+    let g_vals: Vec<f32> = (0..(n * p_dim))
+        .map(|i| ((i % 31) as f32 / 31.0) * 2.0 - 1.0)
+        .collect();
+    let f_vals: Vec<f32> = (0..(n * p_dim))
+        .map(|i| ((i % 23) as f32 / 23.0) * 2.0 - 1.0)
+        .collect();
+    let g_t = Tensor::<CpuBackend, 1>::from_floats(g_vals.as_slice(), &device).reshape([1, n, p_dim]);
+    let f_t = Tensor::<CpuBackend, 1>::from_floats(f_vals.as_slice(), &device).reshape([1, n, p_dim]);
+    let burn_out = hd_burn.forward(g_t, f_t);
+    let burn_pooled: Vec<f32> = burn_out
+        .pooled_embed
+        .into_data()
+        .convert::<f32>()
+        .into_vec()
+        .unwrap();
+
+    let mut hd_fp32 = StreamingVisionEngine::load(tmp_hd.path(), QuantMode::Fp32).unwrap();
+    let (stream_pooled, _) = hd_fp32.encode_patches_exact(&g_vals, &f_vals).unwrap();
+    let max_diff = stream_pooled
+        .iter()
+        .zip(burn_pooled.iter())
+        .fold(0.0_f32, |acc, (&a, &b)| acc.max((a - b).abs()));
+    assert!(
+        max_diff < 1e-4,
+        "multi-threaded HD 256x256 FP32 parity drift vs Burn: {max_diff}"
+    );
+
+    // 2) Benchmark INT8 HD (256x256) and UHD (384x384) on 1920x1080 frames
+    let uhd_cfg = VisionEncoderConfig::consider_vision_uhd(64);
+    uhd_cfg.validate().unwrap();
+    let uhd_burn = ConsiderVisionEncoder::<CpuBackend>::new(&uhd_cfg, &device);
+    let tmp_uhd = TempDir::new().unwrap();
+    save_vision_safetensors(&uhd_burn, &uhd_cfg, tmp_uhd.path()).unwrap();
+
+    println!("\n=== 1920x1080 StreamingVisionEngine (INT8, Multi-Core CPU) Benchmark ===");
+    for (name, dir, expected_side) in [
+        ("HD  256x256 (patch=16, 128 tok)", tmp_hd.path(), 256_u32),
+        ("UHD 384x384 (patch=16, 288 tok)", tmp_uhd.path(), 384_u32),
+    ] {
+        let mut eng = StreamingVisionEngine::load(dir, QuantMode::Int8).unwrap();
+        assert!(eng.fovea_config().native_1to1);
+        let cold = eng
+            .encode_rgba_frame(w, h, &frame1, Some([0.5, 0.5]))
+            .unwrap();
+        let warm = eng
+            .encode_rgba_frame(w, h, &frame2, Some([0.5, 0.5]))
+            .unwrap();
+        assert_eq!(cold.fovea_box[2], expected_side);
+        assert_eq!(cold.fovea_box[3], expected_side);
+        assert!(
+            warm.cache_hit_rate > 0.90,
+            "{name}: expected >90% STC-Cacher reuse on localized edit, got {:.1}%",
+            warm.cache_hit_rate * 100.0
+        );
+        println!(
+            "{name} | INT8={:.2}x ({:.2} MB) | Fovea={}x{} | cold={:.2} ms | warm={:.2} ms (hit={:.1}%)",
+            eng.quant_stats().compression_ratio(),
+            eng.quant_stats().active_bytes as f64 / (1024.0 * 1024.0),
+            warm.fovea_box[2],
+            warm.fovea_box[3],
+            cold.latency_us as f64 / 1000.0,
+            warm.latency_us as f64 / 1000.0,
+            warm.cache_hit_rate * 100.0
+        );
+    }
+}

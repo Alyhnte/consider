@@ -18,7 +18,12 @@ use cognitive_core::{
 use cognitive_infer::{FullDuplexVoiceSession, QuantMode, SamplingConfig};
 use cognitive_media::{
     DefaultAudioCodec, LiveMicCapture, LiveScreenCapture, LiveSpeakerPlayback,
-    SyntheticCameraSource, list_input_devices, list_monitors, list_output_devices,
+    SyntheticCameraSource, capture_primary_screen_once, list_input_devices, list_monitors,
+    list_output_devices,
+};
+use cognitive_vision::{
+    FoveaConfig, FoveatedDualStreamPreprocessor, compute_laplacian_sharpness, compute_psnr_db,
+    extract_native_crop_chw, resample_chw_to_wh,
 };
 use cognitive_perception::{
     AudioFrameEncoder, EchoTracker, SyntacticEstimator, TextHashEncoder, TrainableRuleOperator,
@@ -34,6 +39,7 @@ struct CliOptions {
     color: bool,
     list_devices: bool,
     list_monitors: bool,
+    bench_vision: bool,
     live_mic: bool,
     live_chat: bool,
     sim_chat: bool,
@@ -55,6 +61,7 @@ fn parse_args() -> CliOptions {
         color: true,
         list_devices: false,
         list_monitors: false,
+        bench_vision: false,
         live_mic: false,
         live_chat: false,
         sim_chat: false,
@@ -76,6 +83,7 @@ fn parse_args() -> CliOptions {
             "--no-color" => opts.color = false,
             "--list-devices" => opts.list_devices = true,
             "--list-monitors" => opts.list_monitors = true,
+            "--bench-vision" => opts.bench_vision = true,
             "--live-mic" => opts.live_mic = true,
             "--live-chat" => opts.live_chat = true,
             "--sim-chat" => opts.sim_chat = true,
@@ -119,7 +127,7 @@ fn parse_args() -> CliOptions {
                        cognitive-inspector --sim-chat --model-dir DIR [--int8] [--ticks N] [--prompt TEXT]\n  \
                        cognitive-inspector --live-omni --model-dir DIR [--screen] [--int8] [--ticks N] [--no-speaker]\n  \
                        cognitive-inspector --sim-omni --model-dir DIR [--int8] [--ticks N]\n  \
-                       cognitive-inspector --live-mic [--ticks N] | --list-devices | --list-monitors"
+                       cognitive-inspector --live-mic [--ticks N] | --list-devices | --list-monitors | --bench-vision"
                 );
                 std::process::exit(0);
             }
@@ -193,6 +201,9 @@ async fn main() -> Result<(), CoreError> {
             );
         }
         return Ok(());
+    }
+    if opts.bench_vision {
+        return run_bench_vision();
     }
     if opts.web {
         let bind = format!("127.0.0.1:{}", opts.port);
@@ -850,6 +861,98 @@ async fn run_live_mic(opts: CliOptions) -> Result<(), CoreError> {
             tel.anokhin_surprise,
             last_vad,
             format_policy(tel.policy, opts.color)
+        );
+    }
+    Ok(())
+}
+
+/// Captures a real live frame from the primary OS monitor (`capture_primary_screen_once`)
+/// and benchmarks Legacy `128x128` bilinear vs `128/256/384` true `1:1` Fovea + Area-Box Global.
+fn run_bench_vision() -> Result<(), CoreError> {
+    use std::time::Instant;
+
+    let t_cap = Instant::now();
+    let frame = capture_primary_screen_once()?;
+    let cap_ms = t_cap.elapsed().as_secs_f32() * 1000.0;
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+
+    println!(
+        "Live OS Screen Sharpness Benchmark :: Primary Monitor {}x{} (capture={:.2} ms)",
+        w, h, cap_ms
+    );
+    println!(
+        "{:<34} | {:>11} | {:>10} | {:>9} | {:>10} | {:>8}",
+        "Config", "Fovea Box", "Fovea PSNR", "Fovea Lap", "Global Lap", "Prep(ms)"
+    );
+    println!("----------------------------------------------------------------------------------------------------");
+
+    let cases: [(&str, FoveaConfig); 4] = [
+        (
+            "Legacy 128 (ratio=0.35, bilinear)",
+            FoveaConfig {
+                stream_size: 128,
+                fovea_crop_ratio: 0.35,
+                motion_pixel_threshold: 0.06,
+                native_1to1: false,
+                area_downsample_global: false,
+                unsharp_amount: 0.0,
+            },
+        ),
+        (
+            "New 128 (1:1 Fovea + AreaBox)",
+            FoveaConfig {
+                stream_size: 128,
+                ..FoveaConfig::default()
+            },
+        ),
+        (
+            "HD  256 (1:1 Fovea + AreaBox)",
+            FoveaConfig {
+                stream_size: 256,
+                ..FoveaConfig::default()
+            },
+        ),
+        (
+            "UHD 384 (1:1 Fovea + AreaBox)",
+            FoveaConfig {
+                stream_size: 384,
+                ..FoveaConfig::default()
+            },
+        ),
+    ];
+
+    for (label, cfg) in cases {
+        let mut pre = FoveatedDualStreamPreprocessor::new(cfg.clone())?;
+        let t0 = Instant::now();
+        let out = pre.process_rgba_or_bgra(w, h, &frame.rgba, false, Some([0.5, 0.5]))?;
+        let prep_ms = t0.elapsed().as_secs_f32() * 1000.0;
+
+        let [x0, y0, cw, ch] = out.fovea_box;
+        let gt_crop = extract_native_crop_chw(
+            &frame.rgba,
+            w,
+            4,
+            false,
+            x0 as usize,
+            y0 as usize,
+            cw as usize,
+            ch as usize,
+        );
+        let recon_crop =
+            resample_chw_to_wh(&out.fovea_chw, cfg.stream_size, cw as usize, ch as usize);
+        let fov_psnr = compute_psnr_db(&gt_crop, &recon_crop);
+        let fov_lap = compute_laplacian_sharpness(&out.fovea_chw, cfg.stream_size);
+        let glob_lap = compute_laplacian_sharpness(&out.global_chw, cfg.stream_size);
+
+        let psnr_str = if fov_psnr.is_infinite() {
+            "INF (1:1)".to_string()
+        } else {
+            format!("{fov_psnr:6.2} dB")
+        };
+        println!(
+            "{label:<34} | {:>4}x{:<4}   | {:>10} | {:>9.4} | {:>10.4} | {:>7.2}",
+            cw, ch, psnr_str, fov_lap, glob_lap, prep_ms
         );
     }
     Ok(())

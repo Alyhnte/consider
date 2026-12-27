@@ -206,6 +206,27 @@ impl StreamingVisionEngine {
         self.quant_stats
     }
 
+    #[must_use]
+    pub fn fovea_config(&self) -> &FoveaConfig {
+        self.preprocessor.config()
+    }
+
+    /// Replaces the Foveated preprocessor configuration (e.g. toggling `native_1to1`,
+    /// `area_downsample_global`, or `unsharp_amount`) and resets temporal caches.
+    pub fn set_fovea_config(&mut self, cfg: FoveaConfig) -> Result<(), CoreError> {
+        if cfg.stream_size != self.cfg.stream_size {
+            return Err(CoreError::DimensionMismatch {
+                expected: self.cfg.stream_size,
+                actual: cfg.stream_size,
+                context: "StreamingVisionEngine::set_fovea_config",
+            });
+        }
+        self.preprocessor = FoveatedDualStreamPreprocessor::new(cfg)?;
+        self.global_cache.reset();
+        self.fovea_cache.reset();
+        Ok(())
+    }
+
     pub fn reset_temporal_state(&mut self) {
         self.preprocessor.reset();
         self.global_cache.reset();
@@ -372,28 +393,64 @@ impl StreamingVisionEngine {
     fn pixel_unshuffle_merge(&self, patches: &[f32], g: usize) -> Vec<f32> {
         let d = self.cfg.embed_dim;
         let mg = g / 2;
-        let mut out = vec![0.0_f32; mg * mg * d];
-        let mut cat = vec![0.0_f32; 4 * d];
+        let m_tok = mg * mg;
+        let mut out = vec![0.0_f32; m_tok * d];
+        let workers = parallel_worker_count(m_tok);
 
-        for my in 0..mg {
-            for mx in 0..mg {
-                let p00 = (2 * my) * g + (2 * mx);
-                let p01 = (2 * my) * g + (2 * mx + 1);
-                let p10 = (2 * my + 1) * g + (2 * mx);
-                let p11 = (2 * my + 1) * g + (2 * mx + 1);
-                cat[0..d].copy_from_slice(&patches[p00 * d..(p00 + 1) * d]);
-                cat[d..2 * d].copy_from_slice(&patches[p01 * d..(p01 + 1) * d]);
-                cat[2 * d..3 * d].copy_from_slice(&patches[p10 * d..(p10 + 1) * d]);
-                cat[3 * d..4 * d].copy_from_slice(&patches[p11 * d..(p11 + 1) * d]);
+        if workers <= 1 {
+            let mut cat = vec![0.0_f32; 4 * d];
+            for my in 0..mg {
+                for mx in 0..mg {
+                    let p00 = (2 * my) * g + (2 * mx);
+                    let p01 = (2 * my) * g + (2 * mx + 1);
+                    let p10 = (2 * my + 1) * g + (2 * mx);
+                    let p11 = (2 * my + 1) * g + (2 * mx + 1);
+                    cat[0..d].copy_from_slice(&patches[p00 * d..(p00 + 1) * d]);
+                    cat[d..2 * d].copy_from_slice(&patches[p01 * d..(p01 + 1) * d]);
+                    cat[2 * d..3 * d].copy_from_slice(&patches[p10 * d..(p10 + 1) * d]);
+                    cat[3 * d..4 * d].copy_from_slice(&patches[p11 * d..(p11 + 1) * d]);
 
-                let dst_off = (my * mg + mx) * d;
-                let dst = &mut out[dst_off..dst_off + d];
-                self.merge_proj.forward_into(&cat, dst);
-                for v in dst.iter_mut() {
-                    *v = silu_scalar(*v);
+                    let dst_off = (my * mg + mx) * d;
+                    let dst = &mut out[dst_off..dst_off + d];
+                    self.merge_proj.forward_into(&cat, dst);
+                    for v in dst.iter_mut() {
+                        *v = silu_scalar(*v);
+                    }
                 }
             }
+            return out;
         }
+
+        let chunk_toks = m_tok.div_ceil(workers);
+        let merge_proj = &self.merge_proj;
+        std::thread::scope(|scope| {
+            for (ci, out_chunk) in out.chunks_mut(chunk_toks * d).enumerate() {
+                let start_t = ci * chunk_toks;
+                let count = out_chunk.len() / d;
+                scope.spawn(move || {
+                    let mut cat = vec![0.0_f32; 4 * d];
+                    for local_t in 0..count {
+                        let t = start_t + local_t;
+                        let my = t / mg;
+                        let mx = t % mg;
+                        let p00 = (2 * my) * g + (2 * mx);
+                        let p01 = (2 * my) * g + (2 * mx + 1);
+                        let p10 = (2 * my + 1) * g + (2 * mx);
+                        let p11 = (2 * my + 1) * g + (2 * mx + 1);
+                        cat[0..d].copy_from_slice(&patches[p00 * d..(p00 + 1) * d]);
+                        cat[d..2 * d].copy_from_slice(&patches[p01 * d..(p01 + 1) * d]);
+                        cat[2 * d..3 * d].copy_from_slice(&patches[p10 * d..(p10 + 1) * d]);
+                        cat[3 * d..4 * d].copy_from_slice(&patches[p11 * d..(p11 + 1) * d]);
+
+                        let dst = &mut out_chunk[local_t * d..(local_t + 1) * d];
+                        merge_proj.forward_into(&cat, dst);
+                        for v in dst.iter_mut() {
+                            *v = silu_scalar(*v);
+                        }
+                    }
+                });
+            }
+        });
         out
     }
 
@@ -402,101 +459,189 @@ impl StreamingVisionEngine {
         let h_cnt = self.cfg.num_heads;
         let hd = self.head_dim;
         let half = hd / 2;
+        let workers = parallel_worker_count(n_tok);
 
         let mut q_all = vec![0.0_f32; n_tok * d];
         let mut k_all = vec![0.0_f32; n_tok * d];
         let mut v_all = vec![0.0_f32; n_tok * d];
-        let mut h_norm = vec![0.0_f32; d];
 
-        for t in 0..n_tok {
-            rms_norm(&x[t * d..(t + 1) * d], &blk.norm1_gamma, &mut h_norm);
-            let q_t = &mut q_all[t * d..(t + 1) * d];
-            let k_t = &mut k_all[t * d..(t + 1) * d];
-            let v_t = &mut v_all[t * d..(t + 1) * d];
-            blk.w_q.forward_into(&h_norm, q_t);
-            blk.w_k.forward_into(&h_norm, k_t);
-            blk.w_v.forward_into(&h_norm, v_t);
-
-            let cos_row = &self.rope_cos[t * half..(t + 1) * half];
-            let sin_row = &self.rope_sin[t * half..(t + 1) * half];
-            for h in 0..h_cnt {
-                let base = h * hd;
-                for i in 0..half {
-                    let qe = q_t[base + i];
-                    let qo = q_t[base + half + i];
-                    q_t[base + i] = qe * cos_row[i] - qo * sin_row[i];
-                    q_t[base + half + i] = qe * sin_row[i] + qo * cos_row[i];
-
-                    let ke = k_t[base + i];
-                    let ko = k_t[base + half + i];
-                    k_t[base + i] = ke * cos_row[i] - ko * sin_row[i];
-                    k_t[base + half + i] = ke * sin_row[i] + ko * cos_row[i];
-                }
+        // 1) Token-parallel RMSNorm + QKV projections + 2D-RoPE
+        if workers <= 1 {
+            let mut h_norm = vec![0.0_f32; d];
+            for t in 0..n_tok {
+                rms_norm(&x[t * d..(t + 1) * d], &blk.norm1_gamma, &mut h_norm);
+                let q_t = &mut q_all[t * d..(t + 1) * d];
+                let k_t = &mut k_all[t * d..(t + 1) * d];
+                let v_t = &mut v_all[t * d..(t + 1) * d];
+                blk.w_q.forward_into(&h_norm, q_t);
+                blk.w_k.forward_into(&h_norm, k_t);
+                blk.w_v.forward_into(&h_norm, v_t);
+                apply_2d_rope_token(
+                    q_t,
+                    k_t,
+                    &self.rope_cos[t * half..(t + 1) * half],
+                    &self.rope_sin[t * half..(t + 1) * half],
+                    h_cnt,
+                    hd,
+                );
             }
+        } else {
+            let chunk_toks = n_tok.div_ceil(workers);
+            let rope_cos = &self.rope_cos;
+            let rope_sin = &self.rope_sin;
+            std::thread::scope(|scope| {
+                for (ci, ((q_ch, k_ch), v_ch)) in q_all
+                    .chunks_mut(chunk_toks * d)
+                    .zip(k_all.chunks_mut(chunk_toks * d))
+                    .zip(v_all.chunks_mut(chunk_toks * d))
+                    .enumerate()
+                {
+                    let start_t = ci * chunk_toks;
+                    let count = q_ch.len() / d;
+                    scope.spawn(move || {
+                        let mut h_norm = vec![0.0_f32; d];
+                        for local_t in 0..count {
+                            let t = start_t + local_t;
+                            rms_norm(&x[t * d..(t + 1) * d], &blk.norm1_gamma, &mut h_norm);
+                            let q_t = &mut q_ch[local_t * d..(local_t + 1) * d];
+                            let k_t = &mut k_ch[local_t * d..(local_t + 1) * d];
+                            let v_t = &mut v_ch[local_t * d..(local_t + 1) * d];
+                            blk.w_q.forward_into(&h_norm, q_t);
+                            blk.w_k.forward_into(&h_norm, k_t);
+                            blk.w_v.forward_into(&h_norm, v_t);
+                            apply_2d_rope_token(
+                                q_t,
+                                k_t,
+                                &rope_cos[t * half..(t + 1) * half],
+                                &rope_sin[t * half..(t + 1) * half],
+                                h_cnt,
+                                hd,
+                            );
+                        }
+                    });
+                }
+            });
         }
 
-        // Bidirectional spatial attention across Global + Fovea tokens
+        // 2) Token-parallel Bidirectional Spatial Attention + W_o + SwiGLU FFN fused per token!
         let scale = 1.0_f32 / (hd as f32).sqrt();
-        let mut x_mid = x.to_vec();
-        let mut ctx_t = vec![0.0_f32; d];
-        let mut o_buf = vec![0.0_f32; d];
-        let mut scores = vec![0.0_f32; n_tok];
+        let mut x_out = vec![0.0_f32; n_tok * d];
+        let q_ref: &[f32] = &q_all;
+        let k_ref: &[f32] = &k_all;
+        let v_ref: &[f32] = &v_all;
 
-        for t in 0..n_tok {
-            ctx_t.fill(0.0);
-            for h in 0..h_cnt {
-                let q_h = &q_all[t * d + h * hd..t * d + (h + 1) * hd];
-                let mut max_s = f32::NEG_INFINITY;
-                for (s_pos, s_dst) in scores.iter_mut().enumerate().take(n_tok) {
-                    let k_h = &k_all[s_pos * d + h * hd..s_pos * d + (h + 1) * hd];
-                    let mut dot = 0.0_f32;
-                    for j in 0..hd {
-                        dot += q_h[j] * k_h[j];
-                    }
-                    let sc = dot * scale;
-                    *s_dst = sc;
-                    if sc > max_s {
-                        max_s = sc;
-                    }
-                }
-                let mut sum_exp = 0.0_f32;
-                for s in &mut scores {
-                    let e = (*s - max_s).exp();
-                    *s = e;
-                    sum_exp += e;
-                }
-                let inv = 1.0_f32 / sum_exp.max(1e-12);
-                let dst_h = &mut ctx_t[h * hd..(h + 1) * hd];
-                for (s_pos, &w_raw) in scores.iter().enumerate() {
-                    let w = w_raw * inv;
-                    let v_h = &v_all[s_pos * d + h * hd..s_pos * d + (h + 1) * hd];
-                    for j in 0..hd {
-                        dst_h[j] += w * v_h[j];
-                    }
-                }
-            }
-            blk.w_o.forward_into(&ctx_t, &mut o_buf);
-            for j in 0..d {
-                x_mid[t * d + j] += o_buf[j];
-            }
-        }
+        let run_token_range = |start_t: usize, out_slice: &mut [f32]| {
+            let count = out_slice.len() / d;
+            let mut ctx_t = vec![0.0_f32; d];
+            let mut o_buf = vec![0.0_f32; d];
+            let mut x_mid = vec![0.0_f32; d];
+            let mut f_in = vec![0.0_f32; d];
+            let mut scores = vec![0.0_f32; n_tok];
 
-        // SwiGLU FFN per token
-        let mut x_out = x_mid.clone();
-        let mut f_in = vec![0.0_f32; d];
-        for t in 0..n_tok {
-            rms_norm(&x_mid[t * d..(t + 1) * d], &blk.norm2_gamma, &mut f_in);
-            let mut gate = blk.ffn_gate.forward(&f_in);
-            let up = blk.ffn_up.forward(&f_in);
-            for (g, &u) in gate.iter_mut().zip(up.iter()) {
-                *g = silu_scalar(*g) * u;
+            for local_t in 0..count {
+                let t = start_t + local_t;
+                ctx_t.fill(0.0);
+                for h in 0..h_cnt {
+                    let q_h = &q_ref[t * d + h * hd..t * d + (h + 1) * hd];
+                    let mut max_s = f32::NEG_INFINITY;
+                    for (s_pos, s_dst) in scores.iter_mut().enumerate().take(n_tok) {
+                        let k_h = &k_ref[s_pos * d + h * hd..s_pos * d + (h + 1) * hd];
+                        let mut dot = 0.0_f32;
+                        for j in 0..hd {
+                            dot += q_h[j] * k_h[j];
+                        }
+                        let sc = dot * scale;
+                        *s_dst = sc;
+                        if sc > max_s {
+                            max_s = sc;
+                        }
+                    }
+                    let mut sum_exp = 0.0_f32;
+                    for s in &mut scores {
+                        let e = (*s - max_s).exp();
+                        *s = e;
+                        sum_exp += e;
+                    }
+                    let inv = 1.0_f32 / sum_exp.max(1e-12);
+                    let dst_h = &mut ctx_t[h * hd..(h + 1) * hd];
+                    for (s_pos, &w_raw) in scores.iter().enumerate() {
+                        let w = w_raw * inv;
+                        let v_h = &v_ref[s_pos * d + h * hd..s_pos * d + (h + 1) * hd];
+                        for j in 0..hd {
+                            dst_h[j] += w * v_h[j];
+                        }
+                    }
+                }
+                blk.w_o.forward_into(&ctx_t, &mut o_buf);
+                let x_src = &x[t * d..(t + 1) * d];
+                for j in 0..d {
+                    x_mid[j] = x_src[j] + o_buf[j];
+                }
+
+                // SwiGLU FFN per token
+                rms_norm(&x_mid, &blk.norm2_gamma, &mut f_in);
+                let mut gate = blk.ffn_gate.forward(&f_in);
+                let up = blk.ffn_up.forward(&f_in);
+                for (g, &u) in gate.iter_mut().zip(up.iter()) {
+                    *g = silu_scalar(*g) * u;
+                }
+                let down = blk.ffn_down.forward(&gate);
+                let dst = &mut out_slice[local_t * d..(local_t + 1) * d];
+                for j in 0..d {
+                    dst[j] = x_mid[j] + down[j];
+                }
             }
-            let down = blk.ffn_down.forward(&gate);
-            for j in 0..d {
-                x_out[t * d + j] += down[j];
-            }
+        };
+
+        if workers <= 1 {
+            run_token_range(0, &mut x_out);
+        } else {
+            let chunk_toks = n_tok.div_ceil(workers);
+            std::thread::scope(|scope| {
+                for (ci, out_ch) in x_out.chunks_mut(chunk_toks * d).enumerate() {
+                    let start_t = ci * chunk_toks;
+                    scope.spawn(move || {
+                        run_token_range(start_t, out_ch);
+                    });
+                }
+            });
         }
         x_out
+    }
+}
+
+fn parallel_worker_count(n_items: usize) -> usize {
+    if n_items < 32 {
+        return 1;
+    }
+    let hw = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    hw.clamp(1, 16).min(n_items / 8).max(1)
+}
+
+fn apply_2d_rope_token(
+    q_t: &mut [f32],
+    k_t: &mut [f32],
+    cos_row: &[f32],
+    sin_row: &[f32],
+    h_cnt: usize,
+    hd: usize,
+) {
+    let half = hd / 2;
+    for h in 0..h_cnt {
+        let base = h * hd;
+        for i in 0..half {
+            let qe = q_t[base + i];
+            let qo = q_t[base + half + i];
+            q_t[base + i] = qe * cos_row[i] - qo * sin_row[i];
+            q_t[base + half + i] = qe * sin_row[i] + qo * cos_row[i];
+
+            let ke = k_t[base + i];
+            let ko = k_t[base + half + i];
+            k_t[base + i] = ke * cos_row[i] - ko * sin_row[i];
+            k_t[base + half + i] = ke * sin_row[i] + ko * cos_row[i];
+        }
     }
 }
 

@@ -18,5 +18,8 @@ pub use encoder::{
     ConsiderVisionEncoder, VisionBlock, VisionEncoderConfig, VisionForwardOutput, VisionRmsNorm,
     apply_2d_rope, vision_training_loss,
 };
-pub use fovea::{FoveaConfig, FoveatedDualStreamPreprocessor, FoveatedFrame};
+pub use fovea::{
+    FoveaConfig, FoveatedDualStreamPreprocessor, FoveatedFrame, apply_unsharp_mask_chw,
+    compute_laplacian_sharpness, compute_psnr_db, extract_native_crop_chw, resample_chw_to_wh,
+};
 pub use safetensors_io::{VISION_BLAKE3_DOMAIN, load_vision_safetensors, save_vision_safetensors};
