@@ -968,6 +968,7 @@ dependencies = [
  "cognitive-media",
  "cognitive-perception",
  "cognitive-runtime",
+ "cognitive-vision",
  "serde",
  "serde_json",
  "tokio",
