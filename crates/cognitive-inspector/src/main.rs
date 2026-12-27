@@ -13,6 +13,7 @@ use cognitive_core::{
     CognitiveCell, CognitiveConfig, ComputeMode, ConstitutionalCore, ConstitutionalSlotSpec,
     CoreError, DuplexPolicy, StaticEngramBuilder,
 };
+use cognitive_media::{DefaultAudioCodec, LiveMicCapture, list_input_devices};
 use cognitive_perception::{
     AudioFrameEncoder, EchoTracker, SyntacticEstimator, TextHashEncoder, TrainableRuleOperator,
     VisionFrameEncoder,
@@ -25,6 +26,8 @@ struct CliOptions {
     ticks: usize,
     fast: bool,
     color: bool,
+    list_devices: bool,
+    live_mic: bool,
 }
 
 fn parse_args() -> CliOptions {
@@ -32,6 +35,8 @@ fn parse_args() -> CliOptions {
         ticks: 14,
         fast: false,
         color: true,
+        list_devices: false,
+        live_mic: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -39,17 +44,19 @@ fn parse_args() -> CliOptions {
             "--demo" => {}
             "--fast" => opts.fast = true,
             "--no-color" => opts.color = false,
+            "--list-devices" => opts.list_devices = true,
+            "--live-mic" => opts.live_mic = true,
             "--ticks" => {
                 if let Some(v) = args.next()
                     && let Ok(n) = v.parse::<usize>()
                 {
-                    opts.ticks = n.max(10);
+                    opts.ticks = n.max(1);
                 }
             }
             "--help" | "-h" => {
                 println!(
                     "cognitive-inspector — Live 80 ms full-duplex cognitive telemetry dashboard\n\
-                     USAGE:\n  cognitive-inspector [--demo] [--ticks N] [--fast] [--no-color]"
+                     USAGE:\n  cognitive-inspector [--demo] [--live-mic] [--list-devices] [--ticks N] [--fast] [--no-color]"
                 );
                 std::process::exit(0);
             }
@@ -94,6 +101,20 @@ fn format_mode(mode: ComputeMode, color: bool) -> String {
 #[tokio::main]
 async fn main() -> Result<(), CoreError> {
     let opts = parse_args();
+    if opts.list_devices {
+        let devices = list_input_devices()?;
+        println!("OS Audio Input Devices ({}):", devices.len());
+        for (i, d) in devices.iter().enumerate() {
+            println!(
+                "  [{i}] {} ({} Hz, {} ch)",
+                d.name, d.default_sample_rate, d.channels
+            );
+        }
+        return Ok(());
+    }
+    if opts.live_mic {
+        return run_live_mic(opts).await;
+    }
     let dim = 16;
     let num_heads = 2;
     let sample_rate = 16_000.0_f32;
@@ -341,5 +362,66 @@ async fn main() -> Result<(), CoreError> {
     println!(
         "Summary: FastPath={saw_fast} | RuleLoop={saw_rule} | Promoted={promoted_any} | Backchannel={saw_backchannel} | EmergencyInterrupt={saw_emergency}"
     );
+    Ok(())
+}
+
+async fn run_live_mic(opts: CliOptions) -> Result<(), CoreError> {
+    let dim = 16;
+    let num_heads = 2;
+    let mut mic = LiveMicCapture::start_default()?;
+    let codec = DefaultAudioCodec::new(dim, 16_000.0, 0.03, 0xC06E_1111)?;
+    let syntax = SyntacticEstimator::default();
+    let echo = EchoTracker::new(1280)?;
+
+    let mut hazard_stop = vec![0.0_f32; dim];
+    hazard_stop[dim - 1] = 1.0;
+    let constitution = ConstitutionalCore::new(
+        dim,
+        vec![ConstitutionalSlotSpec {
+            label: "acoustic_guard".into(),
+            key: normalize_unit(&hazard_stop),
+            value: normalize_unit(&hazard_stop),
+        }],
+    )?;
+    let cfg = CognitiveConfig::default_with_dims(dim, num_heads);
+    let cell = CognitiveCell::new(cfg, constitution, None, None)?;
+    let phi = Arc::new(TrainableRuleOperator::new(dim, 24, 2026)?);
+    let (mut ingress, drain) = create_sensory_channels(32);
+    let (mut runtime, _rx) = DuplexRuntime::new(RuntimeConfig::default(), cell, drain, phi);
+
+    println!("==========================================================================================");
+    println!(
+        "  consider :: LIVE MICROPHONE 80 ms Telemetry ({} @ {} Hz, {} ch)",
+        mic.device_name(),
+        mic.sample_rate(),
+        mic.channels()
+    );
+    println!("==========================================================================================");
+    println!(
+        "{:<4} | {:>7} | {:<8} | {:>5} | {:>5} | {:>4} | {:<18} | Frames",
+        "Tick", "Lat(us)", "Mode", "iota", "surp", "VAD", "DuplexPolicy"
+    );
+    println!("------------------------------------------------------------------------------------------");
+
+    for _ in 0..opts.ticks {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let frames = mic.drain_audio_frames(Some(&echo), &codec, &syntax, "", 0);
+        let n_frames = frames.len();
+        let last_vad = frames.last().map_or(0.0, |f| f.user_speaking);
+        for f in frames {
+            let _ = ingress.push_audio(f);
+        }
+        let tel = runtime.tick_once(0.0).await?;
+        println!(
+            "{:<4} | {:>7} | {} | {:>5.2} | {:>5.2} | {:>4.2} | {} | {n_frames}",
+            tel.tick_index,
+            tel.tick_latency_us,
+            format_mode(tel.mode, opts.color),
+            tel.veto_intensity,
+            tel.anokhin_surprise,
+            last_vad,
+            format_policy(tel.policy, opts.color)
+        );
+    }
     Ok(())
 }

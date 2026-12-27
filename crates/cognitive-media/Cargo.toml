@@ -1,0 +1,21 @@
+[package]
+name = "cognitive-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Hardware OS audio capture (WASAPI/CoreAudio/ALSA via cpal), lock-free 80 ms resampling, and pluggable neural codec adapters for cognitive-core"
+
+[dependencies]
+blake3.workspace = true
+cognitive-core = { path = "../cognitive-core" }
+cognitive-perception = { path = "../cognitive-perception" }
+cognitive-runtime = { path = "../cognitive-runtime" }
+cpal.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rtrb.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

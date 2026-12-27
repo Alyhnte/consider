@@ -11,7 +11,7 @@ use cognitive_core::CoreError;
 
 pub use cpu::CpuBackend;
 #[cfg(feature = "gpu")]
-pub use gpu::{GpuAdapterInfo, GpuCmsState, GpuEpisodicTable, WgpuBackend};
+pub use gpu::{GpuAdapterInfo, GpuCmsState, GpuEpisodicTable, GpuTrainablePhi, WgpuBackend};
 
 /// Parameters describing a batched multi-head MIRAS-YAAD Huber-delta + RWKV-7 update.
 #[derive(Debug, Clone, Copy)]

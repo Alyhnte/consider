@@ -290,4 +290,80 @@ fn wgpu_gpu_kernels_match_cpu_on_hardware() {
         );
     }
     eprintln!("GPU VRAM-resident 5-tick GpuCmsState max abs diff: {max_res_diff:.2e}");
+
+    // 5. GPU Sinkhorn-Knopp mHC batch projection: 256 matrices (4x4) doubly stochastic check
+    let batch_m = 256_usize;
+    let m = 4_usize;
+    let logits: Vec<f32> = (0..(batch_m * m * m))
+        .map(|_| rng.gen_range(-4.0..4.0))
+        .collect();
+    let gpu_birkhoff = gpu
+        .sinkhorn_project_batch(&logits, batch_m, m, 80)
+        .expect("gpu sinkhorn batch");
+    assert_eq!(gpu_birkhoff.len(), batch_m * m * m);
+    let mut max_stoch_err = 0.0_f32;
+    for b in 0..batch_m {
+        let base = b * m * m;
+        for i in 0..m {
+            let r_sum: f32 = (0..m).map(|j| gpu_birkhoff[base + i * m + j]).sum();
+            let c_sum: f32 = (0..m).map(|j| gpu_birkhoff[base + j * m + i]).sum();
+            max_stoch_err = max_stoch_err
+                .max((r_sum - 1.0).abs())
+                .max((c_sum - 1.0).abs());
+        }
+    }
+    assert!(
+        max_stoch_err < 1e-4,
+        "GPU Sinkhorn Birkhoff row/col sum err={max_stoch_err}"
+    );
+    eprintln!("GPU Sinkhorn-Knopp 256x(4x4) max Birkhoff row/col err: {max_stoch_err:.2e}");
+
+    // 6. End-to-End GPU Autodiff Training of Phi_theta (GpuTrainablePhi) on RX 7900 XTX
+    let batch_phi = 64_usize;
+    let phi_dim = 16_usize;
+    let phi_hidden = 48_usize;
+    let in_dim = 2 * phi_dim + 1;
+    let total_params = phi_hidden * in_dim + phi_hidden + phi_dim * phi_hidden + phi_dim;
+    let init_w: Vec<f32> = (0..total_params)
+        .map(|_| rng.gen_range(-0.15..0.15))
+        .collect();
+
+    let mut inputs = Vec::with_capacity(batch_phi * in_dim);
+    let mut targets = Vec::with_capacity(batch_phi * phi_dim);
+    for s in 0..batch_phi {
+        let mut q = vec![0.0_f32; phi_dim];
+        let mut mem = vec![0.0_f32; phi_dim];
+        q[s % phi_dim] = 1.0;
+        mem[(s * 3 + 1) % phi_dim] = 0.7;
+        inputs.extend_from_slice(&q);
+        inputs.extend_from_slice(&mem);
+        inputs.push(0.25);
+        for o in 0..phi_dim {
+            let target = (0.5 * q[(o + 3) % phi_dim] - 0.4 * mem[(o + 1) % phi_dim]).tanh();
+            targets.push(target);
+        }
+    }
+
+    let trainer = gpu
+        .create_gpu_trainable_phi(batch_phi, phi_dim, phi_hidden, &init_w, 0.75, 2.0)
+        .expect("gpu phi trainer");
+    trainer.upload_batch(&inputs, &targets).expect("upload batch");
+    trainer.train_steps_in_vram(1);
+    let loss_start = trainer.readback_mean_loss().expect("loss start");
+
+    let t_train = std::time::Instant::now();
+    trainer.train_steps_in_vram(800);
+    let loss_end = trainer.readback_mean_loss().expect("loss end");
+    let train_ms = t_train.elapsed().as_secs_f64() * 1000.0;
+
+    let trained_w = trainer.readback_weights().expect("readback weights");
+    assert_eq!(trained_w.len(), total_params);
+    assert!(trained_w.iter().all(|w| w.is_finite()));
+    assert!(
+        loss_end < loss_start * 0.05 && loss_end < 0.005,
+        "GPU Phi_theta autodiff failed to converge: start={loss_start:.5}, end={loss_end:.5}"
+    );
+    eprintln!(
+        "GPU Phi_theta autodiff (batch={batch_phi}, dim={phi_dim}, hidden={phi_hidden}, 800 steps in VRAM): loss {loss_start:.5} -> {loss_end:.5} in {train_ms:.2} ms"
+    );
 }

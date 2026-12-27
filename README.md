@@ -27,39 +27,41 @@ Instead of the traditional "wait for message -> generate reply" loop, `consider`
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run the live 80 ms full-duplex telemetry inspector demo
+# Run the live 80 ms full-duplex telemetry inspector demo (or real OS microphone capture!)
 cargo run -p cognitive-inspector -- --demo
+cargo run -p cognitive-inspector -- --list-devices
+cargo run -p cognitive-inspector -- --live-mic --ticks 50
 
-# Run portable WGPU/WGSL GPU compute kernel parity & stress tests (Vulkan / DX12 / Metal)
+# Run portable WGPU/WGSL GPU compute, Sinkhorn-Knopp & VRAM autodiff training tests (Vulkan / DX12 / Metal)
 cargo test --release -p cognitive-compute --features gpu -- --nocapture
 ```
 
-**Verified Contract (30/30 workspace + GPU hardware tests):**
+**Verified Contract (33/33 workspace + GPU hardware tests):**
 - **5 Mathematical Invariants:** Sinkhorn-Knopp Birkhoff norm preservation ($1 \pm 10^{-5}$, spectral norm $\le 1$), 10,000-step clamp-free Hebbian closure in $[0, 1]$, familiarity closure $\nu_t \in [0, 1]$, Huber-delta resistance to $\|e\|_2 = 10^4$ outliers, and Kahan-Parlett two-pass circuit-breaker orthogonality ($|\hat{v}_{\text{veto}}^\top \mathcal{M}(\hat{q})| < 10^{-5}$).
 - **4 Behavioral Scenarios + Compile-Time Proof:** Instant base recall (`2x2`), repetition-driven promotion and neighbor-enriched consolidation (`347x82`), live emergency interrupt, single-use `BLAKE3` action interlock, and a `compile_fail` doctest proving `ConstitutionalCore` immutability.
-- **Systems, Perception & GPU Verification:** `MmapEngramStore` bit-exact parity + prefetch + tamper rejection, `BLAKE3`-signed memory & $\Phi_\theta$ weight checkpoints, lock-free `rtrb` backlog dropping, self-voice echo cancellation (`EchoTracker`), Turkish/English agglutinative turn-taking (`SyntacticEstimator`), trainable residual MLP `RuleOperator` convergence, live `cognitive-inspector` CLI, and `WgpuBackend` WGSL kernels (`episodic_sim`, `cms_huber`, `hebbian_spmv`) + VRAM-resident `GpuEpisodicTable` & `GpuCmsState` (`max diff 1.49e-8` verified on Vulkan).
+- **Systems, Hardware Media & GPU Autodiff Verification:** `MmapEngramStore`, `BLAKE3`-signed memory/$\Phi_\theta$/adapter checkpoints, lock-free `rtrb` backlog dropping, live OS microphone capture (`cpal` WASAPI/CoreAudio/ALSA + lock-free 48 kHz→16 kHz 80 ms resampling), `LinearNeuralAdapter` (Mimi/ViT projection), `EchoTracker` self-voice cancellation, Turkish/English `SyntacticEstimator`, live `cognitive-inspector` CLI (`--demo`, `--list-devices`, `--live-mic`), and `WgpuBackend` WGSL kernels (`episodic_sim`, `cms_huber`, `hebbian_spmv`, `sinkhorn_mhc`, `phi_train_forward`, `phi_train_sgd`) + VRAM-resident `GpuEpisodicTable`, `GpuCmsState`, and `GpuTrainablePhi` verified on AMD Radeon RX 7900 XTX (Vulkan).
 
 ### Workspace Layout
 
 ```text
 crates/
 ├── cognitive-core/       # 6-stage F_system engine, immutable constitution, memmap2 Engram & BLAKE3 snapshots
-├── cognitive-compute/    # Portable ComputeBackend: CpuBackend + optional WgpuBackend (WGSL + VRAM-resident state)
+├── cognitive-compute/    # Portable ComputeBackend: CpuBackend + WgpuBackend (WGSL + Sinkhorn + GPU Phi autodiff)
 ├── cognitive-runtime/    # Lock-free rtrb SPSC audio/video/text rings & non-blocking 80 ms DuplexRuntime
 ├── cognitive-perception/ # Streaming text/audio/vision encoders, EchoTracker, agglutinative syntax & TrainableRuleOperator
-└── cognitive-inspector/  # Runnable live 80 ms full-duplex ANSI telemetry dashboard CLI
+├── cognitive-media/      # Hardware OS audio capture (cpal), 80 ms mono resampler & pluggable neural codec adapters
+└── cognitive-inspector/  # Runnable live 80 ms full-duplex ANSI telemetry CLI (--demo / --list-devices / --live-mic)
 ```
 
 ---
 
 ## TODO
 
-Planned capabilities and completed milestones:
+Completed milestones and future research directions:
 
 - [x] **Streaming Multimodal Encoders & Trainable $\Phi_\theta$:** Deterministic text/audio/vision encoders + residual MLP `TrainableRuleOperator` with analytical SGD and `BLAKE3`-verified checkpoints (`cognitive-perception`).
 - [x] **Agglutinative Syntactic Completion Estimator:** Streaming clause-completion ($\psi_{\text{end}}$) and backchannel ($\psi_{\text{cue}}$) timing for Turkish & English (`cognitive-perception::syntax`).
-- [x] **Self-Voice Echo Tracking:** Least-squares acoustic echo cancellation (`EchoTracker`) preventing agent speaker feedback from triggering false VAD barge-in.
-- [x] **Live Telemetry Inspector CLI:** End-to-end 80 ms full-duplex ANSI telemetry dashboard (`cognitive-inspector`).
-- [x] **Extended GPU WGSL Shaders & VRAM-Resident State:** Added GPU CSR `hebbian_spmv.wgsl` and VRAM-resident `GpuEpisodicTable` + `GpuCmsState` (`cognitive-compute --features gpu`).
-- [ ] **Live OS Hardware Media Capture & Neural Codecs:** Bind real microphone/camera devices (`cpal` / `nokhwa`) and pretrained neural audio/vision codecs (e.g., Mimi / ViT) directly into `SensoryIngress`.
-- [ ] **End-to-End GPU Autodiff (`burn` / `cubecl`):** Train large multi-layer $\Phi_\theta$ and full Sinkhorn-Knopp mHC graphs directly on GPU.
+- [x] **Live OS Hardware Microphone Capture, Echo Tracking & Neural Codec Adapters:** Lock-free `cpal` WASAPI/CoreAudio/ALSA capture, 80 ms 16 kHz resampling, `EchoTracker` self-voice cancellation, and `BLAKE3`-verified `LinearNeuralAdapter` (`cognitive-media`).
+- [x] **Live Telemetry Inspector CLI:** End-to-end 80 ms full-duplex ANSI telemetry dashboard supporting `--demo`, `--list-devices`, and `--live-mic` (`cognitive-inspector`).
+- [x] **End-to-End GPU WGSL Shaders, Sinkhorn-Knopp & VRAM Autodiff Training:** GPU `hebbian_spmv`, batched `sinkhorn_mhc`, VRAM-resident `GpuEpisodicTable` & `GpuCmsState`, and full GPU forward/backward/SGD `GpuTrainablePhi` (`cognitive-compute --features gpu`).
+- [ ] **Live Camera Capture & On-Device Pretrained Weights (ONNX / Mimi / ViT):** Stream real-time webcam frames and pretrained neural audio/vision weights into `LinearNeuralAdapter` and `SensoryIngress`.

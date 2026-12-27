@@ -4,6 +4,7 @@ members = [
     "crates/cognitive-compute",
     "crates/cognitive-runtime",
     "crates/cognitive-perception",
+    "crates/cognitive-media",
     "crates/cognitive-inspector",
 ]
 resolver = "2"
@@ -17,6 +18,7 @@ authors = ["Cognitive Core Contributors"]
 [workspace.dependencies]
 blake3 = "1.5"
 bytemuck = { version = "1.21", features = ["derive"] }
+cpal = "0.15"
 crossbeam-channel = "0.5"
 memmap2 = "0.9"
 pollster = "0.4"

@@ -40,6 +40,32 @@ struct HebbianParamsUniform {
     _pad2: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SinkhornParamsUniform {
+    batch_size: u32,
+    m: u32,
+    iters: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PhiTrainParamsUniform {
+    batch_size: u32,
+    dim: u32,
+    hidden_dim: u32,
+    in_dim: u32,
+    lr: f32,
+    grad_clip: f32,
+    w1_off: u32,
+    b1_off: u32,
+    w2_off: u32,
+    b2_off: u32,
+    total_params: u32,
+    _pad: u32,
+}
+
 /// Portable WGPU/WGSL compute backend executing fused kernels across Vulkan, DX12, and Metal.
 pub struct WgpuBackend {
     label: String,
@@ -49,6 +75,9 @@ pub struct WgpuBackend {
     episodic_pipeline: wgpu::ComputePipeline,
     cms_huber_pipeline: wgpu::ComputePipeline,
     hebbian_spmv_pipeline: wgpu::ComputePipeline,
+    sinkhorn_mhc_pipeline: wgpu::ComputePipeline,
+    phi_forward_pipeline: wgpu::ComputePipeline,
+    phi_sgd_pipeline: wgpu::ComputePipeline,
 }
 
 impl WgpuBackend {
@@ -129,6 +158,49 @@ impl WgpuBackend {
                 cache: None,
             });
 
+        let sinkhorn_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sinkhorn_mhc_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/sinkhorn_mhc.wgsl").into()),
+        });
+        let sinkhorn_mhc_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("sinkhorn_mhc_pipeline"),
+                layout: None,
+                module: &sinkhorn_shader,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+
+        let phi_fwd_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("phi_train_forward_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("shaders/phi_train_forward.wgsl").into(),
+            ),
+        });
+        let phi_forward_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("phi_train_forward_pipeline"),
+                layout: None,
+                module: &phi_fwd_shader,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+
+        let phi_sgd_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("phi_train_sgd_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/phi_train_sgd.wgsl").into()),
+        });
+        let phi_sgd_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("phi_train_sgd_pipeline"),
+            layout: None,
+            module: &phi_sgd_shader,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
         Ok(Self {
             label,
             adapter_info,
@@ -137,6 +209,9 @@ impl WgpuBackend {
             episodic_pipeline,
             cms_huber_pipeline,
             hebbian_spmv_pipeline,
+            sinkhorn_mhc_pipeline,
+            phi_forward_pipeline,
+            phi_sgd_pipeline,
         })
     }
 
@@ -351,6 +426,274 @@ impl WgpuBackend {
             staging_buf,
             bind_group,
             _params_buf: params_buf,
+        })
+    }
+
+    /// Executes batched doubly stochastic Sinkhorn-Knopp mHC projections on the GPU
+    /// across `batch_size` matrices of size `m x m` (`1 <= m <= 16`).
+    pub fn sinkhorn_project_batch(
+        &self,
+        logits_flat: &[f32],
+        batch_size: usize,
+        m: usize,
+        iters: u32,
+    ) -> Result<Vec<f32>, CoreError> {
+        let expected = batch_size * m * m;
+        if m == 0 || m > 16 || logits_flat.len() != expected {
+            return Err(CoreError::DimensionMismatch {
+                expected,
+                actual: logits_flat.len(),
+                context: "WgpuBackend::sinkhorn_project_batch",
+            });
+        }
+        if batch_size == 0 {
+            return Ok(Vec::new());
+        }
+
+        let uniform = SinkhornParamsUniform {
+            batch_size: batch_size as u32,
+            m: m as u32,
+            iters: iters.max(1),
+            eps: EPS,
+        };
+        let params_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("sinkhorn_params"),
+                contents: bytemuck::bytes_of(&uniform),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let logits_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("sinkhorn_logits"),
+                contents: bytemuck::cast_slice(logits_flat),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sinkhorn_out"),
+            size: std::mem::size_of_val(logits_flat) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let layout = self.sinkhorn_mhc_pipeline.get_bind_group_layout(0);
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sinkhorn_bind_group"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: logits_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: out_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sinkhorn_encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sinkhorn_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.sinkhorn_mhc_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups((batch_size as u32).div_ceil(64), 1, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+
+        self.readback_f32(&out_buf, expected)
+    }
+
+    /// Creates a VRAM-resident GPU autodiff trainer for the 2-layer residual MLP `Phi_theta`.
+    /// Packed weights layout: `[w1 (hidden x in_dim) | b1 (hidden) | w2 (dim x hidden) | b2 (dim)]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_gpu_trainable_phi(
+        &self,
+        batch_size: usize,
+        dim: usize,
+        hidden_dim: usize,
+        packed_weights: &[f32],
+        lr: f32,
+        grad_clip: f32,
+    ) -> Result<GpuTrainablePhi<'_>, CoreError> {
+        let in_dim = 2 * dim + 1;
+        let w1_len = hidden_dim * in_dim;
+        let b1_len = hidden_dim;
+        let w2_len = dim * hidden_dim;
+        let b2_len = dim;
+        let total_params = w1_len + b1_len + w2_len + b2_len;
+
+        if batch_size == 0 || dim == 0 || hidden_dim == 0 || packed_weights.len() != total_params {
+            return Err(CoreError::DimensionMismatch {
+                expected: total_params,
+                actual: packed_weights.len(),
+                context: "WgpuBackend::create_gpu_trainable_phi",
+            });
+        }
+
+        let uniform = PhiTrainParamsUniform {
+            batch_size: batch_size as u32,
+            dim: dim as u32,
+            hidden_dim: hidden_dim as u32,
+            in_dim: in_dim as u32,
+            lr,
+            grad_clip,
+            w1_off: 0,
+            b1_off: w1_len as u32,
+            w2_off: (w1_len + b1_len) as u32,
+            b2_off: (w1_len + b1_len + w2_len) as u32,
+            total_params: total_params as u32,
+            _pad: 0,
+        };
+
+        let params_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("phi_train_params"),
+                contents: bytemuck::bytes_of(&uniform),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let weights_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("phi_train_weights"),
+                contents: bytemuck::cast_slice(packed_weights),
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+            });
+
+        let make_rw = |label: &str, count: usize, extra: wgpu::BufferUsages| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: (count * std::mem::size_of::<f32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | extra,
+                mapped_at_creation: false,
+            })
+        };
+
+        let inputs_buf = make_rw("phi_inputs", batch_size * in_dim, wgpu::BufferUsages::COPY_DST);
+        let targets_buf = make_rw("phi_targets", batch_size * dim, wgpu::BufferUsages::COPY_DST);
+        let h_cache_buf = make_rw("phi_h_cache", batch_size * hidden_dim, wgpu::BufferUsages::empty());
+        let d_pre_h_buf = make_rw("phi_d_pre_h", batch_size * hidden_dim, wgpu::BufferUsages::empty());
+        let d_pre_out_buf = make_rw("phi_d_pre_out", batch_size * dim, wgpu::BufferUsages::empty());
+        let losses_buf = make_rw("phi_losses", batch_size, wgpu::BufferUsages::COPY_SRC);
+
+        let loss_staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("phi_loss_staging"),
+            size: (batch_size * std::mem::size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let weights_staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("phi_weights_staging"),
+            size: std::mem::size_of_val(packed_weights) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let fwd_layout = self.phi_forward_pipeline.get_bind_group_layout(0);
+        let fwd_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("phi_fwd_bind_group"),
+            layout: &fwd_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: inputs_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: targets_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: weights_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: h_cache_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: d_pre_h_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: d_pre_out_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: losses_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let sgd_layout = self.phi_sgd_pipeline.get_bind_group_layout(0);
+        let sgd_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("phi_sgd_bind_group"),
+            layout: &sgd_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: inputs_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: h_cache_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: d_pre_h_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: d_pre_out_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: weights_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        Ok(GpuTrainablePhi {
+            backend: self,
+            batch_size,
+            dim,
+            in_dim,
+            total_params,
+            inputs_buf,
+            targets_buf,
+            weights_buf,
+            losses_buf,
+            loss_staging_buf,
+            weights_staging_buf,
+            fwd_bind_group,
+            sgd_bind_group,
+            _params_buf: params_buf,
+            _h_cache_buf: h_cache_buf,
+            _d_pre_h_buf: d_pre_h_buf,
+            _d_pre_out_buf: d_pre_out_buf,
         })
     }
 
@@ -940,5 +1283,152 @@ impl GpuCmsState<'_> {
         drop(view);
         self.staging_buf.unmap();
         Ok(floats)
+    }
+}
+
+/// VRAM-resident GPU autodiff trainer for the 2-layer residual MLP `Phi_theta`,
+/// executing batched forward, analytical backpropagation, and race-free SGD updates
+/// entirely on the GPU without per-step weight uploads or readbacks.
+pub struct GpuTrainablePhi<'a> {
+    backend: &'a WgpuBackend,
+    batch_size: usize,
+    dim: usize,
+    in_dim: usize,
+    total_params: usize,
+    inputs_buf: wgpu::Buffer,
+    targets_buf: wgpu::Buffer,
+    weights_buf: wgpu::Buffer,
+    losses_buf: wgpu::Buffer,
+    loss_staging_buf: wgpu::Buffer,
+    weights_staging_buf: wgpu::Buffer,
+    fwd_bind_group: wgpu::BindGroup,
+    sgd_bind_group: wgpu::BindGroup,
+    _params_buf: wgpu::Buffer,
+    _h_cache_buf: wgpu::Buffer,
+    _d_pre_h_buf: wgpu::Buffer,
+    _d_pre_out_buf: wgpu::Buffer,
+}
+
+impl GpuTrainablePhi<'_> {
+    /// Uploads a training batch `(inputs, targets)` into VRAM once.
+    pub fn upload_batch(&self, inputs: &[f32], targets: &[f32]) -> Result<(), CoreError> {
+        if inputs.len() != self.batch_size * self.in_dim || targets.len() != self.batch_size * self.dim
+        {
+            return Err(CoreError::DimensionMismatch {
+                expected: self.batch_size * self.in_dim,
+                actual: inputs.len(),
+                context: "GpuTrainablePhi::upload_batch",
+            });
+        }
+        self.backend
+            .queue
+            .write_buffer(&self.inputs_buf, 0, bytemuck::cast_slice(inputs));
+        self.backend
+            .queue
+            .write_buffer(&self.targets_buf, 0, bytemuck::cast_slice(targets));
+        Ok(())
+    }
+
+    /// Executes `steps` consecutive GPU forward + analytical backward + SGD weight update
+    /// passes completely inside GPU VRAM with zero host round-trips between steps.
+    pub fn train_steps_in_vram(&self, steps: usize) {
+        if steps == 0 {
+            return;
+        }
+        let mut encoder =
+            self.backend
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("phi_train_steps_encoder"),
+                });
+        let fwd_groups = (self.batch_size as u32).div_ceil(64);
+        let sgd_groups = (self.total_params as u32).div_ceil(64);
+
+        for _ in 0..steps {
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("phi_fwd_pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.backend.phi_forward_pipeline);
+                pass.set_bind_group(0, &self.fwd_bind_group, &[]);
+                pass.dispatch_workgroups(fwd_groups, 1, 1);
+            }
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("phi_sgd_pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.backend.phi_sgd_pipeline);
+                pass.set_bind_group(0, &self.sgd_bind_group, &[]);
+                pass.dispatch_workgroups(sgd_groups, 1, 1);
+            }
+        }
+        self.backend.queue.submit(Some(encoder.finish()));
+    }
+
+    /// Reads back the mean MSE loss from the last executed forward pass.
+    pub fn readback_mean_loss(&self) -> Result<f32, CoreError> {
+        let byte_size = (self.batch_size * std::mem::size_of::<f32>()) as u64;
+        let mut encoder =
+            self.backend
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("phi_loss_readback"),
+                });
+        encoder.copy_buffer_to_buffer(&self.losses_buf, 0, &self.loss_staging_buf, 0, byte_size);
+        self.backend.queue.submit(Some(encoder.finish()));
+
+        let slice = self.loss_staging_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.backend.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| CoreError::Io(format!("GPU map channel failed: {e}")))?
+            .map_err(|e| CoreError::Io(format!("GPU buffer map failed: {e}")))?;
+
+        let view = slice.get_mapped_range();
+        let losses: &[f32] = bytemuck::cast_slice(&view);
+        let mean = losses.iter().copied().sum::<f32>() / (self.batch_size as f32);
+        drop(view);
+        self.loss_staging_buf.unmap();
+        Ok(mean)
+    }
+
+    /// Reads back the trained packed weights `[w1 | b1 | w2 | b2]` from VRAM.
+    pub fn readback_weights(&self) -> Result<Vec<f32>, CoreError> {
+        let byte_size = (self.total_params * std::mem::size_of::<f32>()) as u64;
+        let mut encoder =
+            self.backend
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("phi_weights_readback"),
+                });
+        encoder.copy_buffer_to_buffer(
+            &self.weights_buf,
+            0,
+            &self.weights_staging_buf,
+            0,
+            byte_size,
+        );
+        self.backend.queue.submit(Some(encoder.finish()));
+
+        let slice = self.weights_staging_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.backend.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| CoreError::Io(format!("GPU map channel failed: {e}")))?
+            .map_err(|e| CoreError::Io(format!("GPU buffer map failed: {e}")))?;
+
+        let view = slice.get_mapped_range();
+        let weights: Vec<f32> = bytemuck::cast_slice(&view).to_vec();
+        drop(view);
+        self.weights_staging_buf.unmap();
+        Ok(weights)
     }
 }
