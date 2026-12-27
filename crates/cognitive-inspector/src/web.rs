@@ -2,6 +2,7 @@
 //! `BLAKE3` approval dashboard for the 80 ms full-duplex cognitive core.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,11 +16,13 @@ use cognitive_actions::{
     ActionExecutor, ActionKind, ActionRequest, AuditedDryRunHandler, ExecutionOutcome,
     ExecutionReceipt, PendingApprovalView,
 };
+use cognitive_codec::codec::FRAME_SAMPLES_16K;
 use cognitive_core::math::normalize_unit;
 use cognitive_core::{
     CognitiveCell, CognitiveConfig, ConstitutionalCore, ConstitutionalSlotSpec, CoreError,
     StaticEngramBuilder,
 };
+use cognitive_infer::{FullDuplexVoiceSession, QuantMode, SamplingConfig, VoiceTickOutput};
 use cognitive_perception::{
     SyntacticEstimator, TextHashEncoder, TrainableRuleOperator, VisionFrameEncoder,
 };
@@ -57,6 +60,7 @@ struct SharedEngine {
     ingress: cognitive_runtime::SensoryIngress,
     phi: TrainableRuleOperator,
     executor: ActionExecutor<AuditedDryRunHandler>,
+    voice_session: Option<FullDuplexVoiceSession>,
     text_enc: TextHashEncoder,
     hazard_vec: Vec<f32>,
     fact_2x2: Vec<f32>,
@@ -66,8 +70,16 @@ struct SharedEngine {
     last_sleep: Option<SleepConsolidationReport>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct ChatResponse {
+    text_reply: String,
+    ticks: Vec<VoiceTickOutput>,
+    quant_mode: String,
+    compression_ratio: f32,
+}
+
 impl SharedEngine {
-    fn new() -> Result<Self, CoreError> {
+    fn new(model_dir: Option<&Path>, quant_mode: QuantMode) -> Result<Self, CoreError> {
         let dim = 16;
         let num_heads = 2;
         let text_enc = TextHashEncoder::new(dim, 0xC06E_0001)?;
@@ -133,11 +145,21 @@ impl SharedEngine {
             last_sleep: None,
         };
 
+        let voice_session = match model_dir {
+            Some(dir) => Some(FullDuplexVoiceSession::load_from_bundle(
+                dir,
+                quant_mode,
+                SamplingConfig::default(),
+            )?),
+            None => None,
+        };
+
         Ok(Self {
             runtime,
             ingress,
             phi,
             executor,
+            voice_session,
             text_enc,
             hazard_vec,
             fact_2x2,
@@ -239,6 +261,15 @@ impl RunningDashboard {
 
 /// Starts the 80 ms cognitive clock + HTTP/SSE browser telemetry & `BLAKE3` approval dashboard.
 pub async fn start_dashboard(bind_addr: &str) -> Result<RunningDashboard, CoreError> {
+    start_dashboard_with_model(bind_addr, None, QuantMode::Fp32).await
+}
+
+/// Starts the 80 ms cognitive dashboard with an optional loaded Omni-LLM bundle for `/api/chat`.
+pub async fn start_dashboard_with_model(
+    bind_addr: &str,
+    model_dir: Option<&Path>,
+    quant_mode: QuantMode,
+) -> Result<RunningDashboard, CoreError> {
     let listener = TcpListener::bind(bind_addr)
         .await
         .map_err(|e| CoreError::Io(format!("failed to bind {bind_addr}: {e}")))?;
@@ -246,7 +277,7 @@ pub async fn start_dashboard(bind_addr: &str) -> Result<RunningDashboard, CoreEr
         .local_addr()
         .map_err(|e| CoreError::Io(format!("failed to read local_addr: {e}")))?;
 
-    let engine = Arc::new(Mutex::new(SharedEngine::new()?));
+    let engine = Arc::new(Mutex::new(SharedEngine::new(model_dir, quant_mode)?));
     let (tx, _) = broadcast::channel::<String>(64);
     let shutdown = CancellationToken::new();
 
@@ -430,6 +461,70 @@ async fn handle_connection(
             let body = format!("{{\"denied\":{removed}}}");
             write_response(&mut stream, "200 OK", "application/json", &body).await?;
         }
+        ("POST", "/api/chat") => {
+            let raw_msg = query_param(query, "msg").unwrap_or("");
+            let msg = percent_decode(raw_msg);
+            let steps: usize = query_param(query, "steps")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(6)
+                .clamp(1, 32);
+            let mut guard = engine.lock().await;
+            match guard.voice_session.as_mut() {
+                Some(session) => {
+                    let silence = vec![0.0_f32; FRAME_SAMPLES_16K];
+                    let mut ticks = Vec::with_capacity(steps);
+                    let mut text_reply = String::new();
+                    for i in 0..steps {
+                        let prompt = if i == 0 && !msg.is_empty() {
+                            Some(msg.as_str())
+                        } else {
+                            None
+                        };
+                        match session.process_tick(&silence, prompt, None, 0.1) {
+                            Ok(t) => {
+                                text_reply.push_str(&t.emitted_text_piece);
+                                ticks.push(t);
+                            }
+                            Err(e) => {
+                                let body = format!("{{\"error\":\"{e}\"}}");
+                                write_response(
+                                    &mut stream,
+                                    "500 Internal Server Error",
+                                    "application/json",
+                                    &body,
+                                )
+                                .await?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    let resp = ChatResponse {
+                        text_reply,
+                        ticks,
+                        quant_mode: format!("{:?}", session.quant_mode()),
+                        compression_ratio: session.quant_stats().compression_ratio(),
+                    };
+                    let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
+                    write_response(&mut stream, "200 OK", "application/json", &json).await?;
+                }
+                None => {
+                    let body = "{\"error\":\"No Omni-LLM bundle loaded. Restart with --web --model-dir <dir>\"}";
+                    write_response(&mut stream, "400 Bad Request", "application/json", body)
+                        .await?;
+                }
+            }
+        }
+        ("POST", "/api/chat/reset") => {
+            let mut guard = engine.lock().await;
+            let reset = if let Some(ref mut session) = guard.voice_session {
+                session.reset_conversation();
+                true
+            } else {
+                false
+            };
+            let body = format!("{{\"reset\":{reset}}}");
+            write_response(&mut stream, "200 OK", "application/json", &body).await?;
+        }
         _ => {
             write_response(&mut stream, "404 Not Found", "text/plain", "Not Found").await?;
         }
@@ -446,6 +541,36 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    && let Ok(val) = u8::from_str_radix(hex_str, 16)
+                {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 async fn write_response(
@@ -515,9 +640,27 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     <h2 style="margin-top:12px;">Audited Receipts</h2>
     <pre id="receipts">[]</pre>
   </div>
+  <div class="card">
+    <h2>Live 80 ms Omni-LLM Chat (KV-Cache + RFSQ)</h2>
+    <div style="display:flex;gap:6px;margin-bottom:8px;">
+      <input id="chat-in" type="text" placeholder="Type TR/EN prompt..." style="flex:1;background:#090e1a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px;" />
+      <button onclick="sendChat()">Send</button>
+      <button class="sec" onclick="post('/api/chat/reset')">Reset</button>
+    </div>
+    <pre id="chat-out">Start with --web --model-dir &lt;bundle&gt; [--int8] to chat live.</pre>
+  </div>
 </div>
 <script>
 async function post(url) { await fetch(url, { method: 'POST' }); }
+async function sendChat() {
+  const inp = document.getElementById('chat-in');
+  const out = document.getElementById('chat-out');
+  const r = await fetch('/api/chat?steps=6&msg=' + encodeURIComponent(inp.value), { method: 'POST' });
+  const j = await r.json();
+  if (j.error) { out.textContent = j.error; return; }
+  const last = j.ticks[j.ticks.length - 1];
+  out.textContent = '[' + j.quant_mode + ' ' + j.compression_ratio.toFixed(2) + 'x | KV=' + last.kv_cache_len + ' | ' + last.total_latency_us + ' us (' + last.budget_utilization_pct.toFixed(1) + '%)]\nReply: ' + j.text_reply + '\nLast RFSQ: ' + JSON.stringify(last.agent_audio_codes);
+}
 function drawGraph(occ, edges) {
   const c = document.getElementById('graph'), ctx = c.getContext('2d');
   ctx.clearRect(0, 0, c.width, c.height);

@@ -5,16 +5,20 @@
 //! `TrainableRuleOperator` into an end-to-end runnable showcase.
 
 use std::f32::consts::PI;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use cognitive_codec::codec::FRAME_SAMPLES_16K;
 use cognitive_core::math::normalize_unit;
 use cognitive_core::{
     CognitiveCell, CognitiveConfig, ComputeMode, ConstitutionalCore, ConstitutionalSlotSpec,
     CoreError, DuplexPolicy, StaticEngramBuilder,
 };
+use cognitive_infer::{FullDuplexVoiceSession, QuantMode, SamplingConfig};
 use cognitive_media::{
-    DefaultAudioCodec, LiveMicCapture, list_input_devices, list_output_devices,
+    DefaultAudioCodec, LiveMicCapture, LiveSpeakerPlayback, list_input_devices,
+    list_output_devices,
 };
 use cognitive_perception::{
     AudioFrameEncoder, EchoTracker, SyntacticEstimator, TextHashEncoder, TrainableRuleOperator,
@@ -30,6 +34,12 @@ struct CliOptions {
     color: bool,
     list_devices: bool,
     live_mic: bool,
+    live_chat: bool,
+    sim_chat: bool,
+    no_speaker: bool,
+    int8: bool,
+    model_dir: Option<PathBuf>,
+    prompt: Option<String>,
     web: bool,
     port: u16,
 }
@@ -41,6 +51,12 @@ fn parse_args() -> CliOptions {
         color: true,
         list_devices: false,
         live_mic: false,
+        live_chat: false,
+        sim_chat: false,
+        no_speaker: false,
+        int8: false,
+        model_dir: None,
+        prompt: None,
         web: false,
         port: 7878,
     };
@@ -52,6 +68,20 @@ fn parse_args() -> CliOptions {
             "--no-color" => opts.color = false,
             "--list-devices" => opts.list_devices = true,
             "--live-mic" => opts.live_mic = true,
+            "--live-chat" => opts.live_chat = true,
+            "--sim-chat" => opts.sim_chat = true,
+            "--no-speaker" => opts.no_speaker = true,
+            "--int8" => opts.int8 = true,
+            "--model-dir" => {
+                if let Some(v) = args.next() {
+                    opts.model_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--prompt" => {
+                if let Some(v) = args.next() {
+                    opts.prompt = Some(v);
+                }
+            }
             "--web" => opts.web = true,
             "--port" => {
                 if let Some(v) = args.next()
@@ -69,8 +99,13 @@ fn parse_args() -> CliOptions {
             }
             "--help" | "-h" => {
                 println!(
-                    "cognitive-inspector — Live 80 ms full-duplex cognitive telemetry dashboard\n\
-                     USAGE:\n  cognitive-inspector [--demo] [--web --port 7878] [--live-mic] [--list-devices] [--ticks N] [--fast] [--no-color]"
+                    "cognitive-inspector — Live 80 ms full-duplex cognitive telemetry & voice chat\n\
+                     USAGE:\n  \
+                       cognitive-inspector [--demo] [--fast] [--no-color]\n  \
+                       cognitive-inspector --web [--port 7878] [--model-dir DIR] [--int8]\n  \
+                       cognitive-inspector --live-chat --model-dir DIR [--int8] [--ticks N] [--no-speaker] [--prompt TEXT]\n  \
+                       cognitive-inspector --sim-chat --model-dir DIR [--int8] [--ticks N] [--prompt TEXT]\n  \
+                       cognitive-inspector --live-mic [--ticks N] | --list-devices"
                 );
                 std::process::exit(0);
             }
@@ -136,13 +171,32 @@ async fn main() -> Result<(), CoreError> {
     }
     if opts.web {
         let bind = format!("127.0.0.1:{}", opts.port);
-        let server = cognitive_inspector::web::start_dashboard(&bind).await?;
-        println!("consider :: Live Browser Telemetry & BLAKE3 Approval Dashboard running at:");
+        let qmode = if opts.int8 {
+            QuantMode::Int8
+        } else {
+            QuantMode::Fp32
+        };
+        let server = cognitive_inspector::web::start_dashboard_with_model(
+            &bind,
+            opts.model_dir.as_deref(),
+            qmode,
+        )
+        .await?;
+        println!("consider :: Live Browser Telemetry, Voice Chat & BLAKE3 Approval Dashboard:");
         println!("  http://{}", server.addr);
+        if let Some(ref dir) = opts.model_dir {
+            println!("  Loaded Omni-LLM bundle: {} ({qmode:?})", dir.display());
+        }
         println!("Press Ctrl+C to stop.");
         let _ = tokio::signal::ctrl_c().await;
         server.shutdown();
         return Ok(());
+    }
+    if opts.live_chat {
+        return run_live_voice_chat(opts).await;
+    }
+    if opts.sim_chat {
+        return run_sim_voice_chat(opts);
     }
     if opts.live_mic {
         return run_live_mic(opts).await;
@@ -394,6 +448,164 @@ async fn main() -> Result<(), CoreError> {
     println!(
         "Summary: FastPath={saw_fast} | RuleLoop={saw_rule} | Promoted={promoted_any} | Backchannel={saw_backchannel} | EmergencyInterrupt={saw_emergency}"
     );
+    Ok(())
+}
+
+async fn run_live_voice_chat(opts: CliOptions) -> Result<(), CoreError> {
+    let model_dir = opts.model_dir.as_deref().ok_or_else(|| {
+        CoreError::InvalidConfig("--live-chat requires --model-dir <bundle_dir>".into())
+    })?;
+    let qmode = if opts.int8 {
+        QuantMode::Int8
+    } else {
+        QuantMode::Fp32
+    };
+    let mut session =
+        FullDuplexVoiceSession::load_from_bundle(model_dir, qmode, SamplingConfig::default())?;
+    if let Some(ref p) = opts.prompt {
+        session.enqueue_text(p);
+    }
+
+    let mut mic = LiveMicCapture::start_default()?;
+    let mut speaker = if opts.no_speaker {
+        None
+    } else {
+        match LiveSpeakerPlayback::start_default() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("[cognitive-inspector] speaker disabled ({e})");
+                None
+            }
+        }
+    };
+
+    let stats = session.quant_stats();
+    println!("=========================================================================================================");
+    println!(
+        "  consider :: LIVE 80 ms FULL-DUPLEX VOICE CHAT ({qmode:?}, {:.2}x weight compression, KV={} KB)",
+        stats.compression_ratio(),
+        session.kv_cache_bytes() / 1024
+    );
+    println!(
+        "  Mic: {} ({} Hz) | Speaker: {}",
+        mic.device_name(),
+        mic.sample_rate(),
+        speaker
+            .as_ref()
+            .map_or("disabled", LiveSpeakerPlayback::device_name)
+    );
+    println!("=========================================================================================================");
+    println!(
+        "{:<4} | {:>7} | {:>6} | {:<18} | {:>4} | {:>5} | {:>4} | {:<20} | Text",
+        "Tick", "Lat(us)", "Budg%", "DuplexPolicy", "VAD", "iota", "KV", "RFSQ(agent)"
+    );
+    println!("---------------------------------------------------------------------------------------------------------");
+
+    let silence = vec![0.0_f32; FRAME_SAMPLES_16K];
+    for _ in 0..opts.ticks {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let frames = mic.drain_pcm_frames_16k();
+        let pcm = frames.last().map_or(silence.as_slice(), Vec::as_slice);
+        let out = session.process_tick(pcm, None, None, 0.0)?;
+
+        if let Some(ref mut spk) = speaker
+            && out.policy_enum != DuplexPolicy::SilentObserve
+        {
+            spk.enqueue_pcm_16k_with_echo(&out.speaker_pcm_16k, session.echo_tracker_mut());
+        }
+
+        let rfsq_str = format!("{:?}", out.agent_audio_codes);
+        println!(
+            "{:<4} | {:>7} | {:>5.1}% | {} | {:>4.2} | {:>5.2} | {:>4} | {:<20} | {:?}",
+            out.tick_index,
+            out.total_latency_us,
+            out.budget_utilization_pct,
+            format_policy(out.policy_enum, opts.color),
+            out.user_speaking,
+            out.veto_intensity,
+            out.kv_cache_len,
+            rfsq_str,
+            out.emitted_text_piece
+        );
+    }
+    Ok(())
+}
+
+fn run_sim_voice_chat(opts: CliOptions) -> Result<(), CoreError> {
+    let model_dir = opts.model_dir.as_deref().ok_or_else(|| {
+        CoreError::InvalidConfig("--sim-chat requires --model-dir <bundle_dir>".into())
+    })?;
+    let qmode = if opts.int8 {
+        QuantMode::Int8
+    } else {
+        QuantMode::Fp32
+    };
+    let mut session =
+        FullDuplexVoiceSession::load_from_bundle(model_dir, qmode, SamplingConfig::default())?;
+    let prompt = opts
+        .prompt
+        .as_deref()
+        .unwrap_or("Merhaba consider, nasılsın? Hello!");
+    session.enqueue_text(prompt);
+
+    let stats = session.quant_stats();
+    println!("=========================================================================================================");
+    println!(
+        "  consider :: SIMULATED 80 ms FULL-DUPLEX VOICE CHAT ({qmode:?}, {:.2}x compression, KV={} KB)",
+        stats.compression_ratio(),
+        session.kv_cache_bytes() / 1024
+    );
+    println!("=========================================================================================================");
+    println!(
+        "{:<4} | {:>7} | {:>6} | {:<18} | {:>4} | {:>5} | {:>4} | {:<20} | Text",
+        "Tick", "Lat(us)", "Budg%", "DuplexPolicy", "VAD", "iota", "KV", "RFSQ(agent)"
+    );
+    println!("---------------------------------------------------------------------------------------------------------");
+
+    let user_voice = synth_sine(520.0, 0.35, 16_000.0, FRAME_SAMPLES_16K);
+    let silence = vec![0.0_f32; FRAME_SAMPLES_16K];
+    let hazard = session.constitutional_hazard_probe();
+
+    let mut max_us = 0_u64;
+    let mut sum_us = 0_u64;
+    let mut emitted_all = String::new();
+
+    for i in 0..opts.ticks {
+        let (pcm, vis, reward) = if i + 2 == opts.ticks {
+            (user_voice.as_slice(), Some(hazard.as_slice()), -1.0)
+        } else if i % 4 == 1 {
+            (user_voice.as_slice(), None, 0.1)
+        } else {
+            (silence.as_slice(), None, 0.1)
+        };
+        let out = session.process_tick(pcm, None, vis, reward)?;
+        max_us = max_us.max(out.total_latency_us);
+        sum_us += out.total_latency_us;
+        emitted_all.push_str(&out.emitted_text_piece);
+
+        let rfsq_str = format!("{:?}", out.agent_audio_codes);
+        println!(
+            "{:<4} | {:>7} | {:>5.1}% | {} | {:>4.2} | {:>5.2} | {:>4} | {:<20} | {:?}",
+            out.tick_index,
+            out.total_latency_us,
+            out.budget_utilization_pct,
+            format_policy(out.policy_enum, opts.color),
+            out.user_speaking,
+            out.veto_intensity,
+            out.kv_cache_len,
+            rfsq_str,
+            out.emitted_text_piece
+        );
+    }
+
+    let avg_us = sum_us / (opts.ticks.max(1) as u64);
+    println!("---------------------------------------------------------------------------------------------------------");
+    println!(
+        "Latency Summary: avg={avg_us} us ({:.2}% of 80ms budget) | max={max_us} us ({:.2}% of 80ms budget)",
+        (avg_us as f32 / 80_000.0) * 100.0,
+        (max_us as f32 / 80_000.0) * 100.0
+    );
+    println!("Inner Monologue Stream: {:?}", emitted_all);
     Ok(())
 }
 

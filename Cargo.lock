@@ -852,11 +852,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "cognitive-infer"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "burn",
+ "cognitive-codec",
+ "cognitive-core",
+ "cognitive-lm",
+ "cognitive-perception",
+ "cognitive-tokenizer",
+ "rand 0.8.8",
+ "rand_chacha 0.3.1",
+ "safetensors 0.8.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cognitive-inspector"
 version = "0.2.0"
 dependencies = [
  "cognitive-actions",
+ "cognitive-codec",
  "cognitive-core",
+ "cognitive-infer",
  "cognitive-media",
  "cognitive-perception",
  "cognitive-runtime",

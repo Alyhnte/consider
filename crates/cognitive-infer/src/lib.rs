@@ -1,0 +1,20 @@
+//! Real-time 80 ms (`12.5 Hz`) stateful KV-cache + `INT8` inference engine and
+//! full-duplex voice/text session for `consider`.
+//!
+//! Bridges trained `SafeTensors` checkpoints (`MorphBPE` + `RfsqAudioCodec` + `CognitiveLm`)
+//! directly into live microphone/speaker I/O and `CognitiveCell` constitutional safety gating
+//! with zero external LLM, STT, or TTS wrappers.
+
+pub mod codec_engine;
+pub mod kv_cache;
+pub mod lm_engine;
+pub mod quant;
+pub mod session;
+
+pub use codec_engine::StreamingCodecEngine;
+pub use kv_cache::{LayerKvCache, OmniKvCache};
+pub use lm_engine::{LmTickOutput, OmniLmEngine, SamplingConfig};
+pub use quant::{EmbeddingTable, LinearLayer, QuantMode, QuantStats, WeightMatrix};
+pub use session::{
+    COGNITIVE_TICK_BUDGET_US, FullDuplexVoiceSession, VoiceTickOutput, default_safety_constitution,
+};

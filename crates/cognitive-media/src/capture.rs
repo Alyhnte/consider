@@ -131,6 +131,19 @@ impl LiveMicCapture {
         self.channels
     }
 
+    /// Drains all newly captured PCM samples and resamples them into raw 80 ms (`1280`-sample)
+    /// 16 kHz mono PCM frames ready for native neural audio codecs (`StreamingCodecEngine`).
+    pub fn drain_pcm_frames_16k(&mut self) -> Vec<Vec<f32>> {
+        self.scratch.clear();
+        while let Ok(s) = self.sample_rx.pop() {
+            self.scratch.push(s);
+        }
+        if self.scratch.is_empty() {
+            return Vec::new();
+        }
+        self.resampler.push_interleaved(&self.scratch)
+    }
+
     /// Drains all newly captured PCM samples, resamples them into 80 ms 16 kHz mono frames,
     /// cancels self-voice echo, and encodes them into `cognitive_runtime::AudioFrame`s.
     pub fn drain_audio_frames(
@@ -141,14 +154,10 @@ impl LiveMicCapture {
         transcript: &str,
         pause_ms: u64,
     ) -> Vec<AudioFrame> {
-        self.scratch.clear();
-        while let Ok(s) = self.sample_rx.pop() {
-            self.scratch.push(s);
-        }
-        if self.scratch.is_empty() {
+        let pcm_frames = self.drain_pcm_frames_16k();
+        if pcm_frames.is_empty() {
             return Vec::new();
         }
-        let pcm_frames = self.resampler.push_interleaved(&self.scratch);
         let syn = syntax.estimate(transcript, pause_ms);
         let now_us = SystemTime::now()
             .duration_since(UNIX_EPOCH)

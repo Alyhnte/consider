@@ -1,0 +1,24 @@
+[package]
+name = "cognitive-infer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Real-time 80 ms stateful KV-cache + INT8 inference engine and full-duplex voice session for consider"
+
+[dependencies]
+blake3.workspace = true
+cognitive-codec = { path = "../cognitive-codec" }
+cognitive-core = { path = "../cognitive-core" }
+cognitive-lm = { path = "../cognitive-lm" }
+cognitive-perception = { path = "../cognitive-perception" }
+cognitive-tokenizer = { path = "../cognitive-tokenizer" }
+rand.workspace = true
+rand_chacha.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+burn.workspace = true
+tempfile.workspace = true

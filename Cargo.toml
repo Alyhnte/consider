@@ -11,6 +11,7 @@ members = [
     "crates/cognitive-lm",
     "crates/cognitive-export",
     "crates/cognitive-train",
+    "crates/cognitive-infer",
     "crates/cognitive-inspector",
 ]
 resolver = "2"

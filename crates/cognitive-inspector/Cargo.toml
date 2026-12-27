@@ -8,7 +8,9 @@ description = "Live 80 ms full-duplex cognitive telemetry inspector CLI for cogn
 
 [dependencies]
 cognitive-actions = { path = "../cognitive-actions" }
+cognitive-codec = { path = "../cognitive-codec" }
 cognitive-core = { path = "../cognitive-core" }
+cognitive-infer = { path = "../cognitive-infer" }
 cognitive-media = { path = "../cognitive-media" }
 cognitive-perception = { path = "../cognitive-perception" }
 cognitive-runtime = { path = "../cognitive-runtime" }
