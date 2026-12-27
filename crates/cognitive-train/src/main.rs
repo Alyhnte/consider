@@ -458,6 +458,7 @@ fn cmd_train_lm(args: &[String]) -> Result<(), CoreError> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let token_cache = flag_val(args, "--token-cache");
+    let pack_only = args.iter().any(|a| a == "--pack-only");
     let lr: f64 = flag_val(args, "--lr")
         .and_then(|s| s.parse().ok())
         .unwrap_or(3e-3);
@@ -522,6 +523,9 @@ fn cmd_train_lm(args: &[String]) -> Result<(), CoreError> {
         }
         (stream, n_docs)
     };
+    if pack_only {
+        return Ok(());
+    }
     while token_stream.len() < (seq_len + 2) * batch_size {
         let existing = token_stream.clone();
         token_stream.extend_from_slice(&existing);

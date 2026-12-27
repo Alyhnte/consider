@@ -20,6 +20,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 from safetensors.torch import load_file, save_file
 
 from .configuration_consider import (
@@ -143,16 +144,24 @@ class CognitiveBlock(nn.Module):
         q = apply_tmrope(q, tick_offset)
         k = apply_tmrope(k, tick_offset)
 
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-        if t > 1:
-            mask = torch.triu(
-                torch.full((t, t), -1e9, device=scores.device, dtype=scores.dtype),
-                diagonal=1,
+        if self.training and q.device.type == "cuda":
+            ctx = (
+                F.scaled_dot_product_attention(q, k, v, is_causal=(t > 1))
+                .transpose(1, 2)
+                .contiguous()
+                .view(b, t, d)
             )
-            scores = scores + mask.view(1, 1, t, t)
+        else:
+            scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+            if t > 1:
+                mask = torch.triu(
+                    torch.full((t, t), -1e9, device=scores.device, dtype=scores.dtype),
+                    diagonal=1,
+                )
+                scores = scores + mask.view(1, 1, t, t)
 
-        attn = F.softmax(scores, dim=-1)
-        ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(b, t, d)
+            attn = F.softmax(scores, dim=-1)
+            ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(b, t, d)
         attn_out = self.w_o(ctx)
 
         cms_out = torch.sigmoid(self.cms_gate(h_norm)) * torch.tanh(self.cms_proj(h_norm))
@@ -219,6 +228,7 @@ class ConsiderForOmniLM(_BaseModel):
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
         self.depth_head = AcousticDepthHead(config)
         self.duplex_head = nn.Linear(config.d_model, 3)
+        self.use_grad_checkpointing = False
 
     def forward(
         self,
@@ -246,7 +256,12 @@ class ConsiderForOmniLM(_BaseModel):
 
         x_streams = fused.unsqueeze(1).expand(-1, self.config.mhc_streams, -1, -1).contiguous()
         for blk in self.blocks:
-            x_streams = blk(x_streams, tick_offset=tick_offset)
+            if self.use_grad_checkpointing and self.training:
+                x_streams = _grad_checkpoint(
+                    blk, x_streams, tick_offset, use_reentrant=False
+                )
+            else:
+                x_streams = blk(x_streams, tick_offset=tick_offset)
         if extra_rule_steps > 0 and len(self.blocks) > 0:
             last_blk = self.blocks[-1]
             for _ in range(extra_rule_steps):
@@ -290,7 +305,7 @@ class RfsqStage(nn.Module):
         self.out_proj = nn.Linear(FSQ_DIM, latent_dim)
         self.scale = nn.Parameter(torch.ones(FSQ_DIM))
 
-    def forward(self, residual: torch.Tensor, stage_idx: int) -> torch.Tensor:
+    def forward_with_codes(self, residual: torch.Tensor, stage_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         factor = 0.6 ** stage_idx
         rescaled = residual * (1.0 / factor)
         z = self.in_proj(rescaled)
@@ -301,7 +316,19 @@ class RfsqStage(nn.Module):
         rounded = torch.round(bounded)
         q_ste = bounded + (rounded - bounded).detach()
         q_norm = (q_ste / half) * torch.sigmoid(self.scale).view(1, 1, FSQ_DIM)
-        return self.out_proj(q_norm) * factor
+        # Mixed-radix FSQ code in [0, 999] matching Rust `rfsq.rs`
+        bins = torch.clamp(torch.round(rounded + half), min=0).long()
+        codes = (
+            bins[..., 0] * (5 * 5 * 5)
+            + bins[..., 1] * (5 * 5)
+            + bins[..., 2] * 5
+            + bins[..., 3]
+        )
+        return self.out_proj(q_norm) * factor, codes
+
+    def forward(self, residual: torch.Tensor, stage_idx: int) -> torch.Tensor:
+        delta, _ = self.forward_with_codes(residual, stage_idx)
+        return delta
 
 
 class ConsiderAudioCodec(nn.Module):
@@ -332,6 +359,24 @@ class ConsiderAudioCodec(nn.Module):
         self.dec_up3 = nn.ConvTranspose1d(c2, c1, kernel_size=5, stride=5)
         self.dec_res3 = nn.Conv1d(c1, c1, kernel_size=7, padding=3)
         self.dec_up4 = nn.ConvTranspose1d(c1, 1, kernel_size=4, stride=4)
+
+    @torch.no_grad()
+    def encode_tokens(self, wav: torch.Tensor) -> list[torch.Tensor]:
+        """Encodes `[B, 1, T*1280]` audio into `K` discrete RFSQ token streams `[B, T]`."""
+        h1 = F.silu(self.enc_down1(wav))
+        h1 = h1 + F.silu(self.enc_res1(h1))
+        h2 = F.silu(self.enc_down2(h1))
+        h2 = h2 + F.silu(self.enc_res2(h2))
+        h3 = F.silu(self.enc_down3(h2))
+        h3 = h3 + F.silu(self.enc_res3(h3))
+        z = self.enc_down4(h3).transpose(1, 2)
+        residual = torch.tanh(z)
+        all_codes: list[torch.Tensor] = []
+        for idx, stage in enumerate(self.stages):
+            delta, codes = stage.forward_with_codes(residual, idx)
+            residual = residual - delta
+            all_codes.append(codes)
+        return all_codes
 
     def forward(self, wav: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         h1 = F.silu(self.enc_down1(wav))
