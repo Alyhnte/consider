@@ -2,10 +2,86 @@
 //! loader with automatic resampling into 16 kHz 80 ms (`1280`-sample) cognitive audio frames.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
 
 use cognitive_core::CoreError;
 use cognitive_media::LinearMonoResampler;
+
+/// One synchronized full-duplex 80 ms training sample from `duplex_manifest.jsonl`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DuplexManifestEntry {
+    pub text: String,
+    pub user_wav: String,
+    pub agent_wav: String,
+    /// Per-tick `[psi_end, psi_cue, emergency]` ground-truth targets for `MM-When2Speak`.
+    pub duplex_targets: Vec<[f32; 3]>,
+}
+
+/// Reads `duplex_manifest.jsonl` entries produced by `prepare_dataset.py`.
+pub fn load_duplex_manifest(path: impl AsRef<Path>) -> Result<Vec<DuplexManifestEntry>, CoreError> {
+    let content = fs::read_to_string(path.as_ref())
+        .map_err(|e| CoreError::Io(format!("read duplex manifest failed: {e}")))?;
+    let mut entries = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let item: DuplexManifestEntry = serde_json::from_str(trimmed)
+            .map_err(|e| CoreError::InvalidData(format!("invalid duplex manifest line: {e}")))?;
+        entries.push(item);
+    }
+    Ok(entries)
+}
+
+/// Loads all 80 ms (`1280`-sample @ 16 kHz) mono frames from either a single `.wav` file
+/// or recursively across a directory of `.wav` files, capped at `max_frames` when non-zero.
+pub fn load_wav_dir_or_file_80ms_frames(
+    path: impl AsRef<Path>,
+    max_frames: usize,
+) -> Result<Vec<Vec<f32>>, CoreError> {
+    let path = path.as_ref();
+    let mut wav_paths: Vec<PathBuf> = Vec::new();
+    if path.is_dir() {
+        collect_wav_paths(path, &mut wav_paths)?;
+        wav_paths.sort();
+    } else {
+        wav_paths.push(path.to_path_buf());
+    }
+
+    let mut all_frames = Vec::new();
+    for wp in wav_paths {
+        if let Ok(frames) = load_wav_80ms_frames(&wp) {
+            for f in frames {
+                all_frames.push(f);
+                if max_frames > 0 && all_frames.len() >= max_frames {
+                    return Ok(all_frames);
+                }
+            }
+        }
+    }
+    Ok(all_frames)
+}
+
+fn collect_wav_paths(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CoreError> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| CoreError::Io(format!("read wav dir failed: {e}")))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_wav_paths(&p, out)?;
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+        {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
 
 /// Reads UTF-8 text documents from a `.txt` file, `.jsonl` (`{"text": "..."}`), or directory.
 pub fn load_text_corpus(path: impl AsRef<Path>) -> Result<Vec<String>, CoreError> {

@@ -66,6 +66,59 @@ impl CognitiveLmConfig {
         }
     }
 
+    /// Medium-scale multilingual Omni-LLM (~450M params) trainable with gradient accumulation
+    /// on a 24 GB workstation GPU (e.g. RX 7900 XTX) or multi-GPU cluster.
+    #[must_use]
+    pub fn consider_medium() -> Self {
+        Self {
+            vocab_size: 32_768,
+            audio_vocab_size: FSQ_VOCAB_SIZE,
+            num_audio_codebooks: 8,
+            d_model: 1024,
+            num_layers: 20,
+            num_heads: 16,
+            ffn_dim: 3072,
+            mhc_streams: 4,
+            depth_dim: 512,
+            max_seq_len: 4096,
+        }
+    }
+
+    /// Base-scale multilingual Omni-LLM (~1.2B params) with no architectural ceiling —
+    /// any custom `(d_model, num_layers, num_heads, ffn_dim)` scales identically.
+    #[must_use]
+    pub fn consider_base() -> Self {
+        Self {
+            vocab_size: 32_768,
+            audio_vocab_size: FSQ_VOCAB_SIZE,
+            num_audio_codebooks: 8,
+            d_model: 1536,
+            num_layers: 28,
+            num_heads: 24,
+            ffn_dim: 4608,
+            mhc_streams: 4,
+            depth_dim: 512,
+            max_seq_len: 4096,
+        }
+    }
+
+    /// Estimates total trainable parameter count for capacity planning across GPUs/clusters.
+    #[must_use]
+    pub fn estimate_params(&self) -> usize {
+        let d = self.d_model;
+        let k = self.num_audio_codebooks;
+        let emb = self.vocab_size * d + 2 * k * self.audio_vocab_size * d;
+        // Per CognitiveBlock: Q,K,V,O (4*d^2) + CMS proj+gate (2*d^2) + SwiGLU (3*d*ffn)
+        let per_layer = 6 * d * d + 3 * d * self.ffn_dim + 2 * d;
+        let lm_head = d * self.vocab_size;
+        let depth = (2 * d * self.depth_dim)
+            + k * (self.audio_vocab_size * self.depth_dim
+                + self.depth_dim * self.depth_dim
+                + self.depth_dim * self.audio_vocab_size);
+        let duplex = d * 3 + 3;
+        emb + self.num_layers * per_layer + d + lm_head + depth + duplex
+    }
+
     /// Fast unit/integration test configuration verifying exact architecture & convergence.
     #[must_use]
     pub fn tiny_test(vocab_size: usize) -> Self {

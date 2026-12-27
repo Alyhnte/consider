@@ -66,6 +66,19 @@ class ConsiderConfig(_BaseConfig):
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         return cls(**data)
 
+    @classmethod
+    def preset(cls, name: str, vocab_size: int = 32_768) -> "ConsiderConfig":
+        presets: dict[str, dict[str, int]] = {
+            "tiny": dict(d_model=64, num_layers=2, num_heads=4, ffn_dim=128, num_audio_codebooks=4, depth_dim=48, max_seq_len=128),
+            "nano": dict(d_model=384, num_layers=6, num_heads=6, ffn_dim=1024, num_audio_codebooks=4, depth_dim=256, max_seq_len=1024),
+            "small": dict(d_model=768, num_layers=12, num_heads=12, ffn_dim=2048, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048),
+            "medium": dict(d_model=1024, num_layers=20, num_heads=16, ffn_dim=3072, num_audio_codebooks=8, depth_dim=512, max_seq_len=4096),
+            "base": dict(d_model=1536, num_layers=28, num_heads=24, ffn_dim=4608, num_audio_codebooks=8, depth_dim=512, max_seq_len=4096),
+        }
+        if name not in presets:
+            raise ValueError(f"Unknown preset `{name}`. Choose from {list(presets.keys())}")
+        return cls(vocab_size=vocab_size, **presets[name])
+
 
 @dataclass
 class ConsiderAudioCodecConfig:

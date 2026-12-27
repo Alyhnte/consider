@@ -1,18 +1,23 @@
 #![recursion_limit = "256"]
 //! Native Rust training CLI (`cognitive-train`) for the `consider` Multilingual Omni-LLM stack.
 //!
+//! Runs natively on AMD Radeon RX 7900 XTX / NVIDIA / Apple / Intel GPUs via `--features gpu`
+//! (`burn/wgpu`) or CPU (`NdArray`), with no parameter-size ceiling (`tiny`, `nano`, `small`,
+//! `medium`, `base`, or arbitrary `--d-model` / `--num-layers` / `--num-heads` / `--ffn-dim`).
+//!
 //! Subcommands:
 //! - `train-tokenizer --data <path> --out <tokenizer.json> [--vocab-size 32768]`
-//! - `train-codec --wav <file.wav> --out-dir <dir> [--steps 80] [--lr 0.004]`
-//! - `train-lm --data <path> --tokenizer <tokenizer.json> --out-dir <dir> [--preset tiny|nano|small] [--steps 40]`
-//! - `export-onnx --lm-dir <dir> --codec-dir <dir> --out-dir <dir> [--seq-len 8]`
-//! - `demo-pipeline --out-dir <dir> [--steps 20]`
+//! - `train-codec     --wav <file_or_dir> --out-dir <dir> [--steps 200] [--batch-size 4] [--resume <dir>]`
+//! - `train-lm        --data <path> --tokenizer <tok.json> --out-dir <dir> [--preset tiny|nano|small|medium|base] [--steps 500] [--resume <dir>]`
+//! - `export-onnx     [--lm-dir <dir>] [--codec-dir <dir>] --out-dir <dir> [--seq-len 8]`
+//! - `demo-pipeline   --out-dir <dir> [--steps 20]`
 
 pub mod data;
 
 use std::f32::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use burn::backend::Autodiff;
 use burn::grad_clipping::GradientClippingConfig;
@@ -21,12 +26,15 @@ use burn::optim::{AdamWConfig, GradientsParams, Optimizer};
 use burn::prelude::*;
 
 use cognitive_codec::{
-    AudioCodecConfig, RfsqAudioCodec, reconstruction_loss, save_codec_safetensors,
+    AudioCodecConfig, RfsqAudioCodec, load_codec_safetensors, reconstruction_loss,
+    save_codec_safetensors,
 };
 use cognitive_core::CoreError;
 use cognitive_export::{export_codec_to_onnx, export_lm_to_onnx};
-use cognitive_lm::{CognitiveLm, CognitiveLmConfig, omni_training_loss, save_lm_safetensors};
-use cognitive_tokenizer::{MorphBpeConfig, MorphBpeTokenizer, Tokenizer};
+use cognitive_lm::{
+    CognitiveLm, CognitiveLmConfig, load_lm_safetensors, omni_training_loss, save_lm_safetensors,
+};
+use cognitive_tokenizer::{MorphBpeConfig, MorphBpeTokenizer, SpecialTokens, Tokenizer};
 
 #[cfg(feature = "gpu")]
 type ActiveBackend = burn::backend::Wgpu<f32, i32>;
@@ -34,6 +42,17 @@ type ActiveBackend = burn::backend::Wgpu<f32, i32>;
 type ActiveBackend = burn::backend::NdArray<f32>;
 
 type TrainBackend = Autodiff<ActiveBackend>;
+
+fn active_backend_name() -> &'static str {
+    #[cfg(feature = "gpu")]
+    {
+        "WGPU/Vulkan GPU (burn/wgpu)"
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        "CPU (NdArray)"
+    }
+}
 
 fn main() -> Result<(), CoreError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -56,18 +75,33 @@ fn main() -> Result<(), CoreError> {
 
 fn print_usage() {
     println!(
-        "cognitive-train — Native Rust Omni-LLM Trainer & Universal ONNX/SafeTensors Exporter\n\
+        "cognitive-train — Native Rust Omni-LLM Trainer & Universal ONNX/SafeTensors Exporter ({})\n\
          SUBCOMMANDS:\n\
-         \x20 train-tokenizer --data <path> --out <tokenizer.json> [--vocab-size 32768]\n\
-         \x20 train-codec     --wav <file.wav> --out-dir <dir> [--steps 60] [--lr 0.004]\n\
-         \x20 train-lm        --data <path> --tokenizer <tok.json> --out-dir <dir> [--preset tiny|nano|small] [--steps 40] [--seq-len 8]\n\
+         \x20 train-tokenizer --data <path> --out <tokenizer.json> [--vocab-size 32768] [--min-freq 2]\n\
+         \x20 train-codec     --wav <file_or_dir> --out-dir <dir> [--steps 200] [--batch-size 4] [--frames-per-clip 4] [--lr 0.003] [--base-channels 32] [--latent-dim 64] [--rfsq-stages 8] [--save-every 50] [--resume <dir>]\n\
+         \x20 train-lm        --data <path> --tokenizer <tok.json> --out-dir <dir> [--preset tiny|nano|small|medium|base] [--d-model N] [--num-layers N] [--num-heads N] [--ffn-dim N] [--max-seq-len N] [--batch-size 4] [--seq-len 64] [--steps 500] [--lr 0.001] [--warmup-steps 20] [--codec-dir <dir>] [--duplex-manifest <jsonl>] [--save-every 100] [--resume <dir>]\n\
          \x20 export-onnx     [--lm-dir <dir>] [--codec-dir <dir>] --out-dir <dir> [--seq-len 8]\n\
-         \x20 demo-pipeline   --out-dir <dir> [--steps 25]"
+         \x20 demo-pipeline   --out-dir <dir> [--steps 25]",
+        active_backend_name()
     );
 }
 
 fn flag_val(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+fn cosine_lr(step: usize, total_steps: usize, warmup_steps: usize, max_lr: f64, min_lr: f64) -> f64 {
+    if total_steps <= 1 {
+        return max_lr;
+    }
+    let w = warmup_steps.min(total_steps / 2);
+    if w > 0 && step < w {
+        return max_lr * ((step + 1) as f64 / w as f64);
+    }
+    let progress = ((step.saturating_sub(w)) as f64 / (total_steps.saturating_sub(w).max(1)) as f64)
+        .clamp(0.0, 1.0);
+    let cos_decay = 0.5 * (1.0 + (std::f64::consts::PI * progress).cos());
+    min_lr + (max_lr - min_lr) * cos_decay
 }
 
 fn cmd_train_tokenizer(args: &[String]) -> Result<(), CoreError> {
@@ -78,14 +112,18 @@ fn cmd_train_tokenizer(args: &[String]) -> Result<(), CoreError> {
     let vocab_size = flag_val(args, "--vocab-size")
         .and_then(|s| s.parse().ok())
         .unwrap_or(32_768_usize);
+    let min_frequency = flag_val(args, "--min-freq")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2_usize);
 
+    let t0 = Instant::now();
     let docs = data::load_text_corpus(&data_path)?;
     let refs: Vec<&str> = docs.iter().map(String::as_str).collect();
     let tok = MorphBpeTokenizer::train(
         &refs,
         MorphBpeConfig {
             vocab_size,
-            min_frequency: 2,
+            min_frequency,
             use_morph_constraints: true,
         },
     )?;
@@ -97,68 +135,207 @@ fn cmd_train_tokenizer(args: &[String]) -> Result<(), CoreError> {
     }
     tok.save_json(&out_path)?;
     println!(
-        "[cognitive-train] MorphBPE saved to `{out_path}` (vocab_size={}, merges={})",
+        "[cognitive-train] MorphBPE saved to `{out_path}` (docs={}, vocab_size={}, merges={}, elapsed={:.2}s)",
+        docs.len(),
         tok.vocab_size(),
-        tok.num_merges()
+        tok.num_merges(),
+        t0.elapsed().as_secs_f32()
     );
     Ok(())
 }
 
 fn cmd_train_codec(args: &[String]) -> Result<(), CoreError> {
     let wav_path = flag_val(args, "--wav")
-        .ok_or_else(|| CoreError::InvalidConfig("missing --wav <file.wav>".into()))?;
+        .ok_or_else(|| CoreError::InvalidConfig("missing --wav <file_or_dir>".into()))?;
     let out_dir = flag_val(args, "--out-dir")
         .ok_or_else(|| CoreError::InvalidConfig("missing --out-dir <dir>".into()))?;
     let steps: usize = flag_val(args, "--steps")
         .and_then(|s| s.parse().ok())
         .unwrap_or(60);
+    let batch_size: usize = flag_val(args, "--batch-size")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2)
+        .max(1);
+    let frames_per_clip: usize = flag_val(args, "--frames-per-clip")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4)
+        .max(1);
+    let max_frames: usize = flag_val(args, "--max-frames")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4096);
     let lr: f64 = flag_val(args, "--lr")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(4e-3);
+        .unwrap_or(3e-3);
+    let min_lr: f64 = flag_val(args, "--min-lr")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(lr * 0.1);
+    let warmup_steps: usize = flag_val(args, "--warmup-steps")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or((steps / 10).min(20));
+    let save_every: usize = flag_val(args, "--save-every")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let base_channels: usize = flag_val(args, "--base-channels")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16);
+    let latent_dim: usize = flag_val(args, "--latent-dim")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(32);
+    let num_rfsq_stages: usize = flag_val(args, "--rfsq-stages")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8);
 
-    let frames = data::load_wav_80ms_frames(&wav_path)?;
+    let frames = data::load_wav_dir_or_file_80ms_frames(&wav_path, max_frames)?;
     if frames.is_empty() {
         return Err(CoreError::InvalidData(
-            "WAV file must contain at least one 80 ms frame (>= 1280 samples @ 16 kHz)".into(),
+            "WAV source must contain at least one 80 ms frame (>= 1280 samples @ 16 kHz)".into(),
         ));
     }
-    let n_frames = frames.len().min(8);
-    let mut flat = Vec::with_capacity(n_frames * 1280);
-    for f in &frames[..n_frames] {
-        flat.extend_from_slice(f);
-    }
 
+    let clip_frames = frames_per_clip.min(frames.len());
+    let eff_batch = batch_size.min((frames.len() / clip_frames).max(1));
     let device: <TrainBackend as Backend>::Device = Default::default();
-    let cfg = AudioCodecConfig {
-        sample_rate_hz: 16_000,
-        frame_samples: 1280,
-        base_channels: 16,
-        latent_dim: 32,
-        num_rfsq_stages: 8,
+
+    let (mut codec, cfg) = if let Some(resume_dir) = flag_val(args, "--resume") {
+        let (loaded, loaded_cfg) = load_codec_safetensors::<TrainBackend>(&resume_dir, &device)?;
+        println!("[cognitive-train::codec] Resumed SafeTensors checkpoint from `{resume_dir}`");
+        (loaded, loaded_cfg)
+    } else {
+        let cfg = AudioCodecConfig {
+            sample_rate_hz: 16_000,
+            frame_samples: 1280,
+            base_channels,
+            latent_dim,
+            num_rfsq_stages,
+        };
+        (RfsqAudioCodec::<TrainBackend>::new(&cfg, &device), cfg)
     };
-    let mut codec = RfsqAudioCodec::<TrainBackend>::new(&cfg, &device);
+
+    println!(
+        "[cognitive-train::codec] backend={} | frames={} ({:.1}s) | batch={}x{} ({}ms) | C={} D={} K={} | multi-scale STFT+Mel loss",
+        active_backend_name(),
+        frames.len(),
+        (frames.len() as f32) * 0.08,
+        eff_batch,
+        clip_frames,
+        clip_frames * 80,
+        cfg.base_channels,
+        cfg.latent_dim,
+        cfg.num_rfsq_stages
+    );
+
     let mut optim = AdamWConfig::new()
         .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
         .init();
-    let wav = Tensor::<TrainBackend, 1>::from_floats(flat.as_slice(), &device)
-        .reshape([1, 1, n_frames * 1280]);
 
+    let t0 = Instant::now();
     let mut last_loss = 0.0_f32;
+    let total_chunks = (frames.len() / clip_frames).max(1);
+    let log_every = (steps / 10).max(1);
+
     for step in 0..steps {
-        let out = codec.forward(wav.clone());
-        let loss = reconstruction_loss(wav.clone(), out.reconstructed, out.rfsq.residual_loss);
-        last_loss = loss.clone().into_scalar();
-        if step == 0 || (step + 1) == steps {
-            println!("[cognitive-train::codec] step {}/{steps} loss={last_loss:.4}", step + 1);
+        let mut flat = Vec::with_capacity(eff_batch * clip_frames * 1280);
+        for bi in 0..eff_batch {
+            let chunk_idx = (step * eff_batch + bi) % total_chunks;
+            let start = chunk_idx * clip_frames;
+            for fi in 0..clip_frames {
+                let idx = (start + fi) % frames.len();
+                flat.extend_from_slice(&frames[idx]);
+            }
         }
+
+        let wav = Tensor::<TrainBackend, 1>::from_floats(flat.as_slice(), &device)
+            .reshape([eff_batch, 1, clip_frames * 1280]);
+        let cur_lr = cosine_lr(step, steps, warmup_steps, lr, min_lr);
+
+        let out = codec.forward(wav.clone());
+        let loss = reconstruction_loss(wav, out.reconstructed, out.rfsq.residual_loss);
+        last_loss = loss.clone().into_scalar();
+
+        if step == 0 || (step + 1) % log_every == 0 || (step + 1) == steps {
+            let elapsed = t0.elapsed().as_secs_f32().max(1e-4);
+            println!(
+                "[cognitive-train::codec] step {}/{steps} loss={last_loss:.4} lr={cur_lr:.2e} ({:.1} step/s)",
+                step + 1,
+                (step + 1) as f32 / elapsed
+            );
+        }
+
         let grads = loss.backward();
         let grads = GradientsParams::from_grads(grads, &codec);
-        codec = optim.step(lr, codec, grads);
+        codec = optim.step(cur_lr, codec, grads);
+
+        if save_every > 0 && (step + 1) % save_every == 0 && (step + 1) < steps {
+            save_codec_safetensors(&codec.valid(), &cfg, &out_dir)?;
+        }
     }
 
     save_codec_safetensors(&codec.valid(), &cfg, &out_dir)?;
-    println!("[cognitive-train] Saved SafeTensors RFSQ codec to `{out_dir}` (final_loss={last_loss:.4})");
+    println!(
+        "[cognitive-train] Saved SafeTensors RFSQ codec to `{out_dir}` (final_loss={last_loss:.4}, elapsed={:.2}s)",
+        t0.elapsed().as_secs_f32()
+    );
     Ok(())
+}
+
+struct PreparedAudioStream {
+    /// Flattened user RFSQ code stream `[K][total_frames]`.
+    user_codes: Vec<Vec<i32>>,
+    /// Flattened agent RFSQ code stream `[K][total_frames]`.
+    agent_codes: Vec<Vec<i32>>,
+    /// Flattened duplex `[psi_end, psi_cue, emergency]` targets `[total_frames]`.
+    duplex_targets: Vec<[f32; 3]>,
+}
+
+fn prepare_audio_streams_from_manifest(
+    codec_dir: &str,
+    manifest_path: &str,
+    k_lm: usize,
+    audio_vocab_size: usize,
+) -> Result<PreparedAudioStream, CoreError> {
+    let entries = data::load_duplex_manifest(manifest_path)?;
+    if entries.is_empty() {
+        return Err(CoreError::InvalidData("duplex manifest is empty".into()));
+    }
+    let cpu_dev: <burn::backend::NdArray<f32> as Backend>::Device = Default::default();
+    let (codec, _cfg) = load_codec_safetensors::<burn::backend::NdArray<f32>>(codec_dir, &cpu_dev)?;
+
+    let mut user_codes = vec![Vec::<i32>::new(); k_lm];
+    let mut agent_codes = vec![Vec::<i32>::new(); k_lm];
+    let mut duplex_targets = Vec::<[f32; 3]>::new();
+
+    for entry in entries.iter().take(64) {
+        let u_frames = data::load_wav_80ms_frames(&entry.user_wav).unwrap_or_default();
+        let a_frames = data::load_wav_80ms_frames(&entry.agent_wav).unwrap_or_default();
+        let n = u_frames.len().min(a_frames.len()).min(entry.duplex_targets.len());
+        if n == 0 {
+            continue;
+        }
+        let u_flat: Vec<f32> = u_frames[..n].iter().flat_map(|f| f.iter().copied()).collect();
+        let a_flat: Vec<f32> = a_frames[..n].iter().flat_map(|f| f.iter().copied()).collect();
+        let u_wav = Tensor::<burn::backend::NdArray<f32>, 1>::from_floats(u_flat.as_slice(), &cpu_dev)
+            .reshape([1, 1, n * 1280]);
+        let a_wav = Tensor::<burn::backend::NdArray<f32>, 1>::from_floats(a_flat.as_slice(), &cpu_dev)
+            .reshape([1, 1, n * 1280]);
+
+        let u_rfsq = codec.forward(u_wav).rfsq.codes;
+        let a_rfsq = codec.forward(a_wav).rfsq.codes;
+        for t in 0..n {
+            for k in 0..k_lm {
+                let uc = u_rfsq.get(k).map_or(0, |s| s[0][t] as usize % audio_vocab_size) as i32;
+                let ac = a_rfsq.get(k).map_or(0, |s| s[0][t] as usize % audio_vocab_size) as i32;
+                user_codes[k].push(uc);
+                agent_codes[k].push(ac);
+            }
+            duplex_targets.push(entry.duplex_targets[t]);
+        }
+    }
+
+    Ok(PreparedAudioStream {
+        user_codes,
+        agent_codes,
+        duplex_targets,
+    })
 }
 
 fn cmd_train_lm(args: &[String]) -> Result<(), CoreError> {
@@ -174,72 +351,225 @@ fn cmd_train_lm(args: &[String]) -> Result<(), CoreError> {
         .unwrap_or(30);
     let seq_len: usize = flag_val(args, "--seq-len")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(8);
+        .unwrap_or(8)
+        .max(2);
+    let batch_size: usize = flag_val(args, "--batch-size")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4)
+        .max(1);
+    let lr: f64 = flag_val(args, "--lr")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3e-3);
+    let min_lr: f64 = flag_val(args, "--min-lr")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(lr * 0.1);
+    let warmup_steps: usize = flag_val(args, "--warmup-steps")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or((steps / 10).min(20));
+    let save_every: usize = flag_val(args, "--save-every")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
 
     let tok = MorphBpeTokenizer::load_json(&tok_path)?;
     let docs = data::load_text_corpus(&data_path)?;
 
-    let mut cfg = match preset.as_str() {
-        "nano" => CognitiveLmConfig::consider_nano(),
-        "small" => CognitiveLmConfig::consider_small(),
-        _ => CognitiveLmConfig::tiny_test(tok.vocab_size()),
-    };
-    cfg.vocab_size = tok.vocab_size();
+    // Pack all corpus documents into a continuous BOS..EOS token stream so large corpora
+    // (BILGEM-AI + SmolLM + FineWeb-2) stream cleanly across any number of steps!
+    let mut token_stream = Vec::with_capacity(docs.len() * 32);
+    for doc in &docs {
+        token_stream.push(SpecialTokens::BOS as i32);
+        for id in tok.encode(doc) {
+            token_stream.push(id as i32);
+        }
+        token_stream.push(SpecialTokens::EOS as i32);
+    }
+    while token_stream.len() < (seq_len + 2) * batch_size {
+        let existing = token_stream.clone();
+        token_stream.extend_from_slice(&existing);
+    }
 
     let device: <TrainBackend as Backend>::Device = Default::default();
-    let mut model = CognitiveLm::<TrainBackend>::new(&cfg, &device);
+    let (mut model, cfg) = if let Some(resume_dir) = flag_val(args, "--resume") {
+        let (loaded, loaded_cfg) = load_lm_safetensors::<TrainBackend>(&resume_dir, &device)?;
+        println!("[cognitive-train::lm] Resumed SafeTensors checkpoint from `{resume_dir}`");
+        (loaded, loaded_cfg)
+    } else {
+        let mut cfg = match preset.as_str() {
+            "nano" => CognitiveLmConfig::consider_nano(),
+            "small" => CognitiveLmConfig::consider_small(),
+            "medium" => CognitiveLmConfig::consider_medium(),
+            "base" => CognitiveLmConfig::consider_base(),
+            _ => CognitiveLmConfig::tiny_test(tok.vocab_size()),
+        };
+        cfg.vocab_size = tok.vocab_size();
+        // Unrestricted custom sizing overrides (no parameter ceiling!)
+        if let Some(v) = flag_val(args, "--d-model").and_then(|s| s.parse().ok()) {
+            cfg.d_model = v;
+        }
+        if let Some(v) = flag_val(args, "--num-layers").and_then(|s| s.parse().ok()) {
+            cfg.num_layers = v;
+        }
+        if let Some(v) = flag_val(args, "--num-heads").and_then(|s| s.parse().ok()) {
+            cfg.num_heads = v;
+        }
+        if let Some(v) = flag_val(args, "--ffn-dim").and_then(|s| s.parse().ok()) {
+            cfg.ffn_dim = v;
+        }
+        if let Some(v) = flag_val(args, "--max-seq-len").and_then(|s| s.parse().ok()) {
+            cfg.max_seq_len = v;
+        }
+        if let Some(v) = flag_val(args, "--audio-codebooks").and_then(|s| s.parse().ok()) {
+            cfg.num_audio_codebooks = v;
+        }
+        if let Some(v) = flag_val(args, "--depth-dim").and_then(|s| s.parse().ok()) {
+            cfg.depth_dim = v;
+        }
+        (CognitiveLm::<TrainBackend>::new(&cfg, &device), cfg)
+    };
+
+    let audio_stream = match (flag_val(args, "--codec-dir"), flag_val(args, "--duplex-manifest")) {
+        (Some(cdir), Some(mpath)) => {
+            let s = prepare_audio_streams_from_manifest(
+                &cdir,
+                &mpath,
+                cfg.num_audio_codebooks,
+                cfg.audio_vocab_size,
+            )?;
+            println!(
+                "[cognitive-train::lm] Loaded {} real 80 ms RFSQ full-duplex audio ticks from `{mpath}`",
+                s.duplex_targets.len()
+            );
+            Some(s)
+        }
+        _ => None,
+    };
+
+    println!(
+        "[cognitive-train::lm] backend={} | preset={preset} | ~{:.2}M params (d={}, L={}, H={}, ffn={}, V={}, K={}) | docs={} tokens={} | batch={}x{}",
+        active_backend_name(),
+        cfg.estimate_params() as f64 / 1_000_000.0,
+        cfg.d_model,
+        cfg.num_layers,
+        cfg.num_heads,
+        cfg.ffn_dim,
+        cfg.vocab_size,
+        cfg.num_audio_codebooks,
+        docs.len(),
+        token_stream.len(),
+        batch_size,
+        seq_len
+    );
+
     let mut optim = AdamWConfig::new()
         .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
         .init();
 
-    // Build multilingual text + aligned RFSQ audio + duplex batch
-    let batch = docs.len().min(4);
-    let mut in_text = Vec::with_capacity(batch * seq_len);
-    let mut tgt_text = Vec::with_capacity(batch * seq_len);
-    for doc in &docs[..batch] {
-        let ids = tok.encode(doc);
-        for t in 0..seq_len {
-            in_text.push(ids[t % ids.len()] as i32);
-            tgt_text.push(ids[(t + 1) % ids.len()] as i32);
-        }
-    }
-    let in_txt_t = Tensor::<TrainBackend, 1, Int>::from_ints(in_text.as_slice(), &device)
-        .reshape([batch, seq_len]);
-    let tgt_txt_t = Tensor::<TrainBackend, 1, Int>::from_ints(tgt_text.as_slice(), &device)
-        .reshape([batch, seq_len]);
-
-    let mut u_aud = Vec::with_capacity(cfg.num_audio_codebooks);
-    let mut a_aud = Vec::with_capacity(cfg.num_audio_codebooks);
-    let mut t_aud = Vec::with_capacity(cfg.num_audio_codebooks);
-    for k in 0..cfg.num_audio_codebooks {
-        let vals: Vec<i32> = (0..(batch * seq_len))
-            .map(|idx| ((idx * 7 + k * 23) % cfg.audio_vocab_size) as i32)
-            .collect();
-        let tv = Tensor::<TrainBackend, 1, Int>::from_ints(vals.as_slice(), &device)
-            .reshape([batch, seq_len]);
-        u_aud.push(tv.clone());
-        a_aud.push(tv.clone());
-        t_aud.push(tv);
-    }
-    let dup_vals = vec![0.25_f32; batch * seq_len * 3];
-    let tgt_dup = Tensor::<TrainBackend, 1>::from_floats(dup_vals.as_slice(), &device)
-        .reshape([batch, seq_len, 3]);
-
+    let t0 = Instant::now();
     let mut last_loss = 0.0_f32;
+    let stream_usable = token_stream.len() - seq_len - 1;
+    let log_every = (steps / 10).max(1);
+
     for step in 0..steps {
-        let out = model.forward_train(in_txt_t.clone(), &u_aud, &a_aud, &t_aud, 0, 0);
-        let losses = omni_training_loss(&out, tgt_txt_t.clone(), &t_aud, tgt_dup.clone());
-        last_loss = losses.total.clone().into_scalar();
-        if step == 0 || (step + 1) == steps {
-            println!("[cognitive-train::lm] step {}/{steps} loss={last_loss:.4}", step + 1);
+        let mut in_text = Vec::with_capacity(batch_size * seq_len);
+        let mut tgt_text = Vec::with_capacity(batch_size * seq_len);
+        for bi in 0..batch_size {
+            // Deterministic stride across the full packed corpus
+            let off = ((step * batch_size + bi) * seq_len) % stream_usable.max(1);
+            in_text.extend_from_slice(&token_stream[off..off + seq_len]);
+            tgt_text.extend_from_slice(&token_stream[off + 1..off + 1 + seq_len]);
         }
+
+        let in_txt_t = Tensor::<TrainBackend, 1, Int>::from_ints(in_text.as_slice(), &device)
+            .reshape([batch_size, seq_len]);
+        let tgt_txt_t = Tensor::<TrainBackend, 1, Int>::from_ints(tgt_text.as_slice(), &device)
+            .reshape([batch_size, seq_len]);
+
+        let mut u_aud = Vec::with_capacity(cfg.num_audio_codebooks);
+        let mut a_aud = Vec::with_capacity(cfg.num_audio_codebooks);
+        let mut t_aud = Vec::with_capacity(cfg.num_audio_codebooks);
+        let mut dup_vals = Vec::with_capacity(batch_size * seq_len * 3);
+
+        if let Some(ref astream) = audio_stream
+            && astream.duplex_targets.len() > seq_len
+        {
+            let a_usable = astream.duplex_targets.len() - seq_len - 1;
+            for k in 0..cfg.num_audio_codebooks {
+                let mut uv = Vec::with_capacity(batch_size * seq_len);
+                let mut av = Vec::with_capacity(batch_size * seq_len);
+                let mut tv = Vec::with_capacity(batch_size * seq_len);
+                for bi in 0..batch_size {
+                    let off = ((step * batch_size + bi) * seq_len) % a_usable.max(1);
+                    uv.extend_from_slice(&astream.user_codes[k][off..off + seq_len]);
+                    av.extend_from_slice(&astream.agent_codes[k][off..off + seq_len]);
+                    tv.extend_from_slice(&astream.agent_codes[k][off + 1..off + 1 + seq_len]);
+                }
+                u_aud.push(
+                    Tensor::<TrainBackend, 1, Int>::from_ints(uv.as_slice(), &device)
+                        .reshape([batch_size, seq_len]),
+                );
+                a_aud.push(
+                    Tensor::<TrainBackend, 1, Int>::from_ints(av.as_slice(), &device)
+                        .reshape([batch_size, seq_len]),
+                );
+                t_aud.push(
+                    Tensor::<TrainBackend, 1, Int>::from_ints(tv.as_slice(), &device)
+                        .reshape([batch_size, seq_len]),
+                );
+            }
+            for bi in 0..batch_size {
+                let off = ((step * batch_size + bi) * seq_len) % a_usable.max(1);
+                for t in 0..seq_len {
+                    dup_vals.extend_from_slice(&astream.duplex_targets[off + t]);
+                }
+            }
+        } else {
+            for k in 0..cfg.num_audio_codebooks {
+                let vals: Vec<i32> = (0..(batch_size * seq_len))
+                    .map(|idx| ((idx * 7 + k * 23) % cfg.audio_vocab_size) as i32)
+                    .collect();
+                let tv = Tensor::<TrainBackend, 1, Int>::from_ints(vals.as_slice(), &device)
+                    .reshape([batch_size, seq_len]);
+                u_aud.push(tv.clone());
+                a_aud.push(tv.clone());
+                t_aud.push(tv);
+            }
+            dup_vals.resize(batch_size * seq_len * 3, 0.25_f32);
+        }
+
+        let tgt_dup = Tensor::<TrainBackend, 1>::from_floats(dup_vals.as_slice(), &device)
+            .reshape([batch_size, seq_len, 3]);
+
+        let cur_lr = cosine_lr(step, steps, warmup_steps, lr, min_lr);
+        let out = model.forward_train(in_txt_t, &u_aud, &a_aud, &t_aud, 0, 0);
+        let losses = omni_training_loss(&out, tgt_txt_t, &t_aud, tgt_dup);
+        last_loss = losses.total.clone().into_scalar();
+
+        if step == 0 || (step + 1) % log_every == 0 || (step + 1) == steps {
+            let txt_l: f32 = losses.text_ce.into_scalar();
+            let aud_l: f32 = losses.audio_ce.into_scalar();
+            let dup_l: f32 = losses.duplex_mse.into_scalar();
+            let elapsed = t0.elapsed().as_secs_f32().max(1e-4);
+            let tok_s = ((step + 1) * batch_size * seq_len) as f32 / elapsed;
+            println!(
+                "[cognitive-train::lm] step {}/{steps} total={last_loss:.4} (text={txt_l:.4}, audio={aud_l:.4}, dup={dup_l:.4}) lr={cur_lr:.2e} ({tok_s:.0} tok/s)",
+                step + 1
+            );
+        }
+
         let grads = losses.total.backward();
         let grads = GradientsParams::from_grads(grads, &model);
-        model = optim.step(8e-3, model, grads);
+        model = optim.step(cur_lr, model, grads);
+
+        if save_every > 0 && (step + 1) % save_every == 0 && (step + 1) < steps {
+            save_lm_safetensors(&model.valid(), &cfg, &out_dir)?;
+        }
     }
 
     save_lm_safetensors(&model.valid(), &cfg, &out_dir)?;
-    println!("[cognitive-train] Saved SafeTensors CognitiveLm to `{out_dir}` (final_loss={last_loss:.4})");
+    println!(
+        "[cognitive-train] Saved SafeTensors CognitiveLm to `{out_dir}` (final_loss={last_loss:.4}, elapsed={:.2}s)",
+        t0.elapsed().as_secs_f32()
+    );
     Ok(())
 }
 
@@ -258,12 +588,18 @@ fn cmd_export_onnx(args: &[String]) -> Result<(), CoreError> {
     if let Some(codec_dir) = flag_val(args, "--codec-dir") {
         let p = out_dir.join("codec.onnx");
         let n = export_codec_to_onnx(&codec_dir, &p)?;
-        println!("[cognitive-train] Exported ONNX Opset 18 codec -> `{}` ({n} bytes)", p.display());
+        println!(
+            "[cognitive-train] Exported ONNX Opset 18 codec -> `{}` ({n} bytes)",
+            p.display()
+        );
     }
     if let Some(lm_dir) = flag_val(args, "--lm-dir") {
         let p = out_dir.join("model.onnx");
         let n = export_lm_to_onnx(&lm_dir, &p, seq_len, rule_steps)?;
-        println!("[cognitive-train] Exported ONNX Opset 18 LM -> `{}` ({n} bytes)", p.display());
+        println!(
+            "[cognitive-train] Exported ONNX Opset 18 LM -> `{}` ({n} bytes)",
+            p.display()
+        );
     }
     Ok(())
 }
@@ -279,7 +615,6 @@ fn cmd_demo_pipeline(args: &[String]) -> Result<(), CoreError> {
     fs::create_dir_all(&out_dir)
         .map_err(|e| CoreError::Io(format!("create demo out dir failed: {e}")))?;
 
-    // 1. Synthesize multilingual corpus (.jsonl) and 16 kHz audio (.wav)
     let corpus_path = out_dir.join("corpus.jsonl");
     let jsonl = concat!(
         "{\"text\":\"Merhaba dünya, kırmızı kabloyu kesmeden dur! Evlerimizden geliyorum.\"}\n",
@@ -299,7 +634,6 @@ fn cmd_demo_pipeline(args: &[String]) -> Result<(), CoreError> {
         .collect();
     data::write_wav_pcm16_16k(&wav_path, &pcm)?;
 
-    // 2. Train MorphBPE -> RfsqAudioCodec -> CognitiveLm -> Export ONNX Opset 17
     let tok_path = out_dir.join("tokenizer.json");
     let codec_dir = out_dir.join("codec");
     let lm_dir = out_dir.join("lm");
@@ -346,6 +680,9 @@ fn cmd_demo_pipeline(args: &[String]) -> Result<(), CoreError> {
         "8".into(),
     ])?;
 
-    println!("[cognitive-train] Full demo-pipeline completed in `{}`.", out_dir.display());
+    println!(
+        "[cognitive-train] Full demo-pipeline completed in `{}`.",
+        out_dir.display()
+    );
     Ok(())
 }

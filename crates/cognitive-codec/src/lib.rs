@@ -10,6 +10,9 @@ pub mod codec;
 pub mod rfsq;
 pub mod safetensors_io;
 
-pub use codec::{AudioCodecConfig, CodecForwardOutput, RfsqAudioCodec, reconstruction_loss};
+pub use codec::{
+    AudioCodecConfig, CodecForwardOutput, RfsqAudioCodec, multi_scale_stft_loss,
+    reconstruction_loss,
+};
 pub use rfsq::{FSQ_DIM, FSQ_LEVELS, FSQ_VOCAB_SIZE, RfsqOutput, RfsqQuantizer};
 pub use safetensors_io::{load_codec_safetensors, save_codec_safetensors};

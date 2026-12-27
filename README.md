@@ -47,6 +47,17 @@ cargo run --release -p cognitive-inspector -- --sim-chat --model-dir ./out_demo 
 cargo run --release -p cognitive-inspector -- --live-chat --model-dir ./out_demo --int8 --ticks 50
 cargo run --release -p cognitive-inspector -- --web --port 7878 --model-dir ./out_demo --int8
 
+# Prepare real multilingual (TR+EN primary) text, speech, 2-channel full-duplex & isolated BILGEM-AI eval datasets
+python integrations/pytorch/prepare_dataset.py --profile quick --out-dir ./data_p8b
+
+# Train directly on your local GPU (e.g. AMD RX 7900 XTX Vulkan via burn/wgpu) with any parameter scale!
+cargo run --release -p cognitive-train --features gpu -- train-tokenizer --data ./data_p8b/text/train.jsonl --out ./runs/tokenizer.json --vocab-size 32768
+cargo run --release -p cognitive-train --features gpu -- train-codec --wav ./data_p8b/audio/wavs --out-dir ./runs/codec --steps 200 --batch-size 4 --frames-per-clip 4
+cargo run --release -p cognitive-train --features gpu -- train-lm --data ./data_p8b/text/train.jsonl --tokenizer ./runs/tokenizer.json --out-dir ./runs/lm --preset nano --steps 500 --batch-size 4 --seq-len 64 --codec-dir ./runs/codec --duplex-manifest ./data_p8b/audio/duplex_manifest.jsonl
+
+# Evaluate on validation TR/EN Perplexity, BILGEM-AI Turkish benchmarks & RFSQ STFT/SNR
+python integrations/pytorch/eval_bilgem.py --bundle-dir ./runs --dataset-dir ./data_p8b
+
 # Or train in PyTorch / HuggingFace Trainer / Accelerate / DeepSpeed / FSDP & verify 3-way parity!
 python integrations/pytorch/train_hf.py --verify-dir ./out_demo --train-out ./out_hf --steps 25
 ```
@@ -96,4 +107,5 @@ Completed milestones and upcoming large-scale pretraining roadmap:
 - [x] **Native Full-Duplex Omni-LLM Backbone (`consider-nano` / `consider-small`):** `CognitiveBlock` + `TMRoPE` + Sinkhorn mHC + Inner Monologue (STT/Text) + Acoustic Depth Head (TTS) + learned multilingual turn-taking (`cognitive-lm`).
 - [x] **Native Rust Trainer, Pure-Rust ONNX Opset 18 Exporter & PyTorch/HuggingFace Bridge:** Train natively in Rust (`cognitive-train`) OR in standard PyTorch/HF/DeepSpeed/FSDP clusters (`integrations/pytorch/consider_hf`) and export directly to `SafeTensors` and `ONNX` for any GPU, NPU, or TPU (`cognitive-export`).
 - [x] **Phase 8A — Real-Time 80 ms KV-Cache + INT8 Inference & Full-Duplex Voice Chat:** Pure-Rust sliding-window KV-cache `OmniLmEngine`, per-channel symmetric `INT8` quantization, streaming `RfsqAudioCodec`, and `FullDuplexVoiceSession` wired into live mic/speaker I/O (`--live-chat` / `--sim-chat`) and browser chat (`--web --model-dir`) (`cognitive-infer`, `cognitive-inspector`).
-- [ ] **Phase 8B — Large-Scale Multilingual Speech+Text Corpus Pretraining & Live Webcam Stream:** Add multi-resolution STFT/Mel codec losses, pretrain `consider-nano` (30M) & `consider-small` (150M+) on real TR+EN speech/text datasets, and wire live camera ingestion into `SensoryIngress`.
+- [x] **Phase 8B — Real Multilingual TR+EN Speech+Text Pretraining Pipeline, Multi-Scale STFT/Mel Codec Loss & `BILGEM-AI` Eval Suite:** Static-shape Hann-windowed multi-scale STFT + Mel perceptual loss (`N_fft = 128, 320, 640`), unrestricted model scaling (`tiny`/`nano`/`small`/`medium`/`base` + arbitrary `--d-model`/`--num-layers`), cosine LR + checkpoint `--resume` + joint real RFSQ full-duplex training in `cognitive-train --features gpu` (verified live on AMD RX 7900 XTX Vulkan), streaming `prepare_dataset.py` (`BILGEM-AI` + `SmolLM-Corpus` + `FineWeb-2` + `CommonVoice-TR` + `FLEURS` + `LibriTTS-R` + `LibriSpeech` + 2-channel 80 ms duplex synthesizer), and contamination-free `eval_bilgem.py`.
+- [ ] **Phase 9 — Live Webcam / Screen Vision Ingestion & Multimodal Visual Patch Encoder:** Wire live camera/screen capture into `SensoryIngress` and pair a lightweight vision patch encoder with `TMRoPE` 3D `(T, H, W)` attention for full 3-modality (see + hear + speak) operation.
