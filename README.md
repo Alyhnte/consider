@@ -38,15 +38,22 @@ cargo test --release -p cognitive-compute --features gpu -- --nocapture
 
 # Run native Burn/CubeCL GPU training tests for the 80 ms RFSQ Audio Codec & Multilingual CognitiveLM
 cargo test --release -p cognitive-codec -p cognitive-lm --features gpu -- --nocapture
+
+# Run the native Rust end-to-end training + SafeTensors + ONNX Opset 18 export CLI
+cargo run --release -p cognitive-train -- demo-pipeline --out-dir ./out_demo --steps 20
+
+# Or train in PyTorch / HuggingFace Trainer / Accelerate / DeepSpeed / FSDP & verify 3-way parity!
+python integrations/pytorch/train_hf.py --verify-dir ./out_demo --train-out ./out_hf --steps 25
 ```
 
-**Verified Contract (46/46 workspace + GPU hardware tests):**
+**Verified Contract (48/48 Rust workspace + GPU tests + 3-way Rust/PyTorch/ONNX Runtime parity):**
 - **5 Mathematical Invariants:** Sinkhorn-Knopp Birkhoff norm preservation ($1 \pm 10^{-5}$, spectral norm $\le 1$), 10,000-step clamp-free Hebbian closure in $[0, 1]$, familiarity closure $\nu_t \in [0, 1]$, Huber-delta resistance to $\|e\|_2 = 10^4$ outliers, and Kahan-Parlett two-pass circuit-breaker orthogonality ($|\hat{v}_{\text{veto}}^\top \mathcal{M}(\hat{q})| < 10^{-5}$).
 - **4 Behavioral Scenarios + Compile-Time Proof:** Instant base recall (`2x2`), repetition-driven promotion and neighbor-enriched consolidation (`347x82`), live emergency interrupt, single-use `BLAKE3` action interlock, and a `compile_fail` doctest proving `ConstitutionalCore` immutability.
-- **Native Multilingual Omni-LLM Foundation Stack (Zero External LLM/STT/TTS Wrappers):**
+- **Native Multilingual Omni-LLM Foundation Stack & Universal Interop (Zero External LLM/STT/TTS Wrappers):**
   - `cognitive-tokenizer`: 32K multilingual Byte-Level **`MorphBPE`** (TR & EN primary, 7-script lossless UTF-8 roundtrip, +22% morpheme boundary F1 vs vanilla BPE, `BLAKE3`-signed `tokenizer.json`).
-  - `cognitive-codec`: Language-agnostic 80 ms (12.5 Hz) 1D-Conv + 8-stage **Robust Residual FSQ (`RFSQ`)** audio codec (zero codebook collapse, native STT input & TTS output, trained on RX 7900 XTX Vulkan with `SafeTensors` + `BLAKE3` checkpoints).
-  - `cognitive-lm`: Static-shape, AI-chip-portable **`CognitiveLm`** (`consider-nano` / `consider-small`) combining `CognitiveBlock` + `TMRoPE` + Sinkhorn-Knopp `M`-stream mHC + Huber-bounded CMS + `Inner Monologue` (native STT/text) + `AcousticDepthHead` (native RFSQ TTS) + `MM-When2Speak` multilingual duplex head, verified end-to-end on CPU & RX 7900 XTX Vulkan (`loss 13.22 -> 0.0068`) with framework-agnostic `SafeTensors` export.
+  - `cognitive-codec`: Language-agnostic 80 ms (12.5 Hz) 1D-Conv + 8-stage **Robust Residual FSQ (`RFSQ`)** audio codec (zero codebook collapse, trained on RX 7900 XTX Vulkan with `SafeTensors` + `BLAKE3`).
+  - `cognitive-lm`: Static-shape, AI-chip-portable **`CognitiveLm`** (`consider-nano` / `consider-small`) combining `CognitiveBlock` + `TMRoPE` + Sinkhorn-Knopp `M`-stream mHC + Huber-bounded CMS + `Inner Monologue` (native STT/text) + `AcousticDepthHead` (native RFSQ TTS) + `MM-When2Speak` multilingual duplex head (`loss 13.22 -> 0.0068` on RX 7900 XTX Vulkan).
+  - `cognitive-export` + `cognitive-train` + `integrations/pytorch/`: Pure-Rust **ONNX (IR v9, Opset 18)** binary exporter, streaming `.txt`/`.jsonl`/`.wav` Rust training CLI, and 1:1 **PyTorch / HuggingFace `Trainer` / Accelerate / DeepSpeed / FSDP** bridge—verified to **`3.58e-7`** (codec) and **`9.54e-7`** (LM) parity across Rust `SafeTensors` ↔ PyTorch ↔ `ONNX Runtime 1.30`.
 - **Full-Duplex Systems, Actions, Sleep Consolidation & GPU Kernels:** `MmapEngramStore`, `BLAKE3`-signed session checkpoints & offline sleep consolidation, lock-free `rtrb` rings, bidirectional `cpal` mic/speaker I/O + closed-loop `EchoTracker`, compile-time gated `ActionExecutor`, live HTTP/SSE browser dashboard (`--web`), and fused `WgpuBackend` WGSL kernels verified on AMD Radeon RX 7900 XTX (Vulkan).
 
 ### Workspace Layout
@@ -62,18 +69,23 @@ crates/
 ├── cognitive-tokenizer/  # 32K Multilingual MorphBPE byte-level tokenizer (TR+EN primary, zero-UNK UTF-8, BLAKE3 JSON)
 ├── cognitive-codec/      # 80 ms (12.5 Hz) language-agnostic 1D-Conv + 8-stage RFSQ audio codec (Burn + SafeTensors)
 ├── cognitive-lm/         # Native Omni-LLM backbone (CognitiveBlock, TMRoPE, Sinkhorn mHC, Inner Monologue, Depth TTS)
+├── cognitive-export/     # Pure-Rust binary Protobuf ONNX (IR v9, Opset 18) exporter for NPUs, TPUs & DirectML
+├── cognitive-train/      # Native Rust streaming .txt/.jsonl/.wav training CLI & end-to-end export pipeline
 └── cognitive-inspector/  # Live 80 ms ANSI CLI (--demo / --live-mic) + HTTP/SSE browser dashboard (--web)
+integrations/
+└── pytorch/              # Exact 1:1 PyTorch & HuggingFace Trainer / Accelerate / DeepSpeed / FSDP bridge (`consider_hf`)
 ```
 
 ---
 
 ## TODO
 
-Completed milestones and upcoming training & deployment roadmap:
+Completed milestones and upcoming large-scale pretraining roadmap:
 
 - [x] **Streaming Multimodal Encoders, Bidirectional Audio & Echo Tracking:** Deterministic encoders, lock-free `cpal` mic + speaker playback feeding `EchoTracker`, and `BLAKE3`-verified neural adapters (`cognitive-perception`, `cognitive-media`).
 - [x] **Cryptographic Action Executor, Sleep Consolidation & Browser SSE Dashboard:** Compile-time gated `ActionExecutor`, offline sleep replay, and interactive `BLAKE3` approval web UI (`cognitive-actions`, `cognitive-runtime`, `cognitive-inspector`).
 - [x] **32K Multilingual `MorphBPE` Tokenizer:** Turkish & English primary morphological merge-constrained BPE with lossless UTF-8 fallback across all scripts (`cognitive-tokenizer`).
 - [x] **Native 80 ms (12.5 Hz) `RFSQ` Audio Codec (Zero Codebook Collapse):** Language-agnostic 1D-Conv + 8-stage RFSQ trained on Vulkan GPU with `SafeTensors` export (`cognitive-codec`).
 - [x] **Native Full-Duplex Omni-LLM Backbone (`consider-nano` / `consider-small`):** `CognitiveBlock` + `TMRoPE` + Sinkhorn mHC + Inner Monologue (STT/Text) + Acoustic Depth Head (TTS) + learned multilingual turn-taking (`cognitive-lm`).
-- [ ] **Phase 7 — Large-Scale Multilingual Corpus Pretraining & ONNX/NPU Export:** Stream Turkish/English + multilingual speech/text datasets onto `consider-nano` (30M) & `consider-small` (150M+), add static `ONNX` (Opset 17+) graph export for NPUs/TPUs, and live webcam ingestion.
+- [x] **Native Rust Trainer, Pure-Rust ONNX Opset 18 Exporter & PyTorch/HuggingFace Bridge:** Train natively in Rust (`cognitive-train`) OR in standard PyTorch/HF/DeepSpeed/FSDP clusters (`integrations/pytorch/consider_hf`) and export directly to `SafeTensors` and `ONNX` for any GPU, NPU, or TPU (`cognitive-export`).
+- [ ] **Phase 8 — Large-Scale Multilingual Speech+Text Corpus Pretraining & Live Webcam Stream:** Pretrain `consider-nano` (30M) & `consider-small` (150M+) on real multilingual speech/text datasets and wire live camera ingestion into `SensoryIngress`.

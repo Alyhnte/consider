@@ -1,0 +1,26 @@
+[package]
+name = "cognitive-train"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native Rust training CLI and streaming .txt/.jsonl/.wav data pipeline for MorphBPE, RfsqAudioCodec, CognitiveLm, and ONNX export"
+
+[features]
+default = []
+gpu = ["burn/wgpu", "cognitive-codec/gpu", "cognitive-lm/gpu"]
+
+[dependencies]
+blake3.workspace = true
+burn.workspace = true
+cognitive-codec = { path = "../cognitive-codec" }
+cognitive-core = { path = "../cognitive-core" }
+cognitive-export = { path = "../cognitive-export" }
+cognitive-lm = { path = "../cognitive-lm" }
+cognitive-media = { path = "../cognitive-media" }
+cognitive-tokenizer = { path = "../cognitive-tokenizer" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

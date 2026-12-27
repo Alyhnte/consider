@@ -1,0 +1,513 @@
+"""Exact 1:1 PyTorch & HuggingFace Trainer implementation of the `consider` Omni-LLM
+(`ConsiderForOmniLM`) and 80 ms RFSQ Audio Codec (`ConsiderAudioCodec`).
+
+Bidirectionally interoperable with Rust `cognitive-lm` and `cognitive-codec` via standard
+`SafeTensors` + `config.json` + `BLAKE3` integrity digests (automatically handling the
+Burn `[in, out]` <-> PyTorch `[out, in]` Linear weight layout).
+
+Works seamlessly with PyTorch DDP, HuggingFace `Trainer`, `accelerate`, DeepSpeed, FSDP,
+PyTorch Lightning, and TorchTitan on any NVIDIA, AMD ROCm, Apple MPS, or TPU/XLA cluster.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from safetensors.torch import load_file, save_file
+
+from .configuration_consider import ConsiderAudioCodecConfig, ConsiderConfig
+
+try:
+    import blake3 as _blake3_mod  # optional python blake3 package
+except ImportError:
+    _blake3_mod = None
+
+try:
+    from transformers import PreTrainedModel as _BaseModel
+    from transformers.modeling_outputs import ModelOutput
+except ImportError:  # pragma: no cover
+    _BaseModel = nn.Module  # type: ignore[assignment,misc]
+    ModelOutput = dict  # type: ignore[assignment,misc]
+
+
+FSQ_LEVELS = (8, 5, 5, 5)
+FSQ_DIM = 4
+
+
+class RmsNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.gamma = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (x / rms) * self.gamma
+
+
+def apply_tmrope(x: torch.Tensor, tick_offset: int = 0) -> torch.Tensor:
+    """Time-Aligned Multimodal RoPE on `[B, H, T, head_dim]` matching Rust `apply_tmrope`."""
+    _, _, seq_len, head_dim = x.shape
+    half = head_dim // 2
+    device = x.device
+    dtype = x.dtype
+
+    pos = torch.arange(tick_offset, tick_offset + seq_len, device=device, dtype=torch.float32)
+    idx = torch.arange(half, device=device, dtype=torch.float32)
+    freqs = 1.0 / (10_000.0 ** ((2.0 * idx) / float(head_dim)))
+    angles = pos[:, None] * freqs[None, :]  # [T, half]
+    cos = torch.cos(angles).to(dtype).view(1, 1, seq_len, half)
+    sin = torch.sin(angles).to(dtype).view(1, 1, seq_len, half)
+
+    x_even = x[..., :half]
+    x_odd = x[..., half:]
+    rot_even = x_even * cos - x_odd * sin
+    rot_odd = x_even * sin + x_odd * cos
+    return torch.cat([rot_even, rot_odd], dim=-1)
+
+
+class SinkhornMhcMixer(nn.Module):
+    """Differentiable Sinkhorn-Knopp `M`-stream mHC residual mixer (`H_res in B_M`)."""
+
+    def __init__(self, m: int) -> None:
+        super().__init__()
+        init = torch.zeros(m, m)
+        init.fill_diagonal_(2.0)
+        self.h_res_logits = nn.Parameter(init)
+        self.h_pre_logits = nn.Parameter(torch.zeros(m))
+        self.h_post_logits = nn.Parameter(torch.zeros(m))
+
+    def doubly_stochastic_h_res(self) -> torch.Tensor:
+        p = torch.exp(torch.clamp(self.h_res_logits, -10.0, 10.0))
+        for _ in range(6):
+            p = p / (p.sum(dim=1, keepdim=True) + 1e-6)
+            p = p / (p.sum(dim=0, keepdim=True) + 1e-6)
+        return p
+
+    def read_stream(self, x: torch.Tensor) -> torch.Tensor:
+        w = F.softmax(self.h_pre_logits, dim=0).view(1, -1, 1, 1)
+        return (x * w).sum(dim=1)
+
+    def mix_and_inject(self, x: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+        b, m, t, d = x.shape
+        h_res = self.doubly_stochastic_h_res().unsqueeze(0).expand(b, m, m)
+        mixed = torch.bmm(h_res, x.reshape(b, m, t * d)).reshape(b, m, t, d)
+        post = F.softmax(self.h_post_logits, dim=0).view(1, m, 1, 1)
+        return mixed + delta.unsqueeze(1) * post
+
+
+class CognitiveBlock(nn.Module):
+    """Exact 1:1 PyTorch mirror of Rust `cognitive_lm::CognitiveBlock`."""
+
+    def __init__(self, cfg: ConsiderConfig) -> None:
+        super().__init__()
+        d = cfg.d_model
+        self.num_heads = cfg.num_heads
+        self.head_dim = d // cfg.num_heads
+
+        self.norm1 = RmsNorm(d)
+        self.w_q = nn.Linear(d, d, bias=False)
+        self.w_k = nn.Linear(d, d, bias=False)
+        self.w_v = nn.Linear(d, d, bias=False)
+        self.w_o = nn.Linear(d, d, bias=False)
+        self.cms_proj = nn.Linear(d, d, bias=True)
+        self.cms_gate = nn.Linear(d, d, bias=True)
+        self.mhc1 = SinkhornMhcMixer(cfg.mhc_streams)
+
+        self.norm2 = RmsNorm(d)
+        self.ffn_gate = nn.Linear(d, cfg.ffn_dim, bias=False)
+        self.ffn_up = nn.Linear(d, cfg.ffn_dim, bias=False)
+        self.ffn_down = nn.Linear(cfg.ffn_dim, d, bias=False)
+        self.mhc2 = SinkhornMhcMixer(cfg.mhc_streams)
+
+    def forward(self, x_streams: torch.Tensor, tick_offset: int = 0) -> torch.Tensor:
+        h_in = self.mhc1.read_stream(x_streams)
+        h_norm = self.norm1(h_in)
+        b, t, d = h_norm.shape
+
+        q = self.w_q(h_norm).view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.w_k(h_norm).view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.w_v(h_norm).view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
+
+        q = apply_tmrope(q, tick_offset)
+        k = apply_tmrope(k, tick_offset)
+
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        if t > 1:
+            mask = torch.triu(
+                torch.full((t, t), -1e9, device=scores.device, dtype=scores.dtype),
+                diagonal=1,
+            )
+            scores = scores + mask.view(1, 1, t, t)
+
+        attn = F.softmax(scores, dim=-1)
+        ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(b, t, d)
+        attn_out = self.w_o(ctx)
+
+        cms_out = torch.sigmoid(self.cms_gate(h_norm)) * torch.tanh(self.cms_proj(h_norm))
+        x_mid = self.mhc1.mix_and_inject(x_streams, attn_out + cms_out)
+
+        f_in = self.norm2(self.mhc2.read_stream(x_mid))
+        f_out = self.ffn_down(F.silu(self.ffn_gate(f_in)) * self.ffn_up(f_in))
+        return self.mhc2.mix_and_inject(x_mid, f_out)
+
+
+class AcousticDepthHead(nn.Module):
+    def __init__(self, cfg: ConsiderConfig) -> None:
+        super().__init__()
+        k = cfg.num_audio_codebooks
+        self.in_proj = nn.Linear(cfg.d_model * 2, cfg.depth_dim)
+        self.stage_embeds = nn.ModuleList(
+            [nn.Embedding(cfg.audio_vocab_size, cfg.depth_dim) for _ in range(k)]
+        )
+        self.stage_ffns = nn.ModuleList(
+            [nn.Linear(cfg.depth_dim, cfg.depth_dim) for _ in range(k)]
+        )
+        self.stage_heads = nn.ModuleList(
+            [nn.Linear(cfg.depth_dim, cfg.audio_vocab_size) for _ in range(k)]
+        )
+
+    def forward(
+        self,
+        temporal_h: torch.Tensor,
+        text_cond_emb: torch.Tensor,
+        target_audio_ids: list[torch.Tensor] | None = None,
+    ) -> list[torch.Tensor]:
+        state = F.silu(self.in_proj(torch.cat([temporal_h, text_cond_emb], dim=-1)))
+        outputs: list[torch.Tensor] = []
+        for k, (ffn, head) in enumerate(zip(self.stage_ffns, self.stage_heads)):
+            h_k = state + F.silu(ffn(state))
+            logits_k = head(h_k)
+            outputs.append(logits_k)
+            if k + 1 < len(self.stage_heads):
+                if target_audio_ids is not None and k < len(target_audio_ids):
+                    next_ids = target_audio_ids[k]
+                else:
+                    next_ids = logits_k.argmax(dim=-1)
+                state = h_k + self.stage_embeds[k](next_ids)
+        return outputs
+
+
+class ConsiderForOmniLM(_BaseModel):
+    """HuggingFace `Trainer` / Accelerate / DeepSpeed / FSDP compatible `consider` Omni-LLM."""
+
+    config_class = ConsiderConfig
+
+    def __init__(self, config: ConsiderConfig) -> None:
+        super().__init__(config) if _BaseModel is not nn.Module else super().__init__()
+        self.config = config
+        self.text_embed = nn.Embedding(config.vocab_size, config.d_model)
+        self.user_audio_embeds = nn.ModuleList(
+            [nn.Embedding(config.audio_vocab_size, config.d_model) for _ in range(config.num_audio_codebooks)]
+        )
+        self.agent_audio_embeds = nn.ModuleList(
+            [nn.Embedding(config.audio_vocab_size, config.d_model) for _ in range(config.num_audio_codebooks)]
+        )
+        self.blocks = nn.ModuleList([CognitiveBlock(config) for _ in range(config.num_layers)])
+        self.final_norm = RmsNorm(config.d_model)
+        self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
+        self.depth_head = AcousticDepthHead(config)
+        self.duplex_head = nn.Linear(config.d_model, 3)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        user_audio_ids: list[torch.Tensor] | None = None,
+        agent_audio_ids: list[torch.Tensor] | None = None,
+        labels: torch.Tensor | None = None,
+        audio_labels: list[torch.Tensor] | None = None,
+        duplex_labels: torch.Tensor | None = None,
+        tick_offset: int = 0,
+        extra_rule_steps: int = 0,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        text_e = self.text_embed(input_ids)
+        fused = text_e
+        if user_audio_ids is not None:
+            for emb, ids in zip(self.user_audio_embeds, user_audio_ids):
+                fused = fused + emb(ids)
+        if agent_audio_ids is not None:
+            for emb, ids in zip(self.agent_audio_embeds, agent_audio_ids):
+                fused = fused + emb(ids)
+
+        x_streams = fused.unsqueeze(1).expand(-1, self.config.mhc_streams, -1, -1).contiguous()
+        for blk in self.blocks:
+            x_streams = blk(x_streams, tick_offset=tick_offset)
+        if extra_rule_steps > 0 and len(self.blocks) > 0:
+            last_blk = self.blocks[-1]
+            for _ in range(extra_rule_steps):
+                x_streams = last_blk(x_streams, tick_offset=tick_offset)
+
+        hidden = self.final_norm(x_streams.mean(dim=1))
+        text_logits = self.lm_head(hidden)
+        duplex_probs = torch.sigmoid(self.duplex_head(hidden))
+        cond_emb = text_e if audio_labels is not None else self.text_embed(text_logits.argmax(dim=-1))
+        audio_logits = self.depth_head(hidden, cond_emb, audio_labels)
+
+        loss = None
+        if labels is not None:
+            loss = F.cross_entropy(
+                text_logits.reshape(-1, self.config.vocab_size),
+                labels.reshape(-1),
+                ignore_index=-100,
+            )
+            if audio_labels is not None:
+                a_loss = sum(
+                    F.cross_entropy(lg.reshape(-1, self.config.audio_vocab_size), tg.reshape(-1))
+                    for lg, tg in zip(audio_logits, audio_labels)
+                ) / max(len(audio_logits), 1)
+                loss = loss + a_loss
+            if duplex_labels is not None:
+                loss = loss + 0.5 * F.mse_loss(duplex_probs, duplex_labels)
+
+        return {
+            "loss": loss,
+            "logits": text_logits,
+            "audio_logits": audio_logits,
+            "duplex_probs": duplex_probs,
+            "hidden_states": hidden,
+        }
+
+
+class RfsqStage(nn.Module):
+    def __init__(self, latent_dim: int) -> None:
+        super().__init__()
+        self.in_proj = nn.Linear(latent_dim, FSQ_DIM)
+        self.out_proj = nn.Linear(FSQ_DIM, latent_dim)
+        self.scale = nn.Parameter(torch.ones(FSQ_DIM))
+
+    def forward(self, residual: torch.Tensor, stage_idx: int) -> torch.Tensor:
+        factor = 0.6 ** stage_idx
+        rescaled = residual * (1.0 / factor)
+        z = self.in_proj(rescaled)
+        half = torch.tensor(
+            [(l - 1) * 0.5 for l in FSQ_LEVELS], device=z.device, dtype=z.dtype
+        ).view(1, 1, FSQ_DIM)
+        bounded = torch.tanh(z) * half
+        rounded = torch.round(bounded)
+        q_ste = bounded + (rounded - bounded).detach()
+        q_norm = (q_ste / half) * torch.sigmoid(self.scale).view(1, 1, FSQ_DIM)
+        return self.out_proj(q_norm) * factor
+
+
+class ConsiderAudioCodec(nn.Module):
+    """Exact 1:1 PyTorch mirror of Rust `cognitive_codec::RfsqAudioCodec` (80 ms / 12.5 Hz)."""
+
+    def __init__(self, cfg: ConsiderAudioCodecConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        c1 = max(cfg.base_channels, 8)
+        c2 = c1 * 2
+        c3 = c1 * 2
+        d = max(cfg.latent_dim, 8)
+
+        self.enc_down1 = nn.Conv1d(1, c1, kernel_size=4, stride=4)
+        self.enc_res1 = nn.Conv1d(c1, c1, kernel_size=7, padding=3)
+        self.enc_down2 = nn.Conv1d(c1, c2, kernel_size=5, stride=5)
+        self.enc_res2 = nn.Conv1d(c2, c2, kernel_size=7, padding=3)
+        self.enc_down3 = nn.Conv1d(c2, c3, kernel_size=8, stride=8)
+        self.enc_res3 = nn.Conv1d(c3, c3, kernel_size=7, padding=3)
+        self.enc_down4 = nn.Conv1d(c3, d, kernel_size=8, stride=8)
+
+        self.stages = nn.ModuleList([RfsqStage(d) for _ in range(cfg.num_rfsq_stages)])
+
+        self.dec_up1 = nn.ConvTranspose1d(d, c3, kernel_size=8, stride=8)
+        self.dec_res1 = nn.Conv1d(c3, c3, kernel_size=7, padding=3)
+        self.dec_up2 = nn.ConvTranspose1d(c3, c2, kernel_size=8, stride=8)
+        self.dec_res2 = nn.Conv1d(c2, c2, kernel_size=7, padding=3)
+        self.dec_up3 = nn.ConvTranspose1d(c2, c1, kernel_size=5, stride=5)
+        self.dec_res3 = nn.Conv1d(c1, c1, kernel_size=7, padding=3)
+        self.dec_up4 = nn.ConvTranspose1d(c1, 1, kernel_size=4, stride=4)
+
+    def forward(self, wav: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        h1 = F.silu(self.enc_down1(wav))
+        h1 = h1 + F.silu(self.enc_res1(h1))
+        h2 = F.silu(self.enc_down2(h1))
+        h2 = h2 + F.silu(self.enc_res2(h2))
+        h3 = F.silu(self.enc_down3(h2))
+        h3 = h3 + F.silu(self.enc_res3(h3))
+        z = self.enc_down4(h3).transpose(1, 2)
+
+        bounded = torch.tanh(z)
+        residual = bounded
+        quantized = torch.zeros_like(bounded)
+        for idx, stage in enumerate(self.stages):
+            delta = stage(residual, idx)
+            quantized = quantized + delta
+            residual = residual - delta
+
+        d1 = F.silu(self.dec_up1(quantized.transpose(1, 2)))
+        d1 = d1 + F.silu(self.dec_res1(d1))
+        d2 = F.silu(self.dec_up2(d1))
+        d2 = d2 + F.silu(self.dec_res2(d2))
+        d3 = F.silu(self.dec_up3(d2))
+        d3 = d3 + F.silu(self.dec_res3(d3))
+        return self.dec_up4(d3), quantized
+
+
+# ---------------------------------------------------------------------------
+# Bidirectional Rust <-> PyTorch SafeTensors Conversion (Burn [in,out] <-> Torch [out,in])
+# ---------------------------------------------------------------------------
+
+def _put_linear(tensors: dict[str, torch.Tensor], name: str, lin: nn.Linear) -> None:
+    tensors[f"{name}.weight"] = lin.weight.detach().float().cpu().T.contiguous()
+    if lin.bias is not None:
+        tensors[f"{name}.bias"] = lin.bias.detach().float().cpu().contiguous()
+
+
+def _get_linear(tensors: dict[str, torch.Tensor], name: str, lin: nn.Linear) -> None:
+    lin.weight.data.copy_(tensors[f"{name}.weight"].T.contiguous())
+    if lin.bias is not None:
+        lin.bias.data.copy_(tensors[f"{name}.bias"])
+
+
+def _compute_digest(domain: bytes, cfg_bytes: bytes, st_bytes: bytes) -> str:
+    if _blake3_mod is not None:
+        h = _blake3_mod.blake3()
+        h.update(domain)
+        h.update(cfg_bytes)
+        h.update(st_bytes)
+        return h.hexdigest()
+    # Fallback marker if optional python `blake3` wheel is absent (Rust CLI writes exact BLAKE3)
+    return hashlib.sha256(domain + cfg_bytes + st_bytes).hexdigest()
+
+
+def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) -> Path:
+    """Exports a PyTorch/HF-trained `ConsiderForOmniLM` into Rust-compatible `model.safetensors`."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    tensors: dict[str, torch.Tensor] = {}
+
+    tensors["text_embed.weight"] = model.text_embed.weight.detach().float().cpu().contiguous()
+    for k, emb in enumerate(model.user_audio_embeds):
+        tensors[f"user_audio_embed.{k}.weight"] = emb.weight.detach().float().cpu().contiguous()
+    for k, emb in enumerate(model.agent_audio_embeds):
+        tensors[f"agent_audio_embed.{k}.weight"] = emb.weight.detach().float().cpu().contiguous()
+
+    for l, blk in enumerate(model.blocks):
+        p = f"blocks.{l}"
+        tensors[f"{p}.norm1.gamma"] = blk.norm1.gamma.detach().float().cpu().contiguous()
+        for nm in ("w_q", "w_k", "w_v", "w_o", "cms_proj", "cms_gate"):
+            _put_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
+        tensors[f"{p}.mhc1.h_res"] = blk.mhc1.h_res_logits.detach().float().cpu().contiguous()
+        tensors[f"{p}.mhc1.h_pre"] = blk.mhc1.h_pre_logits.detach().float().cpu().contiguous()
+        tensors[f"{p}.mhc1.h_post"] = blk.mhc1.h_post_logits.detach().float().cpu().contiguous()
+        tensors[f"{p}.norm2.gamma"] = blk.norm2.gamma.detach().float().cpu().contiguous()
+        for nm in ("ffn_gate", "ffn_up", "ffn_down"):
+            _put_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
+        tensors[f"{p}.mhc2.h_res"] = blk.mhc2.h_res_logits.detach().float().cpu().contiguous()
+        tensors[f"{p}.mhc2.h_pre"] = blk.mhc2.h_pre_logits.detach().float().cpu().contiguous()
+        tensors[f"{p}.mhc2.h_post"] = blk.mhc2.h_post_logits.detach().float().cpu().contiguous()
+
+    tensors["final_norm.gamma"] = model.final_norm.gamma.detach().float().cpu().contiguous()
+    _put_linear(tensors, "lm_head", model.lm_head)
+    _put_linear(tensors, "depth.in_proj", model.depth_head.in_proj)
+    for k in range(len(model.depth_head.stage_heads)):
+        tensors[f"depth.embed.{k}.weight"] = (
+            model.depth_head.stage_embeds[k].weight.detach().float().cpu().contiguous()
+        )
+        _put_linear(tensors, f"depth.ffn.{k}", model.depth_head.stage_ffns[k])
+        _put_linear(tensors, f"depth.head.{k}", model.depth_head.stage_heads[k])
+    _put_linear(tensors, "duplex_head", model.duplex_head)
+
+    st_path = out / "model.safetensors"
+    save_file(tensors, str(st_path))
+    cfg_json = json.dumps(model.config.to_rust_dict(), indent=2)
+    (out / "config.json").write_text(cfg_json, encoding="utf-8")
+    if _blake3_mod is not None:
+        digest = _compute_digest(
+            b"consider::lm-safetensors-v1", cfg_json.encode("utf-8"), st_path.read_bytes()
+        )
+        (out / "model.blake3").write_text(digest, encoding="utf-8")
+    return st_path
+
+
+def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
+    """Loads a Rust- or PyTorch-saved `model.safetensors` + `config.json` into `ConsiderForOmniLM`."""
+    d = Path(in_dir)
+    cfg = ConsiderConfig.from_rust_json(d / "config.json")
+    model = ConsiderForOmniLM(cfg)
+    tensors = load_file(str(d / "model.safetensors"))
+
+    with torch.no_grad():
+        model.text_embed.weight.copy_(tensors["text_embed.weight"])
+        for k, emb in enumerate(model.user_audio_embeds):
+            emb.weight.copy_(tensors[f"user_audio_embed.{k}.weight"])
+        for k, emb in enumerate(model.agent_audio_embeds):
+            emb.weight.copy_(tensors[f"agent_audio_embed.{k}.weight"])
+
+        for l, blk in enumerate(model.blocks):
+            p = f"blocks.{l}"
+            blk.norm1.gamma.copy_(tensors[f"{p}.norm1.gamma"])
+            for nm in ("w_q", "w_k", "w_v", "w_o", "cms_proj", "cms_gate"):
+                _get_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
+            blk.mhc1.h_res_logits.copy_(tensors[f"{p}.mhc1.h_res"])
+            blk.mhc1.h_pre_logits.copy_(tensors[f"{p}.mhc1.h_pre"])
+            blk.mhc1.h_post_logits.copy_(tensors[f"{p}.mhc1.h_post"])
+            blk.norm2.gamma.copy_(tensors[f"{p}.norm2.gamma"])
+            for nm in ("ffn_gate", "ffn_up", "ffn_down"):
+                _get_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
+            blk.mhc2.h_res_logits.copy_(tensors[f"{p}.mhc2.h_res"])
+            blk.mhc2.h_pre_logits.copy_(tensors[f"{p}.mhc2.h_pre"])
+            blk.mhc2.h_post_logits.copy_(tensors[f"{p}.mhc2.h_post"])
+
+        model.final_norm.gamma.copy_(tensors["final_norm.gamma"])
+        _get_linear(tensors, "lm_head", model.lm_head)
+        _get_linear(tensors, "depth.in_proj", model.depth_head.in_proj)
+        for k in range(len(model.depth_head.stage_heads)):
+            model.depth_head.stage_embeds[k].weight.copy_(tensors[f"depth.embed.{k}.weight"])
+            _get_linear(tensors, f"depth.ffn.{k}", model.depth_head.stage_ffns[k])
+            _get_linear(tensors, f"depth.head.{k}", model.depth_head.stage_heads[k])
+        _get_linear(tensors, "duplex_head", model.duplex_head)
+    return model
+
+
+def save_consider_codec_safetensors(codec: ConsiderAudioCodec, out_dir: str | Path) -> Path:
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    tensors: dict[str, torch.Tensor] = {}
+    for nm in (
+        "enc_down1", "enc_res1", "enc_down2", "enc_res2", "enc_down3", "enc_res3", "enc_down4",
+        "dec_up1", "dec_res1", "dec_up2", "dec_res2", "dec_up3", "dec_res3", "dec_up4",
+    ):
+        layer = getattr(codec, nm)
+        tensors[f"{nm}.weight"] = layer.weight.detach().float().cpu().contiguous()
+        if layer.bias is not None:
+            tensors[f"{nm}.bias"] = layer.bias.detach().float().cpu().contiguous()
+    for k, st in enumerate(codec.stages):
+        _put_linear(tensors, f"rfsq.s{k}.in_proj", st.in_proj)
+        _put_linear(tensors, f"rfsq.s{k}.out_proj", st.out_proj)
+        tensors[f"rfsq.s{k}.scale"] = st.scale.detach().float().cpu().contiguous()
+    st_path = out / "codec.safetensors"
+    save_file(tensors, str(st_path))
+    cfg_json = json.dumps(codec.cfg.to_dict(), indent=2)
+    (out / "codec_config.json").write_text(cfg_json, encoding="utf-8")
+    return st_path
+
+
+def load_consider_codec_safetensors(in_dir: str | Path) -> ConsiderAudioCodec:
+    d = Path(in_dir)
+    cfg = ConsiderAudioCodecConfig.from_json(d / "codec_config.json")
+    codec = ConsiderAudioCodec(cfg)
+    tensors = load_file(str(d / "codec.safetensors"))
+    with torch.no_grad():
+        for nm in (
+            "enc_down1", "enc_res1", "enc_down2", "enc_res2", "enc_down3", "enc_res3", "enc_down4",
+            "dec_up1", "dec_res1", "dec_up2", "dec_res2", "dec_up3", "dec_res3", "dec_up4",
+        ):
+            layer = getattr(codec, nm)
+            layer.weight.copy_(tensors[f"{nm}.weight"])
+            if layer.bias is not None:
+                layer.bias.copy_(tensors[f"{nm}.bias"])
+        for k, st in enumerate(codec.stages):
+            _get_linear(tensors, f"rfsq.s{k}.in_proj", st.in_proj)
+            _get_linear(tensors, f"rfsq.s{k}.out_proj", st.out_proj)
+            st.scale.copy_(tensors[f"rfsq.s{k}.scale"])
+    return codec

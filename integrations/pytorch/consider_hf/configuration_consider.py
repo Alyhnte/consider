@@ -1,0 +1,86 @@
+"""HuggingFace-compatible configuration classes matching Rust `config.json` 1:1."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+try:
+    from transformers import PretrainedConfig as _BaseConfig
+except ImportError:  # pragma: no cover - standalone PyTorch mode
+    class _BaseConfig:  # type: ignore[no-redef]
+        def __init__(self, **kwargs: Any) -> None:
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+
+class ConsiderConfig(_BaseConfig):
+    """Exact 1:1 mirror of Rust `cognitive_lm::CognitiveLmConfig`."""
+
+    model_type = "consider"
+
+    def __init__(
+        self,
+        vocab_size: int = 32_768,
+        audio_vocab_size: int = 1000,
+        num_audio_codebooks: int = 4,
+        d_model: int = 384,
+        num_layers: int = 6,
+        num_heads: int = 6,
+        ffn_dim: int = 1024,
+        mhc_streams: int = 4,
+        depth_dim: int = 256,
+        max_seq_len: int = 1024,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.vocab_size = int(vocab_size)
+        self.audio_vocab_size = int(audio_vocab_size)
+        self.num_audio_codebooks = int(num_audio_codebooks)
+        self.d_model = int(d_model)
+        self.num_layers = int(num_layers)
+        self.num_heads = int(num_heads)
+        self.ffn_dim = int(ffn_dim)
+        self.mhc_streams = int(mhc_streams)
+        self.depth_dim = int(depth_dim)
+        self.max_seq_len = int(max_seq_len)
+
+    def to_rust_dict(self) -> dict[str, int]:
+        return {
+            "vocab_size": self.vocab_size,
+            "audio_vocab_size": self.audio_vocab_size,
+            "num_audio_codebooks": self.num_audio_codebooks,
+            "d_model": self.d_model,
+            "num_layers": self.num_layers,
+            "num_heads": self.num_heads,
+            "ffn_dim": self.ffn_dim,
+            "mhc_streams": self.mhc_streams,
+            "depth_dim": self.depth_dim,
+            "max_seq_len": self.max_seq_len,
+        }
+
+    @classmethod
+    def from_rust_json(cls, path: str | Path) -> "ConsiderConfig":
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls(**data)
+
+
+@dataclass
+class ConsiderAudioCodecConfig:
+    """Exact 1:1 mirror of Rust `cognitive_codec::AudioCodecConfig`."""
+
+    sample_rate_hz: int = 16_000
+    frame_samples: int = 1280
+    base_channels: int = 32
+    latent_dim: int = 64
+    num_rfsq_stages: int = 8
+
+    def to_dict(self) -> dict[str, int]:
+        return asdict(self)
+
+    @classmethod
+    def from_json(cls, path: str | Path) -> "ConsiderAudioCodecConfig":
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls(**data)

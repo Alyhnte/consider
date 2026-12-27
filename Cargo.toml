@@ -9,6 +9,8 @@ members = [
     "crates/cognitive-tokenizer",
     "crates/cognitive-codec",
     "crates/cognitive-lm",
+    "crates/cognitive-export",
+    "crates/cognitive-train",
     "crates/cognitive-inspector",
 ]
 resolver = "2"

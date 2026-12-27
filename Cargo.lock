@@ -836,6 +836,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cognitive-export"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "burn",
+ "cognitive-codec",
+ "cognitive-core",
+ "cognitive-lm",
+ "cognitive-tokenizer",
+ "safetensors 0.8.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cognitive-inspector"
 version = "0.2.0"
 dependencies = [
@@ -918,6 +934,23 @@ dependencies = [
  "serde_json",
  "tempfile",
  "unicode-normalization",
+]
+
+[[package]]
+name = "cognitive-train"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "burn",
+ "cognitive-codec",
+ "cognitive-core",
+ "cognitive-export",
+ "cognitive-lm",
+ "cognitive-media",
+ "cognitive-tokenizer",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
