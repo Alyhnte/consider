@@ -1,0 +1,24 @@
+[package]
+name = "cognitive-lm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native multilingual full-duplex Omni-LLM backbone (CognitiveBlock + TMRoPE + Sinkhorn mHC + Inner Monologue STT + RFSQ Depth TTS) on Burn/CubeCL with SafeTensors export"
+
+[features]
+default = []
+gpu = ["burn/wgpu", "cognitive-codec/gpu"]
+
+[dependencies]
+blake3.workspace = true
+burn.workspace = true
+cognitive-codec = { path = "../cognitive-codec" }
+cognitive-core = { path = "../cognitive-core" }
+cognitive-tokenizer = { path = "../cognitive-tokenizer" }
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

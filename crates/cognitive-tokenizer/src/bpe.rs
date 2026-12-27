@@ -1,0 +1,555 @@
+//! 32K Multilingual Byte-Level `MorphBPE` tokenizer implementation with `tokenizer.json`
+//! persistence, `BLAKE3` checksum verification, and intrinsic morphological alignment metrics.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
+
+use cognitive_core::CoreError;
+
+use crate::morph::split_morpheme_boundaries;
+
+/// Pluggable text tokenizer trait so future BLT (Byte Latent Transformer) byte-patchers
+/// can drop into `CognitiveLM` without changing downstream model code.
+pub trait Tokenizer: Send + Sync {
+    fn vocab_size(&self) -> usize;
+    fn encode(&self, text: &str) -> Vec<u32>;
+    fn decode(&self, ids: &[u32]) -> Result<String, CoreError>;
+}
+
+/// Built-in multilingual full-duplex Omni-LLM control tokens (`IDs 0..12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SpecialToken {
+    Pad = 0,
+    Bos = 1,
+    Eos = 2,
+    User = 3,
+    Agent = 4,
+    InnerMonologue = 5,
+    Backchannel = 6,
+    Emergency = 7,
+    LangAuto = 8,
+    LangTr = 9,
+    LangEn = 10,
+    LangOther = 11,
+}
+
+impl SpecialToken {
+    pub const COUNT: usize = 12;
+
+    #[must_use]
+    pub const fn all() -> [Self; Self::COUNT] {
+        [
+            Self::Pad,
+            Self::Bos,
+            Self::Eos,
+            Self::User,
+            Self::Agent,
+            Self::InnerMonologue,
+            Self::Backchannel,
+            Self::Emergency,
+            Self::LangAuto,
+            Self::LangTr,
+            Self::LangEn,
+            Self::LangOther,
+        ]
+    }
+
+    #[must_use]
+    pub const fn id(self) -> u32 {
+        self as u32
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pad => "<|pad|>",
+            Self::Bos => "<|bos|>",
+            Self::Eos => "<|eos|>",
+            Self::User => "<|user|>",
+            Self::Agent => "<|agent|>",
+            Self::InnerMonologue => "<|inner|>",
+            Self::Backchannel => "<|backchannel|>",
+            Self::Emergency => "<|emergency|>",
+            Self::LangAuto => "<|lang:auto|>",
+            Self::LangTr => "<|lang:tr|>",
+            Self::LangEn => "<|lang:en|>",
+            Self::LangOther => "<|lang:other|>",
+        }
+    }
+}
+
+/// Convenience accessor for built-in special token IDs.
+pub struct SpecialTokens;
+
+impl SpecialTokens {
+    pub const PAD: u32 = SpecialToken::Pad.id();
+    pub const BOS: u32 = SpecialToken::Bos.id();
+    pub const EOS: u32 = SpecialToken::Eos.id();
+    pub const USER: u32 = SpecialToken::User.id();
+    pub const AGENT: u32 = SpecialToken::Agent.id();
+    pub const INNER_MONOLOGUE: u32 = SpecialToken::InnerMonologue.id();
+    pub const BACKCHANNEL: u32 = SpecialToken::Backchannel.id();
+    pub const EMERGENCY: u32 = SpecialToken::Emergency.id();
+    pub const LANG_AUTO: u32 = SpecialToken::LangAuto.id();
+    pub const LANG_TR: u32 = SpecialToken::LangTr.id();
+    pub const LANG_EN: u32 = SpecialToken::LangEn.id();
+    pub const LANG_OTHER: u32 = SpecialToken::LangOther.id();
+    pub const BYTE_OFFSET: u32 = SpecialToken::COUNT as u32;
+    pub const MERGE_OFFSET: u32 = Self::BYTE_OFFSET + 256;
+}
+
+/// Configuration for training a multilingual `MorphBpeTokenizer`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MorphBpeConfig {
+    /// Target vocabulary size (default: `32_768` for multilingual TR+EN primary coverage).
+    pub vocab_size: usize,
+    /// Minimum pair frequency required to execute a BPE merge.
+    pub min_frequency: usize,
+    /// When `true` (default), enforces MorphBPE morphological boundary constraints during training.
+    pub use_morph_constraints: bool,
+}
+
+impl Default for MorphBpeConfig {
+    fn default() -> Self {
+        Self {
+            vocab_size: 32_768,
+            min_frequency: 2,
+            use_morph_constraints: true,
+        }
+    }
+}
+
+/// Intrinsic morphological evaluation metrics (MorphBPE, ACL Findings 2026).
+#[derive(Debug, Clone, Copy)]
+pub struct MorphMetrics {
+    /// Boundary alignment F1 score (`mu_c in [0, 1]`) between tokenizer splits and true morphemes.
+    pub boundary_f1: f32,
+    /// Mean number of tokens per word (fertility; lower is more compact).
+    pub fertility: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SerializedTokenizer {
+    format_version: String,
+    vocab_size: usize,
+    use_morph_constraints: bool,
+    special_tokens: Vec<(u32, String)>,
+    merges: Vec<(u32, u32, u32)>,
+    blake3_hex: String,
+}
+
+/// Multilingual Byte-Level `MorphBPE` tokenizer (`12` special tokens + `256` UTF-8 bytes + merges).
+#[derive(Debug, Clone)]
+pub struct MorphBpeTokenizer {
+    vocab_size: usize,
+    use_morph_constraints: bool,
+    /// Ordered merges `(left_id, right_id, merged_id)` in priority rank order.
+    merges: Vec<(u32, u32, u32)>,
+    /// Fast lookup `(left_id, right_id) -> (rank, merged_id)`.
+    merge_ranks: HashMap<(u32, u32), (usize, u32)>,
+    /// Byte expansion table for every token ID (`0..vocab_size`).
+    id_to_bytes: Vec<Vec<u8>>,
+    /// Special string lookup (`"<|emergency|>" -> id`).
+    special_str_to_id: HashMap<String, u32>,
+}
+
+impl MorphBpeTokenizer {
+    /// Trains a multilingual Byte-Level `MorphBPE` tokenizer from raw UTF-8 text documents.
+    pub fn train(corpus: &[&str], config: MorphBpeConfig) -> Result<Self, CoreError> {
+        let base_size = SpecialTokens::MERGE_OFFSET as usize;
+        if config.vocab_size < base_size {
+            return Err(CoreError::InvalidConfig(format!(
+                "vocab_size ({}) must be >= base size ({base_size})",
+                config.vocab_size
+            )));
+        }
+
+        // 1. Pre-tokenize corpus into weighted chunks (applying NFC + optional MorphBPE splits)
+        let mut word_freqs: HashMap<Vec<u32>, usize> = HashMap::new();
+        for &doc in corpus {
+            let nfc: String = doc.nfc().collect();
+            for chunk in pretokenize_preserving_spaces(&nfc) {
+                let segments = if config.use_morph_constraints {
+                    split_morpheme_boundaries(&chunk)
+                } else {
+                    vec![chunk]
+                };
+                for seg in segments {
+                    if seg.is_empty() {
+                        continue;
+                    }
+                    let ids: Vec<u32> = seg
+                        .as_bytes()
+                        .iter()
+                        .map(|&b| SpecialTokens::BYTE_OFFSET + u32::from(b))
+                        .collect();
+                    *word_freqs.entry(ids).or_insert(0) += 1;
+                }
+            }
+        }
+
+        // Convert to mutable sequence list for fast iterative BPE merging.
+        let mut seqs: Vec<(Vec<u32>, usize)> = word_freqs.into_iter().collect();
+        let max_merges = config.vocab_size - base_size;
+        let mut merges: Vec<(u32, u32, u32)> = Vec::with_capacity(max_merges);
+
+        for step in 0..max_merges {
+            let mut pair_counts: HashMap<(u32, u32), usize> = HashMap::new();
+            for (seq, freq) in &seqs {
+                for w in seq.windows(2) {
+                    *pair_counts.entry((w[0], w[1])).or_insert(0) += *freq;
+                }
+            }
+
+            // Pick highest-frequency pair with deterministic lexicographic tie-breaking.
+            let best = pair_counts
+                .into_iter()
+                .filter(|&(_, count)| count >= config.min_frequency)
+                .max_by(|(p1, c1), (p2, c2)| c1.cmp(c2).then_with(|| p2.cmp(p1)));
+
+            let Some(((left, right), _count)) = best else {
+                break;
+            };
+
+            let new_id = SpecialTokens::MERGE_OFFSET + (step as u32);
+            merges.push((left, right, new_id));
+
+            for (seq, _) in &mut seqs {
+                if seq.len() >= 2 {
+                    apply_single_merge_in_place(seq, left, right, new_id);
+                }
+            }
+        }
+
+        Self::from_merges(merges, config.use_morph_constraints)
+    }
+
+    /// Reconstructs a `MorphBpeTokenizer` from an ordered merge table.
+    pub fn from_merges(
+        merges: Vec<(u32, u32, u32)>,
+        use_morph_constraints: bool,
+    ) -> Result<Self, CoreError> {
+        let base_size = SpecialTokens::MERGE_OFFSET as usize;
+        let vocab_size = base_size + merges.len();
+        let mut id_to_bytes: Vec<Vec<u8>> = Vec::with_capacity(vocab_size);
+        let mut special_str_to_id = HashMap::with_capacity(SpecialToken::COUNT);
+
+        for sp in SpecialToken::all() {
+            id_to_bytes.push(sp.as_str().as_bytes().to_vec());
+            special_str_to_id.insert(sp.as_str().to_string(), sp.id());
+        }
+        for b in 0..=255_u8 {
+            id_to_bytes.push(vec![b]);
+        }
+
+        let mut merge_ranks = HashMap::with_capacity(merges.len());
+        for (rank, &(left, right, merged_id)) in merges.iter().enumerate() {
+            let expected_id = SpecialTokens::MERGE_OFFSET + (rank as u32);
+            if merged_id != expected_id
+                || (left as usize) >= id_to_bytes.len()
+                || (right as usize) >= id_to_bytes.len()
+            {
+                return Err(CoreError::InvalidData(
+                    "invalid MorphBPE merge table ordering or token id".into(),
+                ));
+            }
+            let mut combined = id_to_bytes[left as usize].clone();
+            combined.extend_from_slice(&id_to_bytes[right as usize]);
+            id_to_bytes.push(combined);
+            merge_ranks.insert((left, right), (rank, merged_id));
+        }
+
+        Ok(Self {
+            vocab_size,
+            use_morph_constraints,
+            merges,
+            merge_ranks,
+            id_to_bytes,
+            special_str_to_id,
+        })
+    }
+
+    #[must_use]
+    pub fn num_merges(&self) -> usize {
+        self.merges.len()
+    }
+
+    #[must_use]
+    pub fn use_morph_constraints(&self) -> bool {
+        self.use_morph_constraints
+    }
+
+    /// Encodes text while recognizing explicit `<|...|>` special control tokens inline.
+    #[must_use]
+    pub fn encode_with_special(&self, text: &str) -> Vec<u32> {
+        let nfc: String = text.nfc().collect();
+        let mut out = Vec::new();
+        let mut rest = nfc.as_str();
+
+        while !rest.is_empty() {
+            // Find earliest special token marker.
+            let mut earliest: Option<(usize, usize, u32)> = None;
+            for (sp_str, &sp_id) in &self.special_str_to_id {
+                if let Some(pos) = rest.find(sp_str.as_str()) {
+                    let cand = (pos, sp_str.len(), sp_id);
+                    if earliest.is_none_or(|e| cand.0 < e.0) {
+                        earliest = Some(cand);
+                    }
+                }
+            }
+
+            if let Some((pos, len, sp_id)) = earliest {
+                if pos > 0 {
+                    self.encode_plain_into(&rest[..pos], &mut out);
+                }
+                out.push(sp_id);
+                rest = &rest[pos + len..];
+            } else {
+                self.encode_plain_into(rest, &mut out);
+                break;
+            }
+        }
+        out
+    }
+
+    /// Evaluates intrinsic `MorphBPE` boundary F1 (`mu_c`) and fertility on labeled words.
+    #[must_use]
+    pub fn evaluate_morph_metrics(&self, labeled_words: &[(&str, &[&str])]) -> MorphMetrics {
+        if labeled_words.is_empty() {
+            return MorphMetrics {
+                boundary_f1: 1.0,
+                fertility: 0.0,
+            };
+        }
+
+        let mut tp = 0_usize;
+        let mut pred_total = 0_usize;
+        let mut gold_total = 0_usize;
+        let mut token_count_sum = 0_usize;
+
+        for &(word, gold_morphemes) in labeled_words {
+            let ids = self.encode(word);
+            token_count_sum += ids.len();
+
+            // Internal byte boundaries produced by tokenizer
+            let mut pred_bounds = HashSet::new();
+            let mut off = 0_usize;
+            for &id in &ids[..ids.len().saturating_sub(1)] {
+                off += self.id_to_bytes[id as usize].len();
+                pred_bounds.insert(off);
+            }
+
+            // Gold internal byte boundaries
+            let mut gold_bounds = HashSet::new();
+            let mut g_off = 0_usize;
+            for &m in &gold_morphemes[..gold_morphemes.len().saturating_sub(1)] {
+                g_off += m.len();
+                gold_bounds.insert(g_off);
+            }
+
+            pred_total += pred_bounds.len();
+            gold_total += gold_bounds.len();
+            tp += pred_bounds.intersection(&gold_bounds).count();
+        }
+
+        let boundary_f1 = if pred_total + gold_total == 0 {
+            1.0
+        } else {
+            (2.0 * tp as f32) / ((pred_total + gold_total) as f32)
+        };
+        let fertility = (token_count_sum as f32) / (labeled_words.len() as f32);
+
+        MorphMetrics {
+            boundary_f1,
+            fertility,
+        }
+    }
+
+    /// Saves the tokenizer to a standard JSON artifact signed with `BLAKE3`.
+    pub fn save_json(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
+        let special_tokens: Vec<(u32, String)> = SpecialToken::all()
+            .into_iter()
+            .map(|sp| (sp.id(), sp.as_str().to_string()))
+            .collect();
+        let blake3_hex = compute_merges_blake3(self.vocab_size, self.use_morph_constraints, &self.merges);
+
+        let payload = SerializedTokenizer {
+            format_version: "morphbpe-v1".into(),
+            vocab_size: self.vocab_size,
+            use_morph_constraints: self.use_morph_constraints,
+            special_tokens,
+            merges: self.merges.clone(),
+            blake3_hex,
+        };
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|e| CoreError::Io(format!("tokenizer JSON serialize failed: {e}")))?;
+        fs::write(path.as_ref(), json)
+            .map_err(|e| CoreError::Io(format!("tokenizer write failed: {e}")))
+    }
+
+    /// Loads and verifies a `BLAKE3`-signed `tokenizer.json` artifact.
+    pub fn load_json(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let json = fs::read_to_string(path.as_ref())
+            .map_err(|e| CoreError::Io(format!("tokenizer read failed: {e}")))?;
+        let parsed: SerializedTokenizer = serde_json::from_str(&json)
+            .map_err(|e| CoreError::InvalidData(format!("tokenizer JSON parse failed: {e}")))?;
+        let expected_hash = compute_merges_blake3(
+            parsed.vocab_size,
+            parsed.use_morph_constraints,
+            &parsed.merges,
+        );
+        if expected_hash != parsed.blake3_hex {
+            return Err(CoreError::ChecksumMismatch(
+                "tokenizer.json BLAKE3 integrity verification failed".into(),
+            ));
+        }
+        Self::from_merges(parsed.merges, parsed.use_morph_constraints)
+    }
+
+    fn encode_plain_into(&self, text: &str, out: &mut Vec<u32>) {
+        // Pure standard Byte-Level BPE inference — ZERO runtime morphological overhead!
+        for chunk in pretokenize_preserving_spaces(text) {
+            let mut ids: Vec<u32> = chunk
+                .as_bytes()
+                .iter()
+                .map(|&b| SpecialTokens::BYTE_OFFSET + u32::from(b))
+                .collect();
+
+            while ids.len() >= 2 {
+                let mut best_rank = usize::MAX;
+                let mut best_pair = None;
+                for w in ids.windows(2) {
+                    if let Some(&(rank, merged)) = self.merge_ranks.get(&(w[0], w[1]))
+                        && rank < best_rank
+                    {
+                        best_rank = rank;
+                        best_pair = Some((w[0], w[1], merged));
+                    }
+                }
+                let Some((l, r, m)) = best_pair else {
+                    break;
+                };
+                apply_single_merge_in_place(&mut ids, l, r, m);
+            }
+            out.extend_from_slice(&ids);
+        }
+    }
+}
+
+impl Tokenizer for MorphBpeTokenizer {
+    fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    fn encode(&self, text: &str) -> Vec<u32> {
+        let nfc: String = text.nfc().collect();
+        let mut out = Vec::new();
+        self.encode_plain_into(&nfc, &mut out);
+        out
+    }
+
+    fn decode(&self, ids: &[u32]) -> Result<String, CoreError> {
+        let mut bytes = Vec::with_capacity(ids.len() * 2);
+        for &id in ids {
+            let Some(tok_bytes) = self.id_to_bytes.get(id as usize) else {
+                return Err(CoreError::InvalidData(format!(
+                    "token id {id} out of vocabulary range (vocab_size={})",
+                    self.vocab_size
+                )));
+            };
+            bytes.extend_from_slice(tok_bytes);
+        }
+        String::from_utf8(bytes)
+            .map_err(|e| CoreError::InvalidData(format!("decoded bytes are not valid UTF-8: {e}")))
+    }
+}
+
+/// Lossless GPT-style pre-tokenizer splitting words while attaching a single leading space
+/// to the following word chunk so `chunks.concat() == text`.
+fn pretokenize_preserving_spaces(text: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    let mut chars = text.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c == ' ' {
+            if !cur.is_empty() {
+                chunks.push(std::mem::take(&mut cur));
+            }
+            cur.push(' ');
+            // Attach following alphanumeric run to the leading space.
+            if chars.peek().is_some_and(|n| n.is_alphanumeric()) {
+                while let Some(&n) = chars.peek() {
+                    if n.is_alphanumeric() {
+                        cur.push(n);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                chunks.push(std::mem::take(&mut cur));
+            } else {
+                chunks.push(std::mem::take(&mut cur));
+            }
+        } else if c.is_alphanumeric() {
+            cur.push(c);
+            while let Some(&n) = chars.peek() {
+                if n.is_alphanumeric() {
+                    cur.push(n);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            chunks.push(std::mem::take(&mut cur));
+        } else {
+            if !cur.is_empty() {
+                chunks.push(std::mem::take(&mut cur));
+            }
+            chunks.push(c.to_string());
+        }
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+fn apply_single_merge_in_place(seq: &mut Vec<u32>, left: u32, right: u32, new_id: u32) {
+    let mut write = 0_usize;
+    let mut read = 0_usize;
+    let len = seq.len();
+    while read < len {
+        if read + 1 < len && seq[read] == left && seq[read + 1] == right {
+            seq[write] = new_id;
+            write += 1;
+            read += 2;
+        } else {
+            seq[write] = seq[read];
+            write += 1;
+            read += 1;
+        }
+    }
+    seq.truncate(write);
+}
+
+fn compute_merges_blake3(
+    vocab_size: usize,
+    use_morph_constraints: bool,
+    merges: &[(u32, u32, u32)],
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"consider::morphbpe-v1");
+    hasher.update(&(vocab_size as u64).to_le_bytes());
+    hasher.update(&[u8::from(use_morph_constraints)]);
+    for &(l, r, m) in merges {
+        hasher.update(&l.to_le_bytes());
+        hasher.update(&r.to_le_bytes());
+        hasher.update(&m.to_le_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}

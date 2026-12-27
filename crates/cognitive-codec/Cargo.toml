@@ -1,0 +1,22 @@
+[package]
+name = "cognitive-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Language-agnostic 80ms (12.5Hz) neural audio codec with Robust Residual Finite Scalar Quantization (RFSQ) on Burn/CubeCL and SafeTensors export"
+
+[features]
+default = []
+gpu = ["burn/wgpu"]
+
+[dependencies]
+blake3.workspace = true
+burn.workspace = true
+cognitive-core = { path = "../cognitive-core" }
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

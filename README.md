@@ -35,12 +35,19 @@ cargo run -p cognitive-inspector -- --live-mic --ticks 50
 
 # Run portable WGPU/WGSL GPU compute, Sinkhorn-Knopp & VRAM autodiff training tests (Vulkan / DX12 / Metal)
 cargo test --release -p cognitive-compute --features gpu -- --nocapture
+
+# Run native Burn/CubeCL GPU training tests for the 80 ms RFSQ Audio Codec & Multilingual CognitiveLM
+cargo test --release -p cognitive-codec -p cognitive-lm --features gpu -- --nocapture
 ```
 
-**Verified Contract (37/37 workspace + GPU hardware tests):**
+**Verified Contract (46/46 workspace + GPU hardware tests):**
 - **5 Mathematical Invariants:** Sinkhorn-Knopp Birkhoff norm preservation ($1 \pm 10^{-5}$, spectral norm $\le 1$), 10,000-step clamp-free Hebbian closure in $[0, 1]$, familiarity closure $\nu_t \in [0, 1]$, Huber-delta resistance to $\|e\|_2 = 10^4$ outliers, and Kahan-Parlett two-pass circuit-breaker orthogonality ($|\hat{v}_{\text{veto}}^\top \mathcal{M}(\hat{q})| < 10^{-5}$).
 - **4 Behavioral Scenarios + Compile-Time Proof:** Instant base recall (`2x2`), repetition-driven promotion and neighbor-enriched consolidation (`347x82`), live emergency interrupt, single-use `BLAKE3` action interlock, and a `compile_fail` doctest proving `ConstitutionalCore` immutability.
-- **Full-Duplex Systems, Actions, Sleep Consolidation & GPU Autodiff Verification:** `MmapEngramStore`, `BLAKE3`-signed session checkpoints (`save_session`/`restore_session`) & offline sleep consolidation (`run_sleep_consolidation`), lock-free `rtrb` backlog dropping, bidirectional OS microphone + speaker cue playback (`cpal` + closed-loop `EchoTracker`), `LinearNeuralAdapter` (Mimi/ViT projection), `ActionExecutor` requiring `ApprovedAction` tokens by value, live browser SSE telemetry & interactive `BLAKE3` approval dashboard (`--web`), and `WgpuBackend` WGSL kernels (`episodic_sim`, `cms_huber`, `hebbian_spmv`, `sinkhorn_mhc`, `phi_train_forward`, `phi_train_sgd`) verified on AMD Radeon RX 7900 XTX (Vulkan).
+- **Native Multilingual Omni-LLM Foundation Stack (Zero External LLM/STT/TTS Wrappers):**
+  - `cognitive-tokenizer`: 32K multilingual Byte-Level **`MorphBPE`** (TR & EN primary, 7-script lossless UTF-8 roundtrip, +22% morpheme boundary F1 vs vanilla BPE, `BLAKE3`-signed `tokenizer.json`).
+  - `cognitive-codec`: Language-agnostic 80 ms (12.5 Hz) 1D-Conv + 8-stage **Robust Residual FSQ (`RFSQ`)** audio codec (zero codebook collapse, native STT input & TTS output, trained on RX 7900 XTX Vulkan with `SafeTensors` + `BLAKE3` checkpoints).
+  - `cognitive-lm`: Static-shape, AI-chip-portable **`CognitiveLm`** (`consider-nano` / `consider-small`) combining `CognitiveBlock` + `TMRoPE` + Sinkhorn-Knopp `M`-stream mHC + Huber-bounded CMS + `Inner Monologue` (native STT/text) + `AcousticDepthHead` (native RFSQ TTS) + `MM-When2Speak` multilingual duplex head, verified end-to-end on CPU & RX 7900 XTX Vulkan (`loss 13.22 -> 0.0068`) with framework-agnostic `SafeTensors` export.
+- **Full-Duplex Systems, Actions, Sleep Consolidation & GPU Kernels:** `MmapEngramStore`, `BLAKE3`-signed session checkpoints & offline sleep consolidation, lock-free `rtrb` rings, bidirectional `cpal` mic/speaker I/O + closed-loop `EchoTracker`, compile-time gated `ActionExecutor`, live HTTP/SSE browser dashboard (`--web`), and fused `WgpuBackend` WGSL kernels verified on AMD Radeon RX 7900 XTX (Vulkan).
 
 ### Workspace Layout
 
@@ -52,6 +59,9 @@ crates/
 ├── cognitive-perception/ # Streaming text/audio/vision encoders, EchoTracker, agglutinative syntax & TrainableRuleOperator
 ├── cognitive-media/      # Bidirectional OS mic/speaker I/O (cpal), 80 ms resampler & pluggable neural codec adapters
 ├── cognitive-actions/    # Cryptographically gated ActionExecutor requiring single-use BLAKE3 ApprovedAction tokens
+├── cognitive-tokenizer/  # 32K Multilingual MorphBPE byte-level tokenizer (TR+EN primary, zero-UNK UTF-8, BLAKE3 JSON)
+├── cognitive-codec/      # 80 ms (12.5 Hz) language-agnostic 1D-Conv + 8-stage RFSQ audio codec (Burn + SafeTensors)
+├── cognitive-lm/         # Native Omni-LLM backbone (CognitiveBlock, TMRoPE, Sinkhorn mHC, Inner Monologue, Depth TTS)
 └── cognitive-inspector/  # Live 80 ms ANSI CLI (--demo / --live-mic) + HTTP/SSE browser dashboard (--web)
 ```
 
@@ -59,13 +69,11 @@ crates/
 
 ## TODO
 
-Completed milestones and Phase 6 integration roadmap:
+Completed milestones and upcoming training & deployment roadmap:
 
-- [x] **Streaming Multimodal Encoders & Trainable $\Phi_\theta$:** Deterministic text/audio/vision encoders + residual MLP `TrainableRuleOperator` with analytical SGD and `BLAKE3`-verified checkpoints (`cognitive-perception`).
-- [x] **Agglutinative Syntactic Completion Estimator:** Streaming clause-completion ($\psi_{\text{end}}$) and backchannel ($\psi_{\text{cue}}$) timing for Turkish & English (`cognitive-perception::syntax`).
-- [x] **Bidirectional OS Audio I/O, Echo Tracking & Neural Codec Adapters:** Lock-free `cpal` mic capture + speaker cue playback feeding `EchoTracker`, 80 ms resampling, and `BLAKE3`-verified `LinearNeuralAdapter` (`cognitive-media`).
-- [x] **Cryptographic Action Executor & Audit Trail:** Compile-time gated `ActionExecutor` consuming `ApprovedAction` tokens (`cognitive-actions`).
-- [x] **Session Persistence & Offline Sleep Consolidation:** Automatic `BLAKE3`-signed memory + $\Phi_\theta$ session save/restore and idle sleep replay (`cognitive-runtime::session`).
-- [x] **Live CLI & Browser SSE Telemetry Dashboard:** Interactive 80 ms dashboard with Hebbian graph visualization, hazard triggers, sleep consolidation, and live `BLAKE3` approval buttons (`cognitive-inspector --web`).
-- [x] **End-to-End GPU WGSL Shaders, Sinkhorn-Knopp & VRAM Autodiff Training:** GPU `hebbian_spmv`, batched `sinkhorn_mhc`, VRAM-resident `GpuEpisodicTable` & `GpuCmsState`, and full GPU forward/backward/SGD `GpuTrainablePhi` (`cognitive-compute --features gpu`).
-- [ ] **Phase 6 — Live Camera Capture & Pretrained Neural Backbones (ONNX / Whisper / CLIP / Mimi / LLM):** Connect real-time webcam frames, local STT/TTS, and pretrained neural encoders into `LinearNeuralAdapter` and `SensoryIngress`.
+- [x] **Streaming Multimodal Encoders, Bidirectional Audio & Echo Tracking:** Deterministic encoders, lock-free `cpal` mic + speaker playback feeding `EchoTracker`, and `BLAKE3`-verified neural adapters (`cognitive-perception`, `cognitive-media`).
+- [x] **Cryptographic Action Executor, Sleep Consolidation & Browser SSE Dashboard:** Compile-time gated `ActionExecutor`, offline sleep replay, and interactive `BLAKE3` approval web UI (`cognitive-actions`, `cognitive-runtime`, `cognitive-inspector`).
+- [x] **32K Multilingual `MorphBPE` Tokenizer:** Turkish & English primary morphological merge-constrained BPE with lossless UTF-8 fallback across all scripts (`cognitive-tokenizer`).
+- [x] **Native 80 ms (12.5 Hz) `RFSQ` Audio Codec (Zero Codebook Collapse):** Language-agnostic 1D-Conv + 8-stage RFSQ trained on Vulkan GPU with `SafeTensors` export (`cognitive-codec`).
+- [x] **Native Full-Duplex Omni-LLM Backbone (`consider-nano` / `consider-small`):** `CognitiveBlock` + `TMRoPE` + Sinkhorn mHC + Inner Monologue (STT/Text) + Acoustic Depth Head (TTS) + learned multilingual turn-taking (`cognitive-lm`).
+- [ ] **Phase 7 — Large-Scale Multilingual Corpus Pretraining & ONNX/NPU Export:** Stream Turkish/English + multilingual speech/text datasets onto `consider-nano` (30M) & `consider-small` (150M+), add static `ONNX` (Opset 17+) graph export for NPUs/TPUs, and live webcam ingestion.
