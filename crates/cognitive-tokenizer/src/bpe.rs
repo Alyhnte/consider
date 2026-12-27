@@ -1,7 +1,8 @@
 //! 32K Multilingual Byte-Level `MorphBPE` tokenizer implementation with `tokenizer.json`
 //! persistence, `BLAKE3` checksum verification, and intrinsic morphological alignment metrics.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -192,35 +193,87 @@ impl MorphBpeTokenizer {
             }
         }
 
-        // Convert to mutable sequence list for fast iterative BPE merging.
+        // Convert to mutable sequence list with incremental inverted-index + max-heap BPE merging
+        // (O(U + V log V) instead of O(V * U), preserving identical deterministic tie-breaking).
         let mut seqs: Vec<(Vec<u32>, usize)> = word_freqs.into_iter().collect();
         let max_merges = config.vocab_size - base_size;
         let mut merges: Vec<(u32, u32, u32)> = Vec::with_capacity(max_merges);
 
-        for step in 0..max_merges {
-            let mut pair_counts: HashMap<(u32, u32), usize> = HashMap::new();
-            for (seq, freq) in &seqs {
-                for w in seq.windows(2) {
-                    *pair_counts.entry((w[0], w[1])).or_insert(0) += *freq;
-                }
+        let mut pair_counts: HashMap<(u32, u32), i64> = HashMap::new();
+        let mut pair_to_words: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        for (word_idx, (seq, freq)) in seqs.iter().enumerate() {
+            let f = *freq as i64;
+            for w in seq.windows(2) {
+                let pair = (w[0], w[1]);
+                *pair_counts.entry(pair).or_insert(0) += f;
+                pair_to_words.entry(pair).or_default().push(word_idx);
             }
+        }
 
-            // Pick highest-frequency pair with deterministic lexicographic tie-breaking.
-            let best = pair_counts
-                .into_iter()
-                .filter(|&(_, count)| count >= config.min_frequency)
-                .max_by(|(p1, c1), (p2, c2)| c1.cmp(c2).then_with(|| p2.cmp(p1)));
+        let min_freq = config.min_frequency as i64;
+        let mut heap: BinaryHeap<(i64, Reverse<(u32, u32)>)> = BinaryHeap::with_capacity(pair_counts.len());
+        for (&pair, &count) in &pair_counts {
+            if count >= min_freq {
+                heap.push((count, Reverse(pair)));
+            }
+        }
 
-            let Some(((left, right), _count)) = best else {
+        let mut dirty_pairs: HashSet<(u32, u32)> = HashSet::new();
+
+        for step in 0..max_merges {
+            let best_pair = loop {
+                let Some((count, Reverse(pair))) = heap.pop() else {
+                    break None;
+                };
+                let cur = pair_counts.get(&pair).copied().unwrap_or(0);
+                if cur == count && cur >= min_freq {
+                    break Some(pair);
+                }
+            };
+
+            let Some((left, right)) = best_pair else {
                 break;
             };
 
             let new_id = SpecialTokens::MERGE_OFFSET + (step as u32);
             merges.push((left, right, new_id));
 
-            for (seq, _) in &mut seqs {
-                if seq.len() >= 2 {
-                    apply_single_merge_in_place(seq, left, right, new_id);
+            let Some(mut word_indices) = pair_to_words.remove(&(left, right)) else {
+                pair_counts.insert((left, right), 0);
+                continue;
+            };
+            word_indices.sort_unstable();
+            word_indices.dedup();
+            dirty_pairs.clear();
+
+            for word_idx in word_indices {
+                let (ref mut seq, freq) = seqs[word_idx];
+                if seq.len() < 2 || !seq.windows(2).any(|w| w[0] == left && w[1] == right) {
+                    continue;
+                }
+                let f = freq as i64;
+                for w in seq.windows(2) {
+                    let p = (w[0], w[1]);
+                    if let Some(c) = pair_counts.get_mut(&p) {
+                        *c -= f;
+                    }
+                    dirty_pairs.insert(p);
+                }
+                apply_single_merge_in_place(seq, left, right, new_id);
+                for w in seq.windows(2) {
+                    let p = (w[0], w[1]);
+                    *pair_counts.entry(p).or_insert(0) += f;
+                    pair_to_words.entry(p).or_default().push(word_idx);
+                    dirty_pairs.insert(p);
+                }
+            }
+
+            pair_counts.insert((left, right), 0);
+            for &p in &dirty_pairs {
+                if let Some(&c) = pair_counts.get(&p)
+                    && c >= min_freq
+                {
+                    heap.push((c, Reverse(p)));
                 }
             }
         }
