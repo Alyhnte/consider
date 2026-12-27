@@ -84,6 +84,25 @@ impl CognitiveLmConfig {
         }
     }
 
+    /// Production entry-tier Omni-LLM (`~1.00B` params, `d_model=1536`, `L=26`, `H=24`,
+    /// `ffn_dim=4096`, `max_seq_len=4096`): the designated `Small (1B)` high-reasoning
+    /// English-first baseline trainable on a 24 GB GPU with BF16 + gradient checkpointing.
+    #[must_use]
+    pub fn consider_1b() -> Self {
+        Self {
+            vocab_size: 32_768,
+            audio_vocab_size: FSQ_VOCAB_SIZE,
+            num_audio_codebooks: 8,
+            d_model: 1536,
+            num_layers: 26,
+            num_heads: 24,
+            ffn_dim: 4096,
+            mhc_streams: 4,
+            depth_dim: 512,
+            max_seq_len: 4096,
+        }
+    }
+
     /// Base-scale multilingual Omni-LLM (~1.2B params) with no architectural ceiling —
     /// any custom `(d_model, num_layers, num_heads, ffn_dim)` scales identically.
     #[must_use]
@@ -134,5 +153,22 @@ impl CognitiveLmConfig {
             depth_dim: 48,
             max_seq_len: 128,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CognitiveLmConfig;
+
+    #[test]
+    fn consider_1b_small_preset_targets_one_billion_params() {
+        let cfg = CognitiveLmConfig::consider_1b();
+        let params = cfg.estimate_params();
+        assert!(
+            (950_000_000..=1_050_000_000).contains(&params),
+            "consider_1b expected ~1B params, got {params}"
+        );
+        assert_eq!(cfg.d_model % cfg.num_heads, 0);
+        assert_eq!((cfg.d_model / cfg.num_heads) % 2, 0);
     }
 }

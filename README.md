@@ -50,8 +50,10 @@ cargo run --release -p cognitive-inspector -- --bench-video assets/consider-show
 cargo run --release -p cognitive-inspector -- --bench-live-screen --seconds 3 --fps 4 --preset hd --int8
 cargo run --release -p cognitive-inspector -- --web --port 7878 --model-dir ./out_demo --int8
 
-# Prepare real multilingual (TR+EN primary) text, speech, 2-channel full-duplex & isolated BILGEM-AI eval datasets
-python integrations/pytorch/prepare_dataset.py --profile quick --out-dir ./data_p8b
+# Prepare high-IQ English-first 1B curriculum (STEM + Code + Cryptography + Lean 4 + distilled 2026 frontier math)
+python integrations/pytorch/prepare_dataset.py --track en-reasoning-1b --profile small-1b --out-dir ./data_1b_en
+# Or prepare the multilingual TR+EN track (for Phase-2 Turkish continual pretraining)
+python integrations/pytorch/prepare_dataset.py --track tr-en-omni --profile quick --out-dir ./data_p8b
 
 # Train directly on your local GPU (e.g. AMD RX 7900 XTX Vulkan via burn/wgpu) with any parameter scale!
 cargo run --release -p cognitive-train --features gpu -- train-tokenizer --data ./data_p8b/text/train.jsonl --out ./runs/tokenizer.json --vocab-size 32768
@@ -66,7 +68,7 @@ python integrations/pytorch/eval_bilgem.py --bundle-dir ./runs --dataset-dir ./d
 python integrations/pytorch/train_hf.py --verify-dir ./out_demo --train-out ./out_hf --train-vision-out ./out_hf_vis --steps 25
 ```
 
-**Verified Contract (65/65 Rust workspace + GPU tests + 3-way Rust/PyTorch/ONNX Runtime parity across Codec, Vision & LM):**
+**Verified Contract (66/66 Rust workspace + GPU tests + 3-way Rust/PyTorch/ONNX Runtime parity across Codec, Vision & LM):**
 - **5 Mathematical Invariants:** Sinkhorn-Knopp Birkhoff norm preservation ($1 \pm 10^{-5}$, spectral norm $\le 1$), 10,000-step clamp-free Hebbian closure in $[0, 1]$, familiarity closure $\nu_t \in [0, 1]$, Huber-delta resistance to $\|e\|_2 = 10^4$ outliers, and Kahan-Parlett two-pass circuit-breaker orthogonality ($|\hat{v}_{\text{veto}}^\top \mathcal{M}(\hat{q})| < 10^{-5}$).
 - **4 Behavioral Scenarios + Compile-Time Proof:** Instant base recall (`2x2`), repetition-driven promotion and neighbor-enriched consolidation (`347x82`), live emergency interrupt, single-use `BLAKE3` action interlock, and a `compile_fail` doctest proving `ConstitutionalCore` immutability.
 - **Native Multilingual Omni-LLM Foundation Stack & Universal Interop (Zero External LLM/STT/TTS Wrappers):**

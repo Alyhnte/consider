@@ -463,6 +463,7 @@ fn cmd_train_lm(args: &[String]) -> Result<(), CoreError> {
             "nano" => CognitiveLmConfig::consider_nano(),
             "small" => CognitiveLmConfig::consider_small(),
             "medium" => CognitiveLmConfig::consider_medium(),
+            "1b" | "small-1b" => CognitiveLmConfig::consider_1b(),
             "base" => CognitiveLmConfig::consider_base(),
             _ => CognitiveLmConfig::tiny_test(tok.vocab_size()),
         };
