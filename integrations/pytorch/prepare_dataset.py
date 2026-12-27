@@ -43,6 +43,7 @@ import json
 import re
 import shutil
 import subprocess
+import time
 import wave
 from pathlib import Path
 from typing import Any
@@ -118,13 +119,12 @@ EN_STAGE1_SOURCES: list[tuple[str, str | None, str, str, float, str]] = [
     ("HuggingFaceFW/fineweb-edu", "sample-10BT", "train", "en_edu", 0.20, "web_edu"),
     ("HuggingFaceTB/smollm-corpus", "fineweb-edu-dedup", "train", "en_edu", 0.12, "text"),
     ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", "train", "en_textbook", 0.10, "text"),
-    # --- 26% Deep Mathematics & Physics ---
+    # --- 26% Deep Mathematics & STEM ---
     ("HuggingFaceTB/finemath", "finemath-4plus", "train", "en_math", 0.14, "text"),
     ("HuggingFaceTB/finemath", "infiwebmath-4plus", "train", "en_math", 0.08, "text"),
-    ("camel-ai/physics", None, "train", "en_physics", 0.04, "camel_qa"),
     # --- 22% Clean Systems & Multi-Language Code ---
-    ("bigcode/the-stack-smol-xl", None, "train", "en_code", 0.10, "code_content"),
-    ("ammarnasr/the-stack-rust-clean", None, "train", "en_rust", 0.06, "code_content"),
+    ("bigcode/the-stack-smol-xl", None, "train", "en_code", 0.12, "code_content"),
+    ("ammarnasr/the-stack-rust-clean", None, "train", "en_rust", 0.08, "code_content"),
     ("ise-uiuc/Magicoder-OSS-Instruct-75K", None, "train", "en_code", 0.06, "problem_solution"),
     # --- 10% Cryptography, Number Theory & Post-Quantum Security ---
     ("Pantherrr14/Logicore-Number-Theory-Crypto", None, "train", "en_crypto_math", 0.04, "logicore_crypto"),
@@ -609,48 +609,104 @@ def collect_stage_sources(
     seen_hashes: set[bytes],
     *,
     lang_override: str | None = None,
+    cache_dir: Path | None = None,
 ) -> tuple[list[dict[str, str]], dict[str, int]]:
     collected: list[dict[str, str]] = []
     source_counts: dict[str, int] = {}
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
 
     for repo_id, cfg_name, split, domain_tag, weight, kind in sources:
         quota = max(2, int(round(target_docs * weight)))
         tag = f"{repo_id}/{cfg_name or split}"
+        safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", f"{stage_name}__{tag}")
+        cache_file = (cache_dir / f"{safe_slug}.jsonl") if cache_dir else None
+        done_marker = (cache_dir / f"{safe_slug}.done") if cache_dir else None
+
+        # Instant resume from already-completed source cache on disk
+        if cache_file and done_marker and done_marker.is_file() and cache_file.is_file():
+            got = 0
+            with cache_file.open("r", encoding="utf-8") as cf:
+                for line in cf:
+                    if not line.strip():
+                        continue
+                    item = json.loads(line)
+                    distilled = item["text"]
+                    seen_hashes.add(hashlib.sha1(distilled[:512].encode("utf-8", errors="ignore")).digest())
+                    seen_hashes.add(hashlib.sha1(distilled.encode("utf-8", errors="ignore")).digest())
+                    collected.append(item)
+                    got += 1
+            source_counts[tag] = got
+            print(
+                f"[prepare_dataset][{stage_name}] {tag}: {got}/{quota} docs (RESUMED from cache)",
+                flush=True,
+            )
+            continue
+
         got = 0
         scanned = 0
         max_scan = max(quota * 12, 200)
-        try:
-            ds = load_dataset(repo_id, cfg_name, split=split, streaming=True)
-            for row in ds:
-                if got >= quota or scanned >= max_scan:
-                    break
-                scanned += 1
-                raw, is_code = extract_record_text(row, kind)
-                if not raw:
-                    continue
-                distilled = distill_and_filter_text(raw, is_code_or_formal=is_code)
-                if not distilled:
-                    continue
-                h_prefix = hashlib.sha1(distilled[:512].encode("utf-8", errors="ignore")).digest()
-                h_full = hashlib.sha1(distilled.encode("utf-8", errors="ignore")).digest()
-                if h_prefix in seen_hashes or h_full in seen_hashes:
-                    continue
-                seen_hashes.add(h_prefix)
-                seen_hashes.add(h_full)
-                collected.append(
-                    {
+        source_rows: list[dict[str, str]] = []
+        last_err: Exception | None = None
+
+        for attempt in range(3):
+            try:
+                ds = load_dataset(repo_id, cfg_name, split=split, streaming=True)
+                for row in ds:
+                    if got >= quota or scanned >= max_scan:
+                        break
+                    scanned += 1
+                    raw, is_code = extract_record_text(row, kind)
+                    if not raw:
+                        continue
+                    distilled = distill_and_filter_text(raw, is_code_or_formal=is_code)
+                    if not distilled:
+                        continue
+                    h_prefix = hashlib.sha1(distilled[:512].encode("utf-8", errors="ignore")).digest()
+                    h_full = hashlib.sha1(distilled.encode("utf-8", errors="ignore")).digest()
+                    if h_prefix in seen_hashes or h_full in seen_hashes:
+                        continue
+                    seen_hashes.add(h_prefix)
+                    seen_hashes.add(h_full)
+                    rec = {
                         "text": distilled,
                         "lang": lang_override or ("en" if domain_tag.startswith("en") else domain_tag),
                         "stage": stage_name,
                         "domain": domain_tag,
                         "source": tag,
                     }
+                    source_rows.append(rec)
+                    got += 1
+                    if got % 2500 == 0:
+                        print(
+                            f"[prepare_dataset][{stage_name}] {tag}: progress {got}/{quota}...",
+                            flush=True,
+                        )
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = exc
+                wait_s = 5 * (attempt + 1)
+                print(
+                    f"[prepare_dataset][retry {attempt + 1}/3] {tag}: {exc} (waiting {wait_s}s)",
+                    flush=True,
                 )
-                got += 1
-        except Exception as exc:
-            print(f"[prepare_dataset][warn] skipped {stage_name} source {tag}: {exc}")
+                time.sleep(wait_s)
+
+        if last_err is not None and got == 0:
+            print(f"[prepare_dataset][warn] skipped {stage_name} source {tag}: {last_err}", flush=True)
+        elif cache_file and done_marker:
+            with cache_file.open("w", encoding="utf-8") as cf:
+                for rec in source_rows:
+                    cf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            done_marker.write_text(f"{got}\n", encoding="utf-8")
+
+        collected.extend(source_rows)
         source_counts[tag] = got
-        print(f"[prepare_dataset][{stage_name}] {tag}: {got}/{quota} distilled docs ({domain_tag})")
+        print(
+            f"[prepare_dataset][{stage_name}] {tag}: {got}/{quota} distilled docs ({domain_tag})",
+            flush=True,
+        )
 
     return collected, source_counts
 
@@ -664,17 +720,33 @@ def prepare_en_reasoning_1b(
     """Builds the 3-stage pure-English high-IQ curriculum + distilled 2026 frontier math/crypto."""
     text_dir = out_dir / "text"
     text_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = out_dir / ".sources"
     seen_hashes: set[bytes] = set()
     rng = np.random.default_rng(2026)
 
     s1_list, s1_counts = collect_stage_sources(
-        EN_STAGE1_SOURCES, s1_docs, "stage1_foundation", seen_hashes, lang_override="en"
+        EN_STAGE1_SOURCES,
+        s1_docs,
+        "stage1_foundation",
+        seen_hashes,
+        lang_override="en",
+        cache_dir=cache_dir,
     )
     s2_list, s2_counts = collect_stage_sources(
-        EN_STAGE2_SOURCES, s2_docs, "stage2_annealing", seen_hashes, lang_override="en"
+        EN_STAGE2_SOURCES,
+        s2_docs,
+        "stage2_annealing",
+        seen_hashes,
+        lang_override="en",
+        cache_dir=cache_dir,
     )
     s3_list, s3_counts = collect_stage_sources(
-        EN_STAGE3_SOURCES, s3_docs, "stage3_sft", seen_hashes, lang_override="en"
+        EN_STAGE3_SOURCES,
+        s3_docs,
+        "stage3_sft",
+        seen_hashes,
+        lang_override="en",
+        cache_dir=cache_dir,
     )
 
     # Inject curated distilled 2026 frontier math & cryptography knowledge

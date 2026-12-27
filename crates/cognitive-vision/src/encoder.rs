@@ -193,9 +193,7 @@ impl<B: Backend> VisionRmsNorm<B> {
 
     pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
         let [_, _, d] = x.dims();
-        let rms = x
-            .clone()
-            .powf_scalar(2.0)
+        let rms = (x.clone() * x.clone())
             .mean_dim(2)
             .add_scalar(1e-5)
             .sqrt();
@@ -494,9 +492,8 @@ pub fn vision_training_loss<B: Backend>(
     let g_diff = out.recon_global.clone() - target_global_patches;
     let f_diff = out.recon_fovea.clone() - target_fovea_patches;
     let recon_l1 = (g_diff.clone().abs().mean() + f_diff.clone().abs().mean()) * 0.5;
-    let recon_mse = (g_diff.powf_scalar(2.0).mean() + f_diff.powf_scalar(2.0).mean()) * 0.5;
-    let sal_mse = (out.salience_prob.clone() - target_salience)
-        .powf_scalar(2.0)
-        .mean();
+    let recon_mse = ((g_diff.clone() * g_diff).mean() + (f_diff.clone() * f_diff).mean()) * 0.5;
+    let sal_diff = out.salience_prob.clone() - target_salience;
+    let sal_mse = (sal_diff.clone() * sal_diff).mean();
     recon_l1 + recon_mse * 2.0 + sal_mse * 0.5
 }

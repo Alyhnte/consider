@@ -26,9 +26,7 @@ impl<B: Backend> RmsNorm<B> {
 
     pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
         let [_, _, d] = x.dims();
-        let rms = x
-            .clone()
-            .powf_scalar(2.0)
+        let rms = (x.clone() * x.clone())
             .mean_dim(2)
             .add_scalar(1e-5)
             .sqrt();

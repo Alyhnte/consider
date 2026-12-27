@@ -365,9 +365,8 @@ pub fn omni_training_loss<B: Backend>(
         .map(|s| s / (k as f32))
         .unwrap_or_else(|| Tensor::zeros([1], &text_ce.device()));
 
-    let duplex_mse = (out.duplex_probs.clone() - target_duplex)
-        .powf_scalar(2.0)
-        .mean();
+    let dup_diff = out.duplex_probs.clone() - target_duplex;
+    let duplex_mse = (dup_diff.clone() * dup_diff).mean();
 
     let total = text_ce.clone() + audio_ce.clone() + duplex_mse.clone() * 0.5;
     OmniLossOutput {

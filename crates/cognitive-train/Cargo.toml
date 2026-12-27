@@ -9,6 +9,9 @@ description = "Native Rust training CLI and streaming .txt/.jsonl/.wav data pipe
 [features]
 default = []
 gpu = ["burn/wgpu", "cognitive-codec/gpu", "cognitive-lm/gpu", "cognitive-vision/gpu"]
+gpu-vulkan = ["gpu", "burn/vulkan", "burn/fusion"]
+gpu-f16 = ["gpu"]
+gpu-bf16 = ["gpu-vulkan"]
 
 [dependencies]
 blake3.workspace = true

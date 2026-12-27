@@ -219,7 +219,7 @@ pub fn reconstruction_loss<B: Backend>(
     let diff = target.clone() - reconstructed.clone();
     // 1. Time-domain L1 + MSE loss
     let l1_loss = diff.clone().abs().mean();
-    let mse_loss = diff.powf_scalar(2.0).mean();
+    let mse_loss = (diff.clone() * diff).mean();
 
     // 2. First-order derivative (high-frequency pre-emphasis) L1 loss
     let [b, c, len] = target.dims();
@@ -232,17 +232,13 @@ pub fn reconstruction_loss<B: Backend>(
     // 3. Multi-scale energy envelope loss (160-sample = 10 ms sub-frames)
     let sub_frames = len / 160;
     let env_loss = if sub_frames > 0 && sub_frames * 160 == len {
-        let t_e = target
-            .clone()
-            .reshape([b, sub_frames, 160])
-            .powf_scalar(2.0)
+        let t_sub = target.clone().reshape([b, sub_frames, 160]);
+        let t_e = (t_sub.clone() * t_sub)
             .mean_dim(2)
             .add_scalar(1e-6)
             .sqrt();
-        let r_e = reconstructed
-            .clone()
-            .reshape([b, sub_frames, 160])
-            .powf_scalar(2.0)
+        let r_sub = reconstructed.clone().reshape([b, sub_frames, 160]);
+        let r_e = (r_sub.clone() * r_sub)
             .mean_dim(2)
             .add_scalar(1e-6)
             .sqrt();
@@ -301,8 +297,8 @@ pub fn multi_scale_stft_loss<B: Backend>(
         let r_re = r_frames.clone().matmul(cos_3d);
         let r_im = r_frames.matmul(sin_3d);
 
-        let t_mag = (t_re.powf_scalar(2.0) + t_im.powf_scalar(2.0) + 1e-6).sqrt();
-        let r_mag = (r_re.powf_scalar(2.0) + r_im.powf_scalar(2.0) + 1e-6).sqrt();
+        let t_mag = (t_re.clone() * t_re + t_im.clone() * t_im + 1e-6).sqrt();
+        let r_mag = (r_re.clone() * r_re + r_im.clone() * r_im + 1e-6).sqrt();
 
         let w = mel_w.reshape([1, 1, bins]);
         // Perceptual Mel-weighted magnitude + log-magnitude L1 loss

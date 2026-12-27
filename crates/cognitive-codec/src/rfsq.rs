@@ -165,9 +165,8 @@ impl<B: Backend> RfsqQuantizer<B> {
             codes.push(stage_codes);
         }
 
-        let residual_loss = (bounded_in.detach() - quantized.clone())
-            .powf_scalar(2.0)
-            .mean();
+        let res_diff = bounded_in.detach() - quantized.clone();
+        let residual_loss = (res_diff.clone() * res_diff).mean();
 
         RfsqOutput {
             quantized,
