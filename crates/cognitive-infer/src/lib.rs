@@ -5,6 +5,8 @@
 //! directly into live microphone/speaker I/O and `CognitiveCell` constitutional safety gating
 //! with zero external LLM, STT, or TTS wrappers.
 
+pub mod agent;
+pub mod async_vision;
 pub mod codec_engine;
 pub mod kv_cache;
 pub mod lm_engine;
@@ -12,6 +14,8 @@ pub mod quant;
 pub mod session;
 pub mod vision_engine;
 
+pub use agent::{AgentActionView, parse_action_intent};
+pub use async_vision::{AsyncVisionStats, AsyncVisionWorker};
 pub use codec_engine::StreamingCodecEngine;
 pub use kv_cache::{LayerKvCache, OmniKvCache};
 pub use lm_engine::{LmTickOutput, OmniLmEngine, SamplingConfig};

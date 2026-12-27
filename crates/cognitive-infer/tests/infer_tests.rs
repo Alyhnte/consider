@@ -7,6 +7,7 @@ use burn::backend::NdArray;
 use burn::prelude::*;
 use tempfile::TempDir;
 
+use cognitive_actions::{ActionKind, ExecutionOutcome};
 use cognitive_codec::codec::FRAME_SAMPLES_16K;
 use cognitive_codec::{AudioCodecConfig, RfsqAudioCodec, save_codec_safetensors};
 use cognitive_core::DuplexPolicy;
@@ -815,4 +816,243 @@ fn multi_frame_moving_video_tracking_scene_cut_and_cacher_behavior() {
         "Localized pulsing corner should reuse static Global background (~50%+ combined), got {:.2}",
         alert_out.cache_hit_rate
     );
+}
+
+/// Phase 10A: Proves `AsyncVisionWorker` decouples CPU-heavy `HD 256x256` INT8 encoding
+/// on `1920x1080` frames from the strict 80 ms audio clock -> zero audio stalls!
+#[test]
+fn phase10_async_hd_vision_zero_stall_80ms_budget() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let device = Default::default();
+
+    let tok = MorphBpeTokenizer::train(
+        &["Merhaba ekranı izle ve konuş!", "Hello watch screen and talk!"],
+        MorphBpeConfig {
+            vocab_size: 300,
+            ..MorphBpeConfig::default()
+        },
+    )
+    .unwrap();
+    tok.save_json(root.join("tokenizer.json")).unwrap();
+
+    let codec_cfg = AudioCodecConfig {
+        base_channels: 16,
+        latent_dim: 32,
+        num_rfsq_stages: 4,
+        ..AudioCodecConfig::default()
+    };
+    save_codec_safetensors(
+        &RfsqAudioCodec::<CpuBackend>::new(&codec_cfg, &device),
+        &codec_cfg,
+        root.join("codec"),
+    )
+    .unwrap();
+
+    let lm_cfg = CognitiveLmConfig::tiny_test(tok.vocab_size());
+    save_lm_safetensors(
+        &CognitiveLm::<CpuBackend>::new(&lm_cfg, &device),
+        &lm_cfg,
+        root.join("lm"),
+    )
+    .unwrap();
+
+    let mut session =
+        FullDuplexVoiceSession::load_from_bundle(root, QuantMode::Int8, SamplingConfig::default())
+            .unwrap();
+    let hd_vis = StreamingVisionEngine::new_deterministic(
+        VisionEncoderConfig::consider_vision_hd(lm_cfg.d_model),
+        QuantMode::Int8,
+    )
+    .unwrap();
+    session.attach_vision(hd_vis);
+    assert!(session.enable_async_vision());
+    assert!(session.is_async_vision_enabled());
+    session.set_vision_refresh_interval(2);
+
+    let (w, h) = (1920_usize, 1080_usize);
+    let mut frame = vec![32_u8; w * h * 4];
+    for px in frame.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    let silence = vec![0.0_f32; FRAME_SAMPLES_16K];
+
+    let mut max_audio_tick_us = 0_u64;
+    for i in 0..8 {
+        let out = session
+            .process_multimodal_tick(
+                &silence,
+                if i == 0 { Some("Merhaba!") } else { None },
+                Some((w, h, &frame)),
+                None,
+                0.1,
+            )
+            .unwrap();
+        max_audio_tick_us = max_audio_tick_us.max(out.total_latency_us);
+        // Simulate 40 ms spacing so background HD worker completes frames concurrently
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+
+    let stats = session.async_vision_stats().unwrap();
+    println!(
+        "[Phase 10 Async HD 256x256] max_audio_tick={:.2} ms (budget=80ms) | submitted={} encoded={} dropped={}",
+        max_audio_tick_us as f64 / 1000.0,
+        stats.frames_submitted,
+        stats.frames_encoded,
+        stats.frames_dropped_stale
+    );
+    assert!(
+        max_audio_tick_us < 25_000,
+        "Async HD vision MUST NOT stall the 80 ms audio loop (got {} us)",
+        max_audio_tick_us
+    );
+    assert!(
+        stats.frames_encoded >= 1,
+        "Background AsyncVisionWorker should have completed at least 1 HD 256x256 frame"
+    );
+}
+
+/// Phase 10B: Proves the end-to-end `See -> Think -> BLAKE3 Consent -> Act` agent loop
+/// and cross-session `BLAKE3` online memory persistence + offline sleep consolidation.
+#[test]
+fn phase10_agent_action_loop_blake3_consent_and_online_memory_sleep_persistence() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("bundle");
+    let mem_dir = tmp.path().join("memory_state");
+    let device = Default::default();
+
+    let tok = MorphBpeTokenizer::train(
+        &["Durumu oku, 500 USD para gönder, veritabanını sil!"],
+        MorphBpeConfig {
+            vocab_size: 300,
+            ..MorphBpeConfig::default()
+        },
+    )
+    .unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    tok.save_json(root.join("tokenizer.json")).unwrap();
+
+    let codec_cfg = AudioCodecConfig {
+        base_channels: 16,
+        latent_dim: 32,
+        num_rfsq_stages: 4,
+        ..AudioCodecConfig::default()
+    };
+    save_codec_safetensors(
+        &RfsqAudioCodec::<CpuBackend>::new(&codec_cfg, &device),
+        &codec_cfg,
+        root.join("codec"),
+    )
+    .unwrap();
+
+    let lm_cfg = CognitiveLmConfig::tiny_test(tok.vocab_size());
+    save_lm_safetensors(
+        &CognitiveLm::<CpuBackend>::new(&lm_cfg, &device),
+        &lm_cfg,
+        root.join("lm"),
+    )
+    .unwrap();
+
+    let mut session =
+        FullDuplexVoiceSession::load_from_bundle(&root, QuantMode::Int8, SamplingConfig::default())
+            .unwrap();
+
+    // 1. Safe read-only query executes immediately with zero user friction
+    let read_out = session
+        .propose_action_from_text("Lütfen durumu oku")
+        .unwrap()
+        .expect("should detect read intent");
+    assert!(matches!(read_out, ExecutionOutcome::Executed(_)));
+    assert_eq!(session.action_audit_log().len(), 1);
+
+    // 2. Financial transfer locks deterministically behind single-use BLAKE3(payload || nonce)
+    let pay_out = session
+        .propose_action_from_text("500 USD para gönder")
+        .unwrap()
+        .expect("should detect financial transfer intent");
+    let challenge = match pay_out {
+        ExecutionOutcome::AwaitingUserApproval(c) => c,
+        ExecutionOutcome::Executed(_) => panic!("financial transfer must NEVER auto-execute!"),
+    };
+    assert_eq!(session.pending_approvals().len(), 1);
+
+    // Forged/wrong digest MUST be rejected!
+    assert!(session.approve_action(&challenge.action_id, [0xAA_u8; 32]).is_err());
+    assert_eq!(session.action_audit_log().len(), 1);
+
+    // Exact single-use BLAKE3(payload || nonce) unlocks and logs immutable audit receipt
+    let valid_digest = session.sign_user_consent(&challenge.action_id).unwrap();
+    let receipt = session
+        .approve_action(&challenge.action_id, valid_digest)
+        .unwrap();
+    assert_eq!(receipt.action_id, challenge.action_id);
+    assert!(receipt.approval_digest_hex.is_some());
+    assert_eq!(session.action_audit_log().len(), 2);
+    assert!(session.pending_approvals().is_empty());
+
+    // Replay of consumed action ID MUST fail!
+    assert!(session.approve_action(&challenge.action_id, valid_digest).is_err());
+
+    // 3. Irreversible delete locks and can be explicitly denied
+    let del_out = session
+        .propose_action(ActionKind::IrreversibleDelete {
+            target: "prod-db".into(),
+        })
+        .unwrap();
+    let del_id = match del_out {
+        ExecutionOutcome::AwaitingUserApproval(c) => c.action_id,
+        ExecutionOutcome::Executed(_) => panic!("irreversible delete must NEVER auto-execute!"),
+    };
+    assert!(session.deny_action(&del_id));
+    assert!(session.pending_approvals().is_empty());
+
+    // 4. Populate online episodic memory (1 positive skill + 1 painful hazard), run sleep consolidation
+    let d = session.cell().config().dim;
+    let mut k_pos = vec![0.0_f32; d];
+    k_pos[2] = 1.0;
+    let mut v_pos = vec![0.0_f32; d];
+    v_pos[3] = 0.8;
+    let mut k_pain = vec![0.0_f32; d];
+    k_pain[4] = 1.0;
+    let mut v_pain = vec![0.0_f32; d];
+    v_pain[5] = -0.9;
+    session
+        .cell_mut()
+        .memory_mut()
+        .episodic
+        .write_slot(0, &k_pos, &v_pos, 0.9, 2.0, 1)
+        .unwrap();
+    session
+        .cell_mut()
+        .memory_mut()
+        .episodic
+        .write_slot(1, &k_pain, &v_pain, -0.9, 2.0, 2)
+        .unwrap();
+
+    let sleep = session.run_sleep_consolidation(30, 0.25).unwrap();
+    assert_eq!(
+        sleep.replayed_slots, 1,
+        "sleep consolidation must replay positive slot and skip painful negative-utility slot"
+    );
+    assert!(sleep.final_phi_loss < sleep.initial_phi_loss);
+
+    // 5. Persist BLAKE3-signed memory state and restore into a brand-new session
+    let saved = session.save_memory_state(&mem_dir).unwrap();
+    assert_eq!(saved.episodic_occupied, 2);
+
+    let mut restored_session =
+        FullDuplexVoiceSession::load_from_bundle(&root, QuantMode::Int8, SamplingConfig::default())
+            .unwrap();
+    restored_session.restore_memory_state(&mem_dir).unwrap();
+    assert!(restored_session.cell().memory().episodic.occupied()[0]);
+    assert!(restored_session.cell().memory().episodic.occupied()[1]);
+    assert!((restored_session.cell().memory().episodic.utilities()[0] - 0.9).abs() < 1e-5);
+    assert!((restored_session.cell().memory().episodic.utilities()[1] + 0.9).abs() < 1e-5);
+
+    // Tampering 1 byte of memory.snap MUST fail BLAKE3 verification!
+    let mut snap_bytes = std::fs::read(&saved.memory_path).unwrap();
+    let last = snap_bytes.len() - 1;
+    snap_bytes[last] ^= 0xFF;
+    std::fs::write(&saved.memory_path, snap_bytes).unwrap();
+    assert!(restored_session.restore_memory_state(&mem_dir).is_err());
 }

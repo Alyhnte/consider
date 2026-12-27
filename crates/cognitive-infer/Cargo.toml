@@ -8,10 +8,12 @@ description = "Real-time 80 ms stateful KV-cache + INT8 inference engine and ful
 
 [dependencies]
 blake3.workspace = true
+cognitive-actions = { path = "../cognitive-actions" }
 cognitive-codec = { path = "../cognitive-codec" }
 cognitive-core = { path = "../cognitive-core" }
 cognitive-lm = { path = "../cognitive-lm" }
 cognitive-perception = { path = "../cognitive-perception" }
+cognitive-runtime = { path = "../cognitive-runtime" }
 cognitive-tokenizer = { path = "../cognitive-tokenizer" }
 cognitive-vision = { path = "../cognitive-vision" }
 rand.workspace = true

@@ -16,6 +16,10 @@ use std::time::Instant;
 
 use serde::Serialize;
 
+use cognitive_actions::{
+    ActionExecutor, ActionExecutorError, ActionKind, ActionRequest, AuditedDryRunHandler,
+    ExecutionOutcome, ExecutionReceipt, PendingApprovalView,
+};
 use cognitive_codec::codec::FRAME_SAMPLES_16K;
 use cognitive_core::math::normalize_unit;
 use cognitive_core::{
@@ -23,8 +27,14 @@ use cognitive_core::{
     CoreError, DuplexPolicy, SensoryInput,
 };
 use cognitive_perception::{EchoTracker, TrainableRuleOperator};
+use cognitive_runtime::{
+    SessionCheckpointInfo, SleepConsolidationReport, restore_session, run_sleep_consolidation,
+    save_session,
+};
 use cognitive_tokenizer::{MorphBpeTokenizer, SpecialToken, Tokenizer};
 
+use crate::agent::parse_action_intent;
+use crate::async_vision::{AsyncVisionStats, AsyncVisionWorker};
 use crate::codec_engine::StreamingCodecEngine;
 use crate::kv_cache::OmniKvCache;
 use crate::lm_engine::{OmniLmEngine, SamplingConfig};
@@ -80,10 +90,14 @@ pub struct FullDuplexVoiceSession {
     codec: StreamingCodecEngine,
     lm: OmniLmEngine,
     vision: Option<StreamingVisionEngine>,
+    async_vision: Option<AsyncVisionWorker>,
     cache: OmniKvCache,
     cell: CognitiveCell,
     rule_op: TrainableRuleOperator,
     echo: EchoTracker,
+    executor: ActionExecutor<AuditedDryRunHandler>,
+    action_seq: u64,
+    last_veto_intensity: f32,
     sampling: SamplingConfig,
     vad_threshold: f32,
     extra_rule_steps: usize,
@@ -163,10 +177,14 @@ impl FullDuplexVoiceSession {
             codec,
             lm,
             vision: None,
+            async_vision: None,
             cache,
             cell,
             rule_op,
             echo,
+            executor: ActionExecutor::new(AuditedDryRunHandler),
+            action_seq: 1,
+            last_veto_intensity: 0.0,
             sampling,
             vad_threshold: 0.03,
             extra_rule_steps: 0,
@@ -240,19 +258,148 @@ impl FullDuplexVoiceSession {
         }
     }
 
-    /// Resets KV-cache, echo reference, and token queue for a new conversation.
+    /// Returns `true` if a visual encoder (synchronous or async background worker) is attached.
     #[must_use]
     pub fn has_vision(&self) -> bool {
-        self.vision.is_some()
+        self.vision.is_some() || self.async_vision.is_some()
+    }
+
+    #[must_use]
+    pub fn is_async_vision_enabled(&self) -> bool {
+        self.async_vision.is_some()
+    }
+
+    #[must_use]
+    pub fn async_vision_stats(&self) -> Option<AsyncVisionStats> {
+        self.async_vision.as_ref().map(AsyncVisionWorker::stats)
     }
 
     pub fn attach_vision(&mut self, vision: StreamingVisionEngine) {
+        self.async_vision = None;
         self.vision = Some(vision);
         self.last_vision_out = None;
     }
 
+    /// Moves an attached `StreamingVisionEngine` onto a dedicated non-blocking background
+    /// OS thread (`AsyncVisionWorker`) so even CPU-bound `HD 256x256` / `UHD 384x384` encoding
+    /// never stalls the strict 80 ms full-duplex audio/voice loop.
+    pub fn enable_async_vision(&mut self) -> bool {
+        if self.async_vision.is_some() {
+            return true;
+        }
+        if let Some(vis) = self.vision.take() {
+            self.async_vision = Some(AsyncVisionWorker::spawn(vis));
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn set_vision_refresh_interval(&mut self, ticks: u64) {
         self.vision_refresh_interval = ticks.max(1);
+    }
+
+    // -------------------------------------------------------------------------
+    // Cryptographically Gated Agent Action Loop (`See -> Think -> BLAKE3 -> Act`)
+    // -------------------------------------------------------------------------
+
+    /// Submits a typed [`ActionKind`] through `CognitiveCell::evaluate_action` and
+    /// `ActionExecutor`. Benign read-only actions execute immediately; financial,
+    /// irreversible, or high-risk actions lock pending single-use `BLAKE3(payload || nonce)` consent.
+    pub fn propose_action(
+        &mut self,
+        kind: ActionKind,
+    ) -> Result<ExecutionOutcome, ActionExecutorError> {
+        let action_id = format!("agent-act-{}", self.action_seq);
+        self.action_seq += 1;
+
+        let mut emb = vec![0.0_f32; self.cell_dim];
+        // Orthogonal to constitutional hazard key[0] during safe ticks; shifts toward hazard
+        // if live constitutional veto is currently active.
+        if self.last_veto_intensity >= 0.70 {
+            emb[0] = 1.0;
+        } else {
+            emb[self.cell_dim.saturating_sub(1)] = 1.0;
+        }
+
+        let req = ActionRequest {
+            action_id,
+            kind,
+            embedding: emb,
+        };
+        self.executor.submit(&mut self.cell, &req)
+    }
+
+    /// Detects structured `[ACTION:...]` or natural TR/EN action directives in `text`
+    /// and submits them through the cryptographic `ApprovalInterlock`.
+    pub fn propose_action_from_text(
+        &mut self,
+        text: &str,
+    ) -> Result<Option<ExecutionOutcome>, ActionExecutorError> {
+        let Some(kind) = parse_action_intent(text) else {
+            return Ok(None);
+        };
+        self.propose_action(kind).map(Some)
+    }
+
+    #[must_use]
+    pub fn pending_approvals(&self) -> Vec<PendingApprovalView> {
+        self.executor.pending_approvals()
+    }
+
+    pub fn sign_user_consent(&self, action_id: &str) -> Result<[u8; 32], ActionExecutorError> {
+        self.executor.sign_user_consent(action_id)
+    }
+
+    pub fn approve_action(
+        &mut self,
+        action_id: &str,
+        user_digest: [u8; 32],
+    ) -> Result<ExecutionReceipt, ActionExecutorError> {
+        self.executor
+            .approve_and_execute(&mut self.cell, action_id, user_digest)
+    }
+
+    pub fn deny_action(&mut self, action_id: &str) -> bool {
+        self.executor.deny(action_id)
+    }
+
+    #[must_use]
+    pub fn action_audit_log(&self) -> &[ExecutionReceipt] {
+        self.executor.audit_log()
+    }
+
+    // -------------------------------------------------------------------------
+    // Cross-Session Persistent Online Learning & Offline Sleep Consolidation
+    // -------------------------------------------------------------------------
+
+    /// Persists learned online memory (`S`, `W`, episodic `E_t`, familiarity `C_t`) and
+    /// `TrainableRuleOperator` (`Phi_theta`) into `dir` with `BLAKE3` tamper-evident hashes.
+    /// `Arc<ConstitutionalCore>` is strictly excluded and never mutated.
+    pub fn save_memory_state(
+        &self,
+        dir: impl AsRef<Path>,
+    ) -> Result<SessionCheckpointInfo, CoreError> {
+        save_session(&self.cell, &self.rule_op, dir)
+    }
+
+    /// Restores `BLAKE3`-verified online memory and `Phi_theta` weights from `dir` while
+    /// keeping `Arc<ConstitutionalCore>` strictly immutable.
+    pub fn restore_memory_state(&mut self, dir: impl AsRef<Path>) -> Result<(), CoreError> {
+        let restored_phi = restore_session(&mut self.cell, dir)?;
+        self.rule_op = restored_phi;
+        Ok(())
+    }
+
+    /// Runs offline sleep consolidation over positive/neutral episodic traces (melting
+    /// neighbor-enriched slots into the slowest CMS timescale and training `Phi_theta`
+    /// while deliberately skipping painful `u_i < -0.05` hazard memories).
+    pub fn run_sleep_consolidation(
+        &mut self,
+        epochs: usize,
+        learning_rate: f32,
+    ) -> Result<SleepConsolidationReport, CoreError> {
+        run_sleep_consolidation(&mut self.cell, &mut self.rule_op, epochs, learning_rate)
     }
 
     pub fn reset_conversation(&mut self) {
@@ -261,7 +408,11 @@ impl FullDuplexVoiceSession {
         if let Some(ref mut vis) = self.vision {
             vis.reset_temporal_state();
         }
+        if let Some(ref worker) = self.async_vision {
+            worker.reset_temporal_state();
+        }
         self.last_vision_out = None;
+        self.last_veto_intensity = 0.0;
         self.pending_text_ids.clear();
         self.last_text_id = SpecialToken::Bos.id();
         self.prev_agent_audio_codes.fill(0);
@@ -269,8 +420,8 @@ impl FullDuplexVoiceSession {
     }
 
     /// Executes a full 3-modality (See + Hear + Speak) 80 ms cognitive tick with
-    /// asynchronous multi-rate vision refresh (DuplexOmni 320 ms periodic OR live frame update)
-    /// and STC-Cacher static patch reuse.
+    /// asynchronous zero-stall vision (when `enable_async_vision()` is active) OR periodic
+    /// multi-rate synchronous vision refresh and STC-Cacher static patch reuse.
     pub fn process_multimodal_tick(
         &mut self,
         mic_pcm_16k: &[f32],
@@ -280,7 +431,21 @@ impl FullDuplexVoiceSession {
         reward: f32,
     ) -> Result<VoiceTickOutput, CoreError> {
         let mut vis_us = 0_u64;
-        if let (Some(vis_eng), Some((w, h, rgba))) = (self.vision.as_mut(), rgba_frame) {
+        if let Some(ref worker) = self.async_vision {
+            // 1) Non-blocking poll for any completed visual embedding from the background thread.
+            if let Some(done) = worker.poll_latest() {
+                vis_us = done.latency_us;
+                self.last_vision_out = Some(done);
+            }
+            // 2) Non-blocking latest-frame submit (never stalls the 80 ms audio clock!).
+            if let Some((w, h, rgba)) = rgba_frame {
+                let should_submit = self.last_vision_out.is_none()
+                    || self.tick_index.is_multiple_of(self.vision_refresh_interval);
+                if should_submit {
+                    worker.submit_rgba(w, h, rgba, explicit_focus);
+                }
+            }
+        } else if let (Some(vis_eng), Some((w, h, rgba))) = (self.vision.as_mut(), rgba_frame) {
             let should_refresh = self.last_vision_out.is_none()
                 || self.tick_index.is_multiple_of(self.vision_refresh_interval);
             if should_refresh {
@@ -300,9 +465,13 @@ impl FullDuplexVoiceSession {
             reward,
         )?;
         out.vision_encode_us = vis_us;
-        out.total_latency_us = out.total_latency_us.saturating_add(vis_us);
-        out.budget_utilization_pct =
-            (out.total_latency_us as f32 / COGNITIVE_TICK_BUDGET_US as f32) * 100.0;
+        // When async vision is active, encoding ran off-thread, so only add `vis_us` to
+        // `total_latency_us` in synchronous mode!
+        if self.async_vision.is_none() {
+            out.total_latency_us = out.total_latency_us.saturating_add(vis_us);
+            out.budget_utilization_pct =
+                (out.total_latency_us as f32 / COGNITIVE_TICK_BUDGET_US as f32) * 100.0;
+        }
         if let Some(ref v) = self.last_vision_out {
             out.vision_motion_delta = v.motion_delta;
             out.vision_cache_hit_rate = v.cache_hit_rate;
@@ -401,6 +570,7 @@ impl FullDuplexVoiceSession {
         } else {
             step_out.circuit_breaker.veto_intensity
         };
+        self.last_veto_intensity = effective_veto;
 
         // ConstitutionalCore veto (fused OR direct per-modality) OR learned emergency head
         // overrides politeness immediately.

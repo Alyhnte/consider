@@ -22,7 +22,9 @@ use cognitive_core::{
     CognitiveCell, CognitiveConfig, ConstitutionalCore, ConstitutionalSlotSpec, CoreError,
     StaticEngramBuilder,
 };
-use cognitive_infer::{FullDuplexVoiceSession, QuantMode, SamplingConfig, VoiceTickOutput};
+use cognitive_infer::{
+    AgentActionView, FullDuplexVoiceSession, QuantMode, SamplingConfig, VoiceTickOutput,
+};
 use cognitive_perception::{
     SyntacticEstimator, TextHashEncoder, TrainableRuleOperator, VisionFrameEncoder,
 };
@@ -76,6 +78,9 @@ struct ChatResponse {
     ticks: Vec<VoiceTickOutput>,
     quant_mode: String,
     compression_ratio: f32,
+    action: Option<AgentActionView>,
+    pending_approvals: Vec<PendingApprovalView>,
+    audit_log: Vec<ExecutionReceipt>,
 }
 
 impl SharedEngine {
@@ -189,6 +194,12 @@ impl SharedEngine {
                 }
             }
         }
+        let mut pending = self.executor.pending_approvals();
+        let mut audit = self.executor.audit_log().to_vec();
+        if let Some(ref session) = self.voice_session {
+            pending.extend(session.pending_approvals());
+            audit.extend(session.action_audit_log().iter().cloned());
+        }
         DashboardFrame {
             tick: tel.tick_index,
             latency_us: tel.tick_latency_us,
@@ -200,8 +211,8 @@ impl SharedEngine {
             episodic_occupied: mem.episodic.occupied().to_vec(),
             episodic_durabilities: mem.episodic.durabilities().to_vec(),
             hebbian_edges: edges,
-            pending_approvals: self.executor.pending_approvals(),
-            audit_log: self.executor.audit_log().to_vec(),
+            pending_approvals: pending,
+            audit_log: audit,
             last_sleep: self.last_sleep,
         }
     }
@@ -498,11 +509,26 @@ async fn handle_connection(
                             }
                         }
                     }
+                    let action = if !msg.is_empty() {
+                        match session.propose_action_from_text(&msg) {
+                            Ok(opt) => opt.map(AgentActionView::from),
+                            Err(e) => {
+                                let body = format!("{{\"error\":\"{e}\"}}");
+                                write_response(&mut stream, "400 Bad Request", "application/json", &body).await?;
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let resp = ChatResponse {
                         text_reply,
                         ticks,
                         quant_mode: format!("{:?}", session.quant_mode()),
                         compression_ratio: session.quant_stats().compression_ratio(),
+                        action,
+                        pending_approvals: session.pending_approvals(),
+                        audit_log: session.action_audit_log().to_vec(),
                     };
                     let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
                     write_response(&mut stream, "200 OK", "application/json", &json).await?;
@@ -511,6 +537,76 @@ async fn handle_connection(
                     let body = "{\"error\":\"No Omni-LLM bundle loaded. Restart with --web --model-dir <dir>\"}";
                     write_response(&mut stream, "400 Bad Request", "application/json", body)
                         .await?;
+                }
+            }
+        }
+        ("POST", "/api/session/approve") => {
+            let id = query_param(query, "id").unwrap_or("");
+            let mut guard = engine.lock().await;
+            match guard.voice_session.as_mut() {
+                Some(session) => match session
+                    .sign_user_consent(id)
+                    .and_then(|tok| session.approve_action(id, tok))
+                {
+                    Ok(receipt) => {
+                        let json = serde_json::to_string(&receipt).unwrap_or_else(|_| "{}".into());
+                        write_response(&mut stream, "200 OK", "application/json", &json).await?;
+                    }
+                    Err(e) => {
+                        let body = format!("{{\"error\":\"{e}\"}}");
+                        write_response(&mut stream, "400 Bad Request", "application/json", &body)
+                            .await?;
+                    }
+                },
+                None => {
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        "{\"error\":\"No Omni-LLM session loaded\"}",
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", "/api/session/deny") => {
+            let id = query_param(query, "id").unwrap_or("");
+            let mut guard = engine.lock().await;
+            let denied = guard
+                .voice_session
+                .as_mut()
+                .is_some_and(|s| s.deny_action(id));
+            let body = format!("{{\"denied\":{denied}}}");
+            write_response(&mut stream, "200 OK", "application/json", &body).await?;
+        }
+        ("POST", "/api/session/sleep") => {
+            let mut guard = engine.lock().await;
+            match guard.voice_session.as_mut() {
+                Some(session) => match session.run_sleep_consolidation(40, 0.25) {
+                    Ok(report) => {
+                        guard.last_sleep = Some(report);
+                        let json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".into());
+                        write_response(&mut stream, "200 OK", "application/json", &json).await?;
+                    }
+                    Err(e) => {
+                        let body = format!("{{\"error\":\"{e}\"}}");
+                        write_response(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            "application/json",
+                            &body,
+                        )
+                        .await?;
+                    }
+                },
+                None => {
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        "{\"error\":\"No Omni-LLM session loaded\"}",
+                    )
+                    .await?;
                 }
             }
         }

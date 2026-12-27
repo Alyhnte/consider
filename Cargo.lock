@@ -943,10 +943,12 @@ version = "0.2.0"
 dependencies = [
  "blake3",
  "burn",
+ "cognitive-actions",
  "cognitive-codec",
  "cognitive-core",
  "cognitive-lm",
  "cognitive-perception",
+ "cognitive-runtime",
  "cognitive-tokenizer",
  "cognitive-vision",
  "rand 0.8.8",

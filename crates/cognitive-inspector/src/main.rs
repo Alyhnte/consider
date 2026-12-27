@@ -55,6 +55,7 @@ struct CliOptions {
     no_speaker: bool,
     int8: bool,
     model_dir: Option<PathBuf>,
+    memory_dir: Option<PathBuf>,
     prompt: Option<String>,
     web: bool,
     port: u16,
@@ -83,6 +84,7 @@ fn parse_args() -> CliOptions {
         no_speaker: false,
         int8: false,
         model_dir: None,
+        memory_dir: None,
         prompt: None,
         web: false,
         port: 7878,
@@ -139,6 +141,11 @@ fn parse_args() -> CliOptions {
             "--model-dir" => {
                 if let Some(v) = args.next() {
                     opts.model_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--memory-dir" => {
+                if let Some(v) = args.next() {
+                    opts.memory_dir = Some(PathBuf::from(v));
                 }
             }
             "--prompt" => {
@@ -556,6 +563,15 @@ async fn run_live_voice_chat(opts: CliOptions) -> Result<(), CoreError> {
     };
     let mut session =
         FullDuplexVoiceSession::load_from_bundle(model_dir, qmode, SamplingConfig::default())?;
+    if session.has_vision() {
+        session.enable_async_vision();
+    }
+    if let Some(ref mem_dir) = opts.memory_dir
+        && mem_dir.join("memory.snap").is_file()
+    {
+        session.restore_memory_state(mem_dir)?;
+        println!("[live-omni] Restored BLAKE3-verified online memory from `{}`", mem_dir.display());
+    }
     if let Some(ref p) = opts.prompt {
         session.enqueue_text(p);
     }
@@ -714,6 +730,15 @@ async fn run_live_omni(opts: CliOptions) -> Result<(), CoreError> {
     };
     let mut session =
         FullDuplexVoiceSession::load_from_bundle(model_dir, qmode, SamplingConfig::default())?;
+    if session.has_vision() {
+        session.enable_async_vision();
+    }
+    if let Some(ref mem_dir) = opts.memory_dir
+        && mem_dir.join("memory.snap").is_file()
+    {
+        session.restore_memory_state(mem_dir)?;
+        println!("[live-omni] Restored BLAKE3-verified online memory from `{}`", mem_dir.display());
+    }
     if let Some(ref p) = opts.prompt {
         session.enqueue_text(p);
     }
@@ -775,6 +800,17 @@ async fn run_live_omni(opts: CliOptions) -> Result<(), CoreError> {
             out.user_speaking,
             out.kv_cache_len,
             out.emitted_text_piece
+        );
+    }
+    if let Some(ref mem_dir) = opts.memory_dir {
+        let sleep_rep = session.run_sleep_consolidation(20, 0.2)?;
+        let info = session.save_memory_state(mem_dir)?;
+        println!(
+            "[live-omni] Offline sleep consolidation (replayed={}, phi_loss {:.4}->{:.4}) & saved BLAKE3 memory to `{}`",
+            sleep_rep.replayed_slots,
+            sleep_rep.initial_phi_loss,
+            sleep_rep.final_phi_loss,
+            info.memory_path.display()
         );
     }
     Ok(())
