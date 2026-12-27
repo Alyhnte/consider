@@ -122,6 +122,98 @@ impl WgpuBackend {
         &self.adapter_info
     }
 
+    /// Uploads an episodic key matrix (`num_slots x dim`) once into persistent GPU VRAM
+    /// so repeated similarity queries avoid per-tick buffer allocations and PCIe key uploads.
+    pub fn create_resident_episodic_table(
+        &self,
+        keys_flat: &[f32],
+        num_slots: usize,
+        dim: usize,
+    ) -> Result<GpuEpisodicTable<'_>, CoreError> {
+        if keys_flat.len() != num_slots * dim || num_slots == 0 || dim == 0 {
+            return Err(CoreError::DimensionMismatch {
+                expected: num_slots * dim,
+                actual: keys_flat.len(),
+                context: "WgpuBackend::create_resident_episodic_table",
+            });
+        }
+        let uniform = EpisodicParamsUniform {
+            num_slots: num_slots as u32,
+            dim: dim as u32,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let params_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("resident_episodic_params"),
+                contents: bytemuck::bytes_of(&uniform),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let keys_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("resident_episodic_keys"),
+                contents: bytemuck::cast_slice(keys_flat),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            });
+        let query_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("resident_episodic_query"),
+            size: (dim * std::mem::size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let out_bytes = (num_slots * std::mem::size_of::<f32>()) as u64;
+        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("resident_episodic_out"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("resident_episodic_staging"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bind_group_layout = self.episodic_pipeline.get_bind_group_layout(0);
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("resident_episodic_bind_group"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: keys_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: query_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: out_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        Ok(GpuEpisodicTable {
+            backend: self,
+            num_slots,
+            dim,
+            query_buf,
+            out_buf,
+            staging_buf,
+            bind_group,
+            _keys_buf: keys_buf,
+            _params_buf: params_buf,
+        })
+    }
+
     fn readback_f32(&self, src: &wgpu::Buffer, count: usize) -> Result<Vec<f32>, CoreError> {
         let byte_size = (count * std::mem::size_of::<f32>()) as u64;
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -414,5 +506,71 @@ impl ComputeBackend for WgpuBackend {
     ) -> Result<Vec<f32>, CoreError> {
         self.cpu_fallback
             .hebbian_csr_spmv(row_ptr, col_idx, values, inv_sqrt_d, a_ep)
+    }
+}
+
+/// Persistent VRAM-resident episodic key table eliminating per-tick PCIe uploads
+/// and GPU buffer allocations.
+pub struct GpuEpisodicTable<'a> {
+    backend: &'a WgpuBackend,
+    num_slots: usize,
+    dim: usize,
+    query_buf: wgpu::Buffer,
+    out_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    _keys_buf: wgpu::Buffer,
+    _params_buf: wgpu::Buffer,
+}
+
+impl GpuEpisodicTable<'_> {
+    /// Uploads only the `dim`-element query vector and runs the WGSL similarity shader
+    /// against VRAM-resident keys.
+    pub fn query_similarities(&self, query: &[f32]) -> Result<Vec<f32>, CoreError> {
+        if query.len() != self.dim {
+            return Err(CoreError::DimensionMismatch {
+                expected: self.dim,
+                actual: query.len(),
+                context: "GpuEpisodicTable::query_similarities",
+            });
+        }
+        let byte_size = (self.num_slots * std::mem::size_of::<f32>()) as u64;
+        self.backend
+            .queue
+            .write_buffer(&self.query_buf, 0, bytemuck::cast_slice(query));
+
+        let mut encoder =
+            self.backend
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("resident_episodic_encoder"),
+                });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("resident_episodic_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.backend.episodic_pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.dispatch_workgroups((self.num_slots as u32).div_ceil(64), 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&self.out_buf, 0, &self.staging_buf, 0, byte_size);
+        self.backend.queue.submit(Some(encoder.finish()));
+
+        let slice = self.staging_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.backend.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| CoreError::Io(format!("GPU map channel failed: {e}")))?
+            .map_err(|e| CoreError::Io(format!("GPU buffer map failed: {e}")))?;
+
+        let view = slice.get_mapped_range();
+        let floats: Vec<f32> = bytemuck::cast_slice(&view).to_vec();
+        drop(view);
+        self.staging_buf.unmap();
+        Ok(floats)
     }
 }

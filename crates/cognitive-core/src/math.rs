@@ -348,51 +348,56 @@ impl SinkhornKnopp {
             ));
         }
 
-        let log_a: Vec<f64> = tilde_h_res
+        // Precompute A_{ij} = exp(max(L_{ij} - max_logit, -40.0)) ONCE so Phase A runs
+        // zero inner-loop exp/ln calls and Phase B needs only 2*m exp() calls per Newton step.
+        let a_mat: Vec<f64> = tilde_h_res
             .as_slice()
             .iter()
-            .map(|&v| (f64::from(v) - f64::from(max_logit)).max(-40.0))
+            .map(|&v| (f64::from(v) - f64::from(max_logit)).max(-40.0).exp())
             .collect();
 
-        // Dual potentials (u, v) such that P_{ij} = exp(log_a_{ij} + u_i + v_j).
-        let mut u = vec![0.0_f64; m];
-        let mut v = vec![0.0_f64; m];
+        let mut r_scale = vec![1.0_f64; m];
+        let mut c_scale = vec![1.0_f64; m];
+        let mut converged = false;
 
-        // Phase A: Fast log-domain Sinkhorn-Knopp iterations.
-        let warm_iters = self.max_iters.min(50);
-        for _ in 0..warm_iters {
-            // Row normalization in log domain: u_i <- -logsumexp_j(log_a_{ij} + v_j)
+        // Phase A: Zero-exp linear Sinkhorn-Knopp scaling iterations.
+        let warm_iters = self.max_iters.min(32);
+        for iter in 0..warm_iters {
             for i in 0..m {
-                let mut row_max = f64::NEG_INFINITY;
-                for j in 0..m {
-                    row_max = row_max.max(log_a[i * m + j] + v[j]);
+                let row = &a_mat[i * m..(i + 1) * m];
+                let sum: f64 = row.iter().zip(c_scale.iter()).map(|(&a, &c)| a * c).sum();
+                if sum > 0.0 {
+                    r_scale[i] = 1.0 / sum;
                 }
-                let sum_exp: f64 = (0..m)
-                    .map(|j| (log_a[i * m + j] + v[j] - row_max).exp())
-                    .sum();
-                u[i] = -(row_max + sum_exp.ln());
             }
-            // Column normalization in log domain: v_j <- -logsumexp_i(log_a_{ij} + u_i)
-            for j in 0..m {
-                let mut col_max = f64::NEG_INFINITY;
+            for (j, cj) in c_scale.iter_mut().enumerate() {
+                let mut sum = 0.0_f64;
                 for i in 0..m {
-                    col_max = col_max.max(log_a[i * m + j] + u[i]);
+                    sum += a_mat[i * m + j] * r_scale[i];
                 }
-                let sum_exp: f64 = (0..m)
-                    .map(|i| (log_a[i * m + j] + u[i] - col_max).exp())
-                    .sum();
-                v[j] = -(col_max + sum_exp.ln());
+                if sum > 0.0 {
+                    *cj = 1.0 / sum;
+                }
             }
-
-            if sinkhorn_max_err(&log_a, &u, &v, m) < self.tolerance {
-                break;
+            if (iter + 1) % 4 == 0 {
+                let mut max_err = 0.0_f64;
+                for i in 0..m {
+                    let row = &a_mat[i * m..(i + 1) * m];
+                    let rs: f64 = row.iter().zip(c_scale.iter()).map(|(&a, &c)| a * c).sum();
+                    max_err = max_err.max((r_scale[i] * rs - 1.0).abs());
+                }
+                if max_err < self.tolerance {
+                    converged = true;
+                    break;
+                }
             }
         }
 
         // Phase B: Damped Newton acceleration on the strictly convex Sinkhorn dual potential
         // for extreme logit ratios where plain Sinkhorn slows to O(1/t).
-        if sinkhorn_max_err(&log_a, &u, &v, m) >= self.tolerance && m >= 2 {
-            // Fix gauge freedom by shifting v[0] -> 0 and absorbing into u.
+        if !converged && m >= 2 {
+            let mut u: Vec<f64> = r_scale.iter().map(|&r| r.ln()).collect();
+            let mut v: Vec<f64> = c_scale.iter().map(|&c| c.ln()).collect();
             let v0 = v[0];
             for ui in &mut u {
                 *ui += v0;
@@ -403,7 +408,7 @@ impl SinkhornKnopp {
 
             let dim = 2 * m - 1;
             for _ in 0..self.max_iters {
-                let (obj, r_sums, c_sums, p_mat) = eval_sinkhorn_dual(&log_a, &u, &v, m);
+                let (obj, r_sums, c_sums, p_mat) = eval_sinkhorn_dual(&a_mat, &u, &v, m);
                 let mut max_err = 0.0_f64;
                 for &rs in &r_sums {
                     max_err = max_err.max((rs - 1.0).abs());
@@ -415,7 +420,6 @@ impl SinkhornKnopp {
                     break;
                 }
 
-                // Build gradient g and Hessian H of L(u, v[1..m]).
                 let mut grad = vec![0.0_f64; dim];
                 for i in 0..m {
                     grad[i] = r_sums[i] - 1.0;
@@ -455,16 +459,15 @@ impl SinkhornKnopp {
                     break;
                 }
 
-                // Backtracking Armijo line search on convex dual objective.
                 let mut alpha = 1.0_f64;
                 let mut accepted = false;
-                for _ in 0..30 {
+                for _ in 0..25 {
                     let u_try: Vec<f64> = (0..m).map(|i| u[i] + alpha * step_dir[i]).collect();
                     let mut v_try = vec![0.0_f64; m];
                     for j in 1..m {
                         v_try[j] = v[j] + alpha * step_dir[m + j - 1];
                     }
-                    let (obj_try, _, _, _) = eval_sinkhorn_dual(&log_a, &u_try, &v_try, m);
+                    let (obj_try, _, _, _) = eval_sinkhorn_dual(&a_mat, &u_try, &v_try, m);
                     if obj_try.is_finite() && obj_try <= obj + 1e-4 * alpha * directional_deriv {
                         u = u_try;
                         v = v_try;
@@ -477,15 +480,14 @@ impl SinkhornKnopp {
                     break;
                 }
             }
+            for i in 0..m {
+                r_scale[i] = u[i].exp();
+                c_scale[i] = v[i].exp();
+            }
         }
 
-        // Materialize P_{ij} = exp(log_a_{ij} + u_i + v_j).
         let work: Vec<f64> = (0..(m * m))
-            .map(|idx| {
-                let i = idx / m;
-                let j = idx % m;
-                (log_a[idx] + u[i] + v[j]).exp()
-            })
+            .map(|idx| a_mat[idx] * r_scale[idx / m] * c_scale[idx % m])
             .collect();
 
         // Convert to f32 and apply an infinitesimal downward guard if f32 rounding
@@ -514,38 +516,24 @@ impl SinkhornKnopp {
     }
 }
 
-fn sinkhorn_max_err(log_a: &[f64], u: &[f64], v: &[f64], m: usize) -> f64 {
-    let mut r_sums = vec![0.0_f64; m];
-    let mut c_sums = vec![0.0_f64; m];
-    for i in 0..m {
-        for j in 0..m {
-            let p = (log_a[i * m + j] + u[i] + v[j]).exp();
-            r_sums[i] += p;
-            c_sums[j] += p;
-        }
-    }
-    let mut max_err = 0.0_f64;
-    for i in 0..m {
-        max_err = max_err.max((r_sums[i] - 1.0).abs());
-        max_err = max_err.max((c_sums[i] - 1.0).abs());
-    }
-    max_err
-}
-
 fn eval_sinkhorn_dual(
-    log_a: &[f64],
+    a_mat: &[f64],
     u: &[f64],
     v: &[f64],
     m: usize,
 ) -> (f64, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let eu: Vec<f64> = u.iter().map(|&x| x.exp()).collect();
+    let ev: Vec<f64> = v.iter().map(|&x| x.exp()).collect();
     let mut p_mat = vec![0.0_f64; m * m];
     let mut r_sums = vec![0.0_f64; m];
     let mut c_sums = vec![0.0_f64; m];
     let mut total_p = 0.0_f64;
     for i in 0..m {
+        let eui = eu[i];
+        let row_off = i * m;
         for j in 0..m {
-            let p = (log_a[i * m + j] + u[i] + v[j]).exp();
-            p_mat[i * m + j] = p;
+            let p = a_mat[row_off + j] * eui * ev[j];
+            p_mat[row_off + j] = p;
             r_sums[i] += p;
             c_sums[j] += p;
             total_p += p;

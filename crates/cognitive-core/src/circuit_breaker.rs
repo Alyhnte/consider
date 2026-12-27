@@ -174,21 +174,45 @@ impl CircuitBreaker {
     }
 }
 
-/// Removes any component of `v` parallel to unit vector `u` so that `u^T v_perp == 0`.
+/// Removes any component of `v` parallel to unit vector `u_hat` using Kahan-Parlett
+/// two-pass modified Gram-Schmidt with a relative collinearity guard.
+///
+/// Guarantees `|u_hat^T v_perp| < 1e-6` even when `v` is collinear or nearly collinear
+/// with `u_hat` in `f32` precision (preventing catastrophic cancellation renormalization).
 fn orthogonalize_against(v: &[f32], u_hat: &[f32]) -> Vec<f32> {
-    if l2_norm(u_hat) <= EPS {
+    let v_norm = l2_norm(v);
+    if v_norm <= EPS || l2_norm(u_hat) <= EPS {
         return v.to_vec();
     }
-    let proj = f64::from(dot(u_hat, v));
-    let perp: Vec<f32> = v
+    // Pass 1: subtract parallel component in f64 precision
+    let proj1 = f64::from(dot(u_hat, v));
+    let mut perp: Vec<f64> = v
         .iter()
         .zip(u_hat.iter())
-        .map(|(&vi, &ui)| (f64::from(vi) - proj * f64::from(ui)) as f32)
+        .map(|(&vi, &ui)| f64::from(vi) - proj1 * f64::from(ui))
         .collect();
-    if l2_norm(&perp) <= EPS {
-        // Fallback when `v` is collinear with `u_hat`: zero vector preserves strict orthogonality.
-        vec![0.0_f32; v.len()]
-    } else {
-        normalize_unit(&perp)
+
+    let perp_norm1 = perp.iter().map(|&x| x * x).sum::<f64>().sqrt();
+    // Relative collinearity guard: if remaining orthogonal energy is < 1e-4 * ||v||_2,
+    // `v` is collinear with `u_hat` up to rounding noise; return exact zero vector.
+    if perp_norm1 <= 1e-4 * f64::from(v_norm) {
+        return vec![0.0_f32; v.len()];
     }
+
+    // Pass 2 (Kahan-Parlett "Twice is Enough"): re-orthogonalize in f64 before f32 cast
+    let proj2: f64 = perp
+        .iter()
+        .zip(u_hat.iter())
+        .map(|(&pi, &ui)| pi * f64::from(ui))
+        .sum();
+    for (pi, &ui) in perp.iter_mut().zip(u_hat.iter()) {
+        *pi -= proj2 * f64::from(ui);
+    }
+
+    let perp_norm2 = perp.iter().map(|&x| x * x).sum::<f64>().sqrt();
+    if perp_norm2 <= f64::from(EPS) {
+        return vec![0.0_f32; v.len()];
+    }
+    let inv = 1.0 / perp_norm2;
+    perp.into_iter().map(|x| (x * inv) as f32).collect()
 }
