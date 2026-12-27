@@ -1,0 +1,22 @@
+[package]
+name = "cognitive-vision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Static-shape Foveated Dual-Stream & Temporal-Delta-Cached Vision Patch Encoder for consider"
+
+[features]
+default = []
+gpu = ["burn/wgpu"]
+
+[dependencies]
+blake3.workspace = true
+burn.workspace = true
+cognitive-core = { path = "../cognitive-core" }
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

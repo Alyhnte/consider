@@ -8,7 +8,7 @@ description = "Native Rust training CLI and streaming .txt/.jsonl/.wav data pipe
 
 [features]
 default = []
-gpu = ["burn/wgpu", "cognitive-codec/gpu", "cognitive-lm/gpu"]
+gpu = ["burn/wgpu", "cognitive-codec/gpu", "cognitive-lm/gpu", "cognitive-vision/gpu"]
 
 [dependencies]
 blake3.workspace = true
@@ -19,6 +19,7 @@ cognitive-export = { path = "../cognitive-export" }
 cognitive-lm = { path = "../cognitive-lm" }
 cognitive-media = { path = "../cognitive-media" }
 cognitive-tokenizer = { path = "../cognitive-tokenizer" }
+cognitive-vision = { path = "../cognitive-vision" }
 serde.workspace = true
 serde_json.workspace = true
 

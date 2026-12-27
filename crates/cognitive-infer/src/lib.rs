@@ -10,6 +10,7 @@ pub mod kv_cache;
 pub mod lm_engine;
 pub mod quant;
 pub mod session;
+pub mod vision_engine;
 
 pub use codec_engine::StreamingCodecEngine;
 pub use kv_cache::{LayerKvCache, OmniKvCache};
@@ -18,3 +19,4 @@ pub use quant::{EmbeddingTable, LinearLayer, QuantMode, QuantStats, WeightMatrix
 pub use session::{
     COGNITIVE_TICK_BUDGET_US, FullDuplexVoiceSession, VoiceTickOutput, default_safety_constitution,
 };
+pub use vision_engine::{StreamingVisionEngine, VisionTickOutput};

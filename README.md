@@ -42,9 +42,9 @@ cargo test --release -p cognitive-codec -p cognitive-lm --features gpu -- --noca
 # Run the native Rust end-to-end training + SafeTensors + ONNX Opset 18 export CLI
 cargo run --release -p cognitive-train -- demo-pipeline --out-dir ./out_demo --steps 20
 
-# Run the live 80 ms stateful KV-cache + INT8 voice chat loop (simulated or live OS mic/speaker!)
-cargo run --release -p cognitive-inspector -- --sim-chat --model-dir ./out_demo --int8 --ticks 12
-cargo run --release -p cognitive-inspector -- --live-chat --model-dir ./out_demo --int8 --ticks 50
+# Run the live 80 ms stateful KV-cache + INT8 voice & 3-modality (See+Hear+Speak) loops!
+cargo run --release -p cognitive-inspector -- --sim-omni --model-dir ./out_demo --int8 --ticks 12
+cargo run --release -p cognitive-inspector -- --live-omni --model-dir ./out_demo --screen --int8 --ticks 50
 cargo run --release -p cognitive-inspector -- --web --port 7878 --model-dir ./out_demo --int8
 
 # Prepare real multilingual (TR+EN primary) text, speech, 2-channel full-duplex & isolated BILGEM-AI eval datasets
@@ -62,12 +62,13 @@ python integrations/pytorch/eval_bilgem.py --bundle-dir ./runs --dataset-dir ./d
 python integrations/pytorch/train_hf.py --verify-dir ./out_demo --train-out ./out_hf --steps 25
 ```
 
-**Verified Contract (53/53 Rust workspace + GPU tests + 3-way Rust/PyTorch/ONNX Runtime parity):**
+**Verified Contract (59/59 Rust workspace + GPU tests + 3-way Rust/PyTorch/ONNX Runtime parity):**
 - **5 Mathematical Invariants:** Sinkhorn-Knopp Birkhoff norm preservation ($1 \pm 10^{-5}$, spectral norm $\le 1$), 10,000-step clamp-free Hebbian closure in $[0, 1]$, familiarity closure $\nu_t \in [0, 1]$, Huber-delta resistance to $\|e\|_2 = 10^4$ outliers, and Kahan-Parlett two-pass circuit-breaker orthogonality ($|\hat{v}_{\text{veto}}^\top \mathcal{M}(\hat{q})| < 10^{-5}$).
 - **4 Behavioral Scenarios + Compile-Time Proof:** Instant base recall (`2x2`), repetition-driven promotion and neighbor-enriched consolidation (`347x82`), live emergency interrupt, single-use `BLAKE3` action interlock, and a `compile_fail` doctest proving `ConstitutionalCore` immutability.
 - **Native Multilingual Omni-LLM Foundation Stack & Universal Interop (Zero External LLM/STT/TTS Wrappers):**
   - `cognitive-tokenizer`: 32K multilingual Byte-Level **`MorphBPE`** (TR & EN primary, 7-script lossless UTF-8 roundtrip, +22% morpheme boundary F1 vs vanilla BPE, `BLAKE3`-signed `tokenizer.json`).
-  - `cognitive-codec`: Language-agnostic 80 ms (12.5 Hz) 1D-Conv + 8-stage **Robust Residual FSQ (`RFSQ`)** audio codec (zero codebook collapse, trained on RX 7900 XTX Vulkan with `SafeTensors` + `BLAKE3`).
+  - `cognitive-codec`: Language-agnostic 80 ms (12.5 Hz) 1D-Conv + 8-stage **Robust Residual FSQ (`RFSQ`)** audio codec with static-shape multi-scale Hann-STFT + Mel perceptual loss (`SafeTensors` + `BLAKE3`).
+  - `cognitive-vision`: Static-shape **Foveated Dual-Stream** (Global + 1:1 motion/cursor Fovea crop) + **STC-Cacher / StreamingTOM `TemporalDeltaPatchCache`** (>90% static patch reuse) + 2×2 PixelUnshuffle + 2D-RoPE `ConsiderVisionEncoder` (`SafeTensors` + `BLAKE3` + `vision.onnx`).
   - `cognitive-lm`: Static-shape, AI-chip-portable **`CognitiveLm`** (`consider-nano` / `consider-small`) combining `CognitiveBlock` + `TMRoPE` + Sinkhorn-Knopp `M`-stream mHC + Huber-bounded CMS + `Inner Monologue` (native STT/text) + `AcousticDepthHead` (native RFSQ TTS) + `MM-When2Speak` multilingual duplex head (`loss 13.22 -> 0.0068` on RX 7900 XTX Vulkan).
   - `cognitive-export` + `cognitive-train` + `integrations/pytorch/`: Pure-Rust **ONNX (IR v9, Opset 18)** binary exporter, streaming `.txt`/`.jsonl`/`.wav` Rust training CLI, and 1:1 **PyTorch / HuggingFace `Trainer` / Accelerate / DeepSpeed / FSDP** bridge—verified to **`3.58e-7`** (codec) and **`9.54e-7`** (LM) parity across Rust `SafeTensors` ↔ PyTorch ↔ `ONNX Runtime 1.30`.
   - `cognitive-infer`: Pure-Rust **80 ms stateful KV-cache + per-channel symmetric `INT8` (~3.8× compression)** inference engine (`OmniLmEngine` + `StreamingCodecEngine` + `FullDuplexVoiceSession`) wired directly into `EchoTracker`, `CognitiveCell` constitutional override, live `cpal` mic/speaker (`--live-chat` / `--sim-chat`), and browser `/api/chat` (`--web --model-dir`).
@@ -84,12 +85,13 @@ crates/
 ├── cognitive-media/      # Bidirectional OS mic/speaker I/O (cpal), 80 ms resampler & pluggable neural codec adapters
 ├── cognitive-actions/    # Cryptographically gated ActionExecutor requiring single-use BLAKE3 ApprovedAction tokens
 ├── cognitive-tokenizer/  # 32K Multilingual MorphBPE byte-level tokenizer (TR+EN primary, zero-UNK UTF-8, BLAKE3 JSON)
-├── cognitive-codec/      # 80 ms (12.5 Hz) language-agnostic 1D-Conv + 8-stage RFSQ audio codec (Burn + SafeTensors)
+├── cognitive-codec/      # 80 ms (12.5 Hz) language-agnostic 1D-Conv + 8-stage RFSQ audio codec (STFT+Mel loss)
+├── cognitive-vision/     # Static-shape Foveated Dual-Stream + STC-Cacher DeltaCache + 2D-RoPE Vision Patch Encoder
 ├── cognitive-lm/         # Native Omni-LLM backbone (CognitiveBlock, TMRoPE, Sinkhorn mHC, Inner Monologue, Depth TTS)
-├── cognitive-export/     # Pure-Rust binary Protobuf ONNX (IR v9, Opset 18) exporter for NPUs, TPUs & DirectML
-├── cognitive-train/      # Native Rust streaming .txt/.jsonl/.wav training CLI & end-to-end export pipeline
-├── cognitive-infer/      # Real-time 80 ms KV-cache + INT8 inference engine & FullDuplexVoiceSession
-└── cognitive-inspector/  # Live 80 ms ANSI CLI (--demo / --live-mic / --live-chat / --sim-chat) + browser dashboard (--web)
+├── cognitive-export/     # Pure-Rust binary Protobuf ONNX (IR v9, Opset 18) exporter (codec.onnx, vision.onnx, model.onnx)
+├── cognitive-train/      # Native Rust streaming .txt/.jsonl/.wav/vision GPU training CLI & export pipeline
+├── cognitive-infer/      # Real-time 80 ms StreamingVLM Attention-Sink KV-cache + INT8 3-modality inference engine
+└── cognitive-inspector/  # Live 80 ms ANSI CLI (--demo / --live-chat / --live-omni --screen) + browser dashboard (--web)
 integrations/
 └── pytorch/              # Exact 1:1 PyTorch & HuggingFace Trainer / Accelerate / DeepSpeed / FSDP bridge (`consider_hf`)
 ```
@@ -108,4 +110,4 @@ Completed milestones and upcoming large-scale pretraining roadmap:
 - [x] **Native Rust Trainer, Pure-Rust ONNX Opset 18 Exporter & PyTorch/HuggingFace Bridge:** Train natively in Rust (`cognitive-train`) OR in standard PyTorch/HF/DeepSpeed/FSDP clusters (`integrations/pytorch/consider_hf`) and export directly to `SafeTensors` and `ONNX` for any GPU, NPU, or TPU (`cognitive-export`).
 - [x] **Phase 8A — Real-Time 80 ms KV-Cache + INT8 Inference & Full-Duplex Voice Chat:** Pure-Rust sliding-window KV-cache `OmniLmEngine`, per-channel symmetric `INT8` quantization, streaming `RfsqAudioCodec`, and `FullDuplexVoiceSession` wired into live mic/speaker I/O (`--live-chat` / `--sim-chat`) and browser chat (`--web --model-dir`) (`cognitive-infer`, `cognitive-inspector`).
 - [x] **Phase 8B — Real Multilingual TR+EN Speech+Text Pretraining Pipeline, Multi-Scale STFT/Mel Codec Loss & `BILGEM-AI` Eval Suite:** Static-shape Hann-windowed multi-scale STFT + Mel perceptual loss (`N_fft = 128, 320, 640`), unrestricted model scaling (`tiny`/`nano`/`small`/`medium`/`base` + arbitrary `--d-model`/`--num-layers`), cosine LR + checkpoint `--resume` + joint real RFSQ full-duplex training in `cognitive-train --features gpu` (verified live on AMD RX 7900 XTX Vulkan), streaming `prepare_dataset.py` (`BILGEM-AI` + `SmolLM-Corpus` + `FineWeb-2` + `CommonVoice-TR` + `FLEURS` + `LibriTTS-R` + `LibriSpeech` + 2-channel 80 ms duplex synthesizer), and contamination-free `eval_bilgem.py`.
-- [ ] **Phase 9 — Live Webcam / Screen Vision Ingestion & Multimodal Visual Patch Encoder:** Wire live camera/screen capture into `SensoryIngress` and pair a lightweight vision patch encoder with `TMRoPE` 3D `(T, H, W)` attention for full 3-modality (see + hear + speak) operation.
+- [x] **Phase 9 — Live Screen/Camera Vision Ingestion, Foveated Dual-Stream Patch Encoder & *StreamingVLM* Attention-Sink 3-Modality Core:** Non-blocking `LiveScreenCapture` (`xcap` -> lock-free `rtrb` ring), `FoveatedDualStreamPreprocessor` (Global + 1:1 motion-locked Fovea crop), *STC-Cacher* / *StreamingTOM* `TemporalDeltaPatchCache` (>90% static desktop patch reuse), 2×2 PixelUnshuffle + 2D-RoPE `ConsiderVisionEncoder` (`cognitive-vision` + `vision.onnx` Opset 18), *StreamingVLM* Attention-Sink KV-cache (`cognitive-infer`), and live 3-modality `--live-omni --screen` / `--sim-omni` loops (`cognitive-media`, `cognitive-train`, `cognitive-inspector`).

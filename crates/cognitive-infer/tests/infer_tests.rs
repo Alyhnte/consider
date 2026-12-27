@@ -11,11 +11,12 @@ use cognitive_codec::codec::FRAME_SAMPLES_16K;
 use cognitive_codec::{AudioCodecConfig, RfsqAudioCodec, save_codec_safetensors};
 use cognitive_core::DuplexPolicy;
 use cognitive_infer::{
-    COGNITIVE_TICK_BUDGET_US, FullDuplexVoiceSession, OmniLmEngine, QuantMode, SamplingConfig,
-    StreamingCodecEngine,
+    COGNITIVE_TICK_BUDGET_US, FullDuplexVoiceSession, LayerKvCache, OmniLmEngine, QuantMode,
+    SamplingConfig, StreamingCodecEngine, StreamingVisionEngine,
 };
 use cognitive_lm::{CognitiveLm, CognitiveLmConfig, save_lm_safetensors};
 use cognitive_tokenizer::{MorphBpeConfig, MorphBpeTokenizer, Tokenizer};
+use cognitive_vision::{ConsiderVisionEncoder, VisionEncoderConfig, save_vision_safetensors};
 
 type CpuBackend = NdArray<f32>;
 
@@ -392,4 +393,152 @@ fn kv_cache_sliding_window_never_panics() {
     }
     assert_eq!(cache.active_len(), cfg.max_seq_len);
     assert_eq!(cache.total_ticks, 12);
+}
+
+/// Proves `StreamingVisionEngine` (FP32) matches Burn `ConsiderVisionEncoder` to `< 1e-4`
+/// and achieves high STC-Cacher patch reuse on consecutive frames.
+#[test]
+fn streaming_vision_engine_matches_burn_and_caches_static_patches() {
+    let device = Default::default();
+    let cfg = VisionEncoderConfig::tiny_test(64);
+    let burn_vis = ConsiderVisionEncoder::<CpuBackend>::new(&cfg, &device);
+    let tmp = TempDir::new().unwrap();
+    save_vision_safetensors(&burn_vis, &cfg, tmp.path()).unwrap();
+
+    let n = cfg.num_patches_per_stream();
+    let p_dim = cfg.patch_raw_dim();
+    let g_vals: Vec<f32> = (0..(n * p_dim))
+        .map(|i| ((i % 29) as f32 / 29.0) * 2.0 - 1.0)
+        .collect();
+    let f_vals: Vec<f32> = (0..(n * p_dim))
+        .map(|i| ((i % 19) as f32 / 19.0) * 2.0 - 1.0)
+        .collect();
+    let g_t = Tensor::<CpuBackend, 1>::from_floats(g_vals.as_slice(), &device).reshape([1, n, p_dim]);
+    let f_t = Tensor::<CpuBackend, 1>::from_floats(f_vals.as_slice(), &device).reshape([1, n, p_dim]);
+    let burn_out = burn_vis.forward(g_t, f_t);
+    let burn_pooled: Vec<f32> = burn_out
+        .pooled_embed
+        .into_data()
+        .convert::<f32>()
+        .into_vec()
+        .unwrap();
+    let burn_sal: f32 = burn_out.salience_prob.into_scalar();
+
+    let mut eng = StreamingVisionEngine::load(tmp.path(), QuantMode::Fp32).unwrap();
+    let (stream_pooled, stream_sal) = eng.encode_patches_exact(&g_vals, &f_vals).unwrap();
+    let max_diff = stream_pooled
+        .iter()
+        .zip(burn_pooled.iter())
+        .fold(0.0_f32, |acc, (&a, &b)| acc.max((a - b).abs()));
+    assert!(max_diff < 1e-4, "StreamingVisionEngine drift vs Burn: {max_diff}");
+    assert!(
+        (stream_sal - burn_sal).abs() < 1e-4,
+        "salience drift: {} vs {}",
+        stream_sal,
+        burn_sal
+    );
+
+    // Live RGBA stream: identical consecutive frame -> 100% STC-Cacher reuse!
+    let rgba = vec![45_u8; 96 * 96 * 4];
+    let o1 = eng.encode_rgba_frame(96, 96, &rgba, None).unwrap();
+    assert_eq!(o1.cache_hit_rate, 0.0);
+    let o2 = eng.encode_rgba_frame(96, 96, &rgba, None).unwrap();
+    assert!(
+        o2.cache_hit_rate > 0.99,
+        "expected ~100% static patch reuse, got {:.2}",
+        o2.cache_hit_rate
+    );
+    assert_eq!(o2.motion_delta, 0.0);
+}
+
+/// Proves StreamingVLM Attention-Sink preservation: initial `sink_tokens` anchor slots
+/// are NEVER evicted even after many ticks past `max_seq_len`.
+#[test]
+fn streaming_vlm_attention_sinks_preserved_under_eviction() {
+    let mut cache = LayerKvCache::new(2, 4, 8);
+    assert_eq!(cache.sink_tokens, 4);
+
+    for t in 0..20 {
+        let k = vec![(t + 1) as f32; 8];
+        let v = vec![((t + 1) * 10) as f32; 8];
+        cache.push(&k, &v);
+    }
+    assert_eq!(cache.len, 8);
+    // Anchor slots 0..4 MUST retain ticks 1, 2, 3, 4 untouched!
+    for sink_idx in 0..4 {
+        assert_eq!(cache.head_k(0, sink_idx)[0], (sink_idx + 1) as f32);
+        assert_eq!(cache.head_v(0, sink_idx)[0], ((sink_idx + 1) * 10) as f32);
+    }
+    // Tail slots 4..8 MUST hold the 4 most recent ticks (17, 18, 19, 20)!
+    for (offset, expected_tick) in [17.0_f32, 18.0, 19.0, 20.0].into_iter().enumerate() {
+        assert_eq!(cache.head_k(0, 4 + offset)[0], expected_tick);
+    }
+}
+
+/// Proves full 3-modality (See + Hear + Speak) `FullDuplexVoiceSession` loads `vision/`
+/// automatically from a bundle and runs well under the 80 ms real-time budget.
+#[test]
+fn three_modality_full_duplex_session_with_live_vision() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let device = Default::default();
+
+    let tok = MorphBpeTokenizer::train(
+        &["Ekranda ne görüyorsun?", "What do you see on screen?"],
+        MorphBpeConfig {
+            vocab_size: 300,
+            ..MorphBpeConfig::default()
+        },
+    )
+    .unwrap();
+    tok.save_json(root.join("tokenizer.json")).unwrap();
+
+    let codec_cfg = AudioCodecConfig {
+        base_channels: 16,
+        latent_dim: 32,
+        num_rfsq_stages: 4,
+        ..AudioCodecConfig::default()
+    };
+    save_codec_safetensors(
+        &RfsqAudioCodec::<CpuBackend>::new(&codec_cfg, &device),
+        &codec_cfg,
+        root.join("codec"),
+    )
+    .unwrap();
+
+    let lm_cfg = CognitiveLmConfig::tiny_test(tok.vocab_size());
+    save_lm_safetensors(
+        &CognitiveLm::<CpuBackend>::new(&lm_cfg, &device),
+        &lm_cfg,
+        root.join("lm"),
+    )
+    .unwrap();
+
+    let vis_cfg = VisionEncoderConfig::tiny_test(lm_cfg.d_model);
+    save_vision_safetensors(
+        &ConsiderVisionEncoder::<CpuBackend>::new(&vis_cfg, &device),
+        &vis_cfg,
+        root.join("vision"),
+    )
+    .unwrap();
+
+    let mut session =
+        FullDuplexVoiceSession::load_from_bundle(root, QuantMode::Int8, SamplingConfig::default())
+            .unwrap();
+    assert!(session.has_vision());
+    session.set_vision_refresh_interval(1);
+
+    let silence = vec![0.0_f32; FRAME_SAMPLES_16K];
+    let frame1 = vec![40_u8; 96 * 96 * 4];
+    let out1 = session
+        .process_multimodal_tick(&silence, Some("Ekranda ne var?"), Some((96, 96, &frame1)), None, 0.1)
+        .unwrap();
+    assert!(out1.total_latency_us < COGNITIVE_TICK_BUDGET_US);
+
+    // Identical second frame -> high STC-Cacher reuse inside the live 80 ms session!
+    let out2 = session
+        .process_multimodal_tick(&silence, None, Some((96, 96, &frame1)), None, 0.1)
+        .unwrap();
+    assert!(out2.vision_cache_hit_rate > 0.99);
+    assert!(out2.total_latency_us < COGNITIVE_TICK_BUDGET_US);
 }

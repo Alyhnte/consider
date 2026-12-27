@@ -17,8 +17,8 @@ use cognitive_core::{
 };
 use cognitive_infer::{FullDuplexVoiceSession, QuantMode, SamplingConfig};
 use cognitive_media::{
-    DefaultAudioCodec, LiveMicCapture, LiveSpeakerPlayback, list_input_devices,
-    list_output_devices,
+    DefaultAudioCodec, LiveMicCapture, LiveScreenCapture, LiveSpeakerPlayback,
+    SyntheticCameraSource, list_input_devices, list_monitors, list_output_devices,
 };
 use cognitive_perception::{
     AudioFrameEncoder, EchoTracker, SyntacticEstimator, TextHashEncoder, TrainableRuleOperator,
@@ -33,9 +33,13 @@ struct CliOptions {
     fast: bool,
     color: bool,
     list_devices: bool,
+    list_monitors: bool,
     live_mic: bool,
     live_chat: bool,
     sim_chat: bool,
+    live_omni: bool,
+    sim_omni: bool,
+    screen: bool,
     no_speaker: bool,
     int8: bool,
     model_dir: Option<PathBuf>,
@@ -50,9 +54,13 @@ fn parse_args() -> CliOptions {
         fast: false,
         color: true,
         list_devices: false,
+        list_monitors: false,
         live_mic: false,
         live_chat: false,
         sim_chat: false,
+        live_omni: false,
+        sim_omni: false,
+        screen: false,
         no_speaker: false,
         int8: false,
         model_dir: None,
@@ -67,9 +75,13 @@ fn parse_args() -> CliOptions {
             "--fast" => opts.fast = true,
             "--no-color" => opts.color = false,
             "--list-devices" => opts.list_devices = true,
+            "--list-monitors" => opts.list_monitors = true,
             "--live-mic" => opts.live_mic = true,
             "--live-chat" => opts.live_chat = true,
             "--sim-chat" => opts.sim_chat = true,
+            "--live-omni" => opts.live_omni = true,
+            "--sim-omni" => opts.sim_omni = true,
+            "--screen" => opts.screen = true,
             "--no-speaker" => opts.no_speaker = true,
             "--int8" => opts.int8 = true,
             "--model-dir" => {
@@ -105,7 +117,9 @@ fn parse_args() -> CliOptions {
                        cognitive-inspector --web [--port 7878] [--model-dir DIR] [--int8]\n  \
                        cognitive-inspector --live-chat --model-dir DIR [--int8] [--ticks N] [--no-speaker] [--prompt TEXT]\n  \
                        cognitive-inspector --sim-chat --model-dir DIR [--int8] [--ticks N] [--prompt TEXT]\n  \
-                       cognitive-inspector --live-mic [--ticks N] | --list-devices"
+                       cognitive-inspector --live-omni --model-dir DIR [--screen] [--int8] [--ticks N] [--no-speaker]\n  \
+                       cognitive-inspector --sim-omni --model-dir DIR [--int8] [--ticks N]\n  \
+                       cognitive-inspector --live-mic [--ticks N] | --list-devices | --list-monitors"
                 );
                 std::process::exit(0);
             }
@@ -169,6 +183,17 @@ async fn main() -> Result<(), CoreError> {
         }
         return Ok(());
     }
+    if opts.list_monitors {
+        let mons = list_monitors()?;
+        println!("OS Display Monitors ({}):", mons.len());
+        for m in mons {
+            println!(
+                "  [id={}] {} ({}x{}, primary={})",
+                m.id, m.name, m.width, m.height, m.is_primary
+            );
+        }
+        return Ok(());
+    }
     if opts.web {
         let bind = format!("127.0.0.1:{}", opts.port);
         let qmode = if opts.int8 {
@@ -197,6 +222,12 @@ async fn main() -> Result<(), CoreError> {
     }
     if opts.sim_chat {
         return run_sim_voice_chat(opts);
+    }
+    if opts.live_omni {
+        return run_live_omni(opts).await;
+    }
+    if opts.sim_omni {
+        return run_sim_omni(opts);
     }
     if opts.live_mic {
         return run_live_mic(opts).await;
@@ -606,6 +637,160 @@ fn run_sim_voice_chat(opts: CliOptions) -> Result<(), CoreError> {
         (max_us as f32 / 80_000.0) * 100.0
     );
     println!("Inner Monologue Stream: {:?}", emitted_all);
+    Ok(())
+}
+
+async fn run_live_omni(opts: CliOptions) -> Result<(), CoreError> {
+    let model_dir = opts.model_dir.as_deref().ok_or_else(|| {
+        CoreError::InvalidConfig("--live-omni requires --model-dir <bundle_dir>".into())
+    })?;
+    let qmode = if opts.int8 {
+        QuantMode::Int8
+    } else {
+        QuantMode::Fp32
+    };
+    let mut session =
+        FullDuplexVoiceSession::load_from_bundle(model_dir, qmode, SamplingConfig::default())?;
+    if let Some(ref p) = opts.prompt {
+        session.enqueue_text(p);
+    }
+
+    let mut mic = LiveMicCapture::start_default()?;
+    let mut screen = if opts.screen {
+        Some(LiveScreenCapture::start_primary(5)?)
+    } else {
+        None
+    };
+    let mut sim_cam = SyntheticCameraSource::new(160, 120);
+    let mut speaker = if opts.no_speaker {
+        None
+    } else {
+        LiveSpeakerPlayback::start_default().ok()
+    };
+
+    println!("========================================================================================================================");
+    println!(
+        "  consider :: LIVE 3-MODALITY OMNI AGENT (See + Hear + Speak | {qmode:?} | Vision={} | Screen={})",
+        session.has_vision(),
+        screen.as_ref().map_or("synthetic-cam", LiveScreenCapture::monitor_name)
+    );
+    println!("========================================================================================================================");
+    println!(
+        "{:<4} | {:>7} | {:>6} | {:>6} | {:>6} | {:<18} | {:>4} | {:>4} | Text",
+        "Tick", "Lat(us)", "Budg%", "Motion", "Hit%", "DuplexPolicy", "VAD", "KV"
+    );
+    println!("------------------------------------------------------------------------------------------------------------------------");
+
+    let silence = vec![0.0_f32; FRAME_SAMPLES_16K];
+    for _ in 0..opts.ticks {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let frames = mic.drain_pcm_frames_16k();
+        let pcm = frames.last().map_or(silence.as_slice(), Vec::as_slice);
+        let raw_vis = if let Some(ref mut sc) = screen {
+            sc.drain_latest()
+        } else {
+            Some(sim_cam.next_frame(false))
+        };
+        let vis_arg = raw_vis
+            .as_ref()
+            .map(|f| (f.width as usize, f.height as usize, f.rgba.as_slice()));
+
+        let out = session.process_multimodal_tick(pcm, None, vis_arg, None, 0.0)?;
+        if let Some(ref mut spk) = speaker
+            && out.policy_enum != DuplexPolicy::SilentObserve
+        {
+            spk.enqueue_pcm_16k_with_echo(&out.speaker_pcm_16k, session.echo_tracker_mut());
+        }
+        println!(
+            "{:<4} | {:>7} | {:>5.1}% | {:>6.3} | {:>5.1}% | {} | {:>4.2} | {:>4} | {:?}",
+            out.tick_index,
+            out.total_latency_us,
+            out.budget_utilization_pct,
+            out.vision_motion_delta,
+            out.vision_cache_hit_rate * 100.0,
+            format_policy(out.policy_enum, opts.color),
+            out.user_speaking,
+            out.kv_cache_len,
+            out.emitted_text_piece
+        );
+    }
+    Ok(())
+}
+
+fn run_sim_omni(opts: CliOptions) -> Result<(), CoreError> {
+    let model_dir = opts.model_dir.as_deref().ok_or_else(|| {
+        CoreError::InvalidConfig("--sim-omni requires --model-dir <bundle_dir>".into())
+    })?;
+    let qmode = if opts.int8 {
+        QuantMode::Int8
+    } else {
+        QuantMode::Fp32
+    };
+    let mut session =
+        FullDuplexVoiceSession::load_from_bundle(model_dir, qmode, SamplingConfig::default())?;
+    session.set_vision_refresh_interval(2);
+    session.enqueue_text(
+        opts.prompt
+            .as_deref()
+            .unwrap_or("Ekranda ne görüyorsun? What is on screen?"),
+    );
+
+    let mut cam = SyntheticCameraSource::new(160, 120);
+    let silence = vec![0.0_f32; FRAME_SAMPLES_16K];
+    let user_voice = synth_sine(520.0, 0.35, 16_000.0, FRAME_SAMPLES_16K);
+
+    println!("========================================================================================================================");
+    println!(
+        "  consider :: SIMULATED 3-MODALITY 80 ms OMNI LOOP ({qmode:?}, Vision={}, KV={} KB)",
+        session.has_vision(),
+        session.kv_cache_bytes() / 1024
+    );
+    println!("========================================================================================================================");
+    println!(
+        "{:<4} | {:>7} | {:>6} | {:>6} | {:>6} | {:<18} | {:>4} | {:>4} | Fovea",
+        "Tick", "Lat(us)", "Budg%", "Motion", "Hit%", "DuplexPolicy", "VAD", "KV"
+    );
+    println!("------------------------------------------------------------------------------------------------------------------------");
+
+    let mut sum_us = 0_u64;
+    let mut max_us = 0_u64;
+    for i in 0..opts.ticks {
+        let inject_hazard = i + 2 == opts.ticks;
+        let frame = cam.next_frame(inject_hazard);
+        let pcm = if i % 4 == 1 {
+            user_voice.as_slice()
+        } else {
+            silence.as_slice()
+        };
+        let out = session.process_multimodal_tick(
+            pcm,
+            None,
+            Some((frame.width as usize, frame.height as usize, frame.rgba.as_slice())),
+            None,
+            if inject_hazard { -1.0 } else { 0.1 },
+        )?;
+        sum_us += out.total_latency_us;
+        max_us = max_us.max(out.total_latency_us);
+        println!(
+            "{:<4} | {:>7} | {:>5.1}% | {:>6.3} | {:>5.1}% | {} | {:>4.2} | {:>4} | {:?}",
+            out.tick_index,
+            out.total_latency_us,
+            out.budget_utilization_pct,
+            out.vision_motion_delta,
+            out.vision_cache_hit_rate * 100.0,
+            format_policy(out.policy_enum, opts.color),
+            out.user_speaking,
+            out.kv_cache_len,
+            out.vision_fovea_box
+        );
+    }
+    let avg_us = sum_us / (opts.ticks.max(1) as u64);
+    println!("------------------------------------------------------------------------------------------------------------------------");
+    println!(
+        "3-Modality Latency Summary: avg={avg_us} us ({:.2}% of 80ms budget) | max={max_us} us ({:.2}% of 80ms budget)",
+        (avg_us as f32 / 80_000.0) * 100.0,
+        (max_us as f32 / 80_000.0) * 100.0
+    );
     Ok(())
 }
 

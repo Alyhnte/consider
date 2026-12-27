@@ -13,6 +13,7 @@ cognitive-core = { path = "../cognitive-core" }
 cognitive-lm = { path = "../cognitive-lm" }
 cognitive-perception = { path = "../cognitive-perception" }
 cognitive-tokenizer = { path = "../cognitive-tokenizer" }
+cognitive-vision = { path = "../cognitive-vision" }
 rand.workspace = true
 rand_chacha.workspace = true
 safetensors.workspace = true

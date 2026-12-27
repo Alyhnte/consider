@@ -29,6 +29,7 @@ use crate::codec_engine::StreamingCodecEngine;
 use crate::kv_cache::OmniKvCache;
 use crate::lm_engine::{OmniLmEngine, SamplingConfig};
 use crate::quant::{QuantMode, QuantStats};
+use crate::vision_engine::{StreamingVisionEngine, VisionTickOutput};
 
 /// Physical cognitive clock tick budget in microseconds (`80 ms = 80,000 us`).
 pub const COGNITIVE_TICK_BUDGET_US: u64 = 80_000;
@@ -43,6 +44,11 @@ pub struct VoiceTickOutput {
     pub lm_step_us: u64,
     pub cell_step_us: u64,
     pub codec_decode_us: u64,
+    pub vision_encode_us: u64,
+    pub vision_motion_delta: f32,
+    pub vision_cache_hit_rate: f32,
+    pub vision_salience: f32,
+    pub vision_fovea_box: [u32; 4],
     /// Percentage of the 80 ms real-time budget consumed (`total_latency_us / 80_000 * 100`).
     pub budget_utilization_pct: f32,
     pub mode: String,
@@ -73,6 +79,7 @@ pub struct FullDuplexVoiceSession {
     tokenizer: MorphBpeTokenizer,
     codec: StreamingCodecEngine,
     lm: OmniLmEngine,
+    vision: Option<StreamingVisionEngine>,
     cache: OmniKvCache,
     cell: CognitiveCell,
     rule_op: TrainableRuleOperator,
@@ -80,6 +87,8 @@ pub struct FullDuplexVoiceSession {
     sampling: SamplingConfig,
     vad_threshold: f32,
     extra_rule_steps: usize,
+    vision_refresh_interval: u64,
+    last_vision_out: Option<VisionTickOutput>,
     pending_text_ids: VecDeque<u32>,
     last_text_id: u32,
     prev_agent_audio_codes: Vec<u32>,
@@ -126,7 +135,12 @@ impl FullDuplexVoiceSession {
         cfg.duplex.tau_backchannel = 0.60;
 
         let cell = CognitiveCell::new(cfg, constitution, None, None)?;
-        Self::new(tokenizer, codec, lm, cell, sampling)
+        let mut session = Self::new(tokenizer, codec, lm, cell, sampling)?;
+        let vis_dir = root.join("vision");
+        if vis_dir.join("vision.safetensors").is_file() {
+            session.vision = Some(StreamingVisionEngine::load(&vis_dir, quant_mode)?);
+        }
+        Ok(session)
     }
 
     /// Constructs a `FullDuplexVoiceSession` from explicit components (e.g., custom `ConstitutionalCore`).
@@ -148,6 +162,7 @@ impl FullDuplexVoiceSession {
             tokenizer,
             codec,
             lm,
+            vision: None,
             cache,
             cell,
             rule_op,
@@ -155,6 +170,8 @@ impl FullDuplexVoiceSession {
             sampling,
             vad_threshold: 0.03,
             extra_rule_steps: 0,
+            vision_refresh_interval: 4, // 4 * 80ms = 320ms periodic + event-triggered
+            last_vision_out: None,
             pending_text_ids: VecDeque::new(),
             last_text_id: start_tok,
             prev_agent_audio_codes: vec![0_u32; k_lm],
@@ -224,13 +241,80 @@ impl FullDuplexVoiceSession {
     }
 
     /// Resets KV-cache, echo reference, and token queue for a new conversation.
+    #[must_use]
+    pub fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    pub fn attach_vision(&mut self, vision: StreamingVisionEngine) {
+        self.vision = Some(vision);
+        self.last_vision_out = None;
+    }
+
+    pub fn set_vision_refresh_interval(&mut self, ticks: u64) {
+        self.vision_refresh_interval = ticks.max(1);
+    }
+
     pub fn reset_conversation(&mut self) {
         self.cache.reset();
         self.echo.clear();
+        if let Some(ref mut vis) = self.vision {
+            vis.reset_temporal_state();
+        }
+        self.last_vision_out = None;
         self.pending_text_ids.clear();
         self.last_text_id = SpecialToken::Bos.id();
         self.prev_agent_audio_codes.fill(0);
         self.tick_index = 0;
+    }
+
+    /// Executes a full 3-modality (See + Hear + Speak) 80 ms cognitive tick with
+    /// asynchronous multi-rate vision refresh (DuplexOmni 320 ms periodic OR live frame update)
+    /// and STC-Cacher static patch reuse.
+    pub fn process_multimodal_tick(
+        &mut self,
+        mic_pcm_16k: &[f32],
+        external_text: Option<&str>,
+        rgba_frame: Option<(usize, usize, &[u8])>,
+        explicit_focus: Option<[f32; 2]>,
+        reward: f32,
+    ) -> Result<VoiceTickOutput, CoreError> {
+        let mut vis_us = 0_u64;
+        if let (Some(vis_eng), Some((w, h, rgba))) = (self.vision.as_mut(), rgba_frame) {
+            let should_refresh = self.last_vision_out.is_none()
+                || self.tick_index.is_multiple_of(self.vision_refresh_interval);
+            if should_refresh {
+                let v_out = vis_eng.encode_rgba_frame(w, h, rgba, explicit_focus)?;
+                vis_us = v_out.latency_us;
+                self.last_vision_out = Some(v_out);
+            }
+        }
+        let vis_embed = self
+            .last_vision_out
+            .as_ref()
+            .map(|v| v.pooled_embed.clone());
+        let mut out = self.process_tick(
+            mic_pcm_16k,
+            external_text,
+            vis_embed.as_deref(),
+            reward,
+        )?;
+        out.vision_encode_us = vis_us;
+        out.total_latency_us = out.total_latency_us.saturating_add(vis_us);
+        out.budget_utilization_pct =
+            (out.total_latency_us as f32 / COGNITIVE_TICK_BUDGET_US as f32) * 100.0;
+        if let Some(ref v) = self.last_vision_out {
+            out.vision_motion_delta = v.motion_delta;
+            out.vision_cache_hit_rate = v.cache_hit_rate;
+            out.vision_salience = v.salience_prob;
+            out.vision_fovea_box = v.fovea_box;
+            if v.salience_prob >= 0.90 && out.policy_enum != DuplexPolicy::EmergencyInterrupt {
+                out.policy_enum = DuplexPolicy::EmergencyInterrupt;
+                out.policy = format!("{:?}", DuplexPolicy::EmergencyInterrupt);
+                out.veto_intensity = out.veto_intensity.max(v.salience_prob);
+            }
+        }
+        Ok(out)
     }
 
     /// Executes one full 80 ms (`12.5 Hz`) full-duplex perceive -> think -> safety-gate -> speak tick.
@@ -367,6 +451,11 @@ impl FullDuplexVoiceSession {
             lm_step_us,
             cell_step_us,
             codec_decode_us,
+            vision_encode_us: 0,
+            vision_motion_delta: 0.0,
+            vision_cache_hit_rate: 0.0,
+            vision_salience: 0.0,
+            vision_fovea_box: [0; 4],
             budget_utilization_pct,
             mode: format!("{:?}", step_out.mode),
             policy: format!("{final_policy:?}"),

@@ -5,6 +5,7 @@ pub mod capture;
 pub mod codecs;
 pub mod playback;
 pub mod resampler;
+pub mod screen;
 
 pub use capture::{AudioDeviceInfo, LiveMicCapture, list_input_devices};
 pub use codecs::{
@@ -15,3 +16,7 @@ pub use playback::{
     upsample_mono_from_16k,
 };
 pub use resampler::LinearMonoResampler;
+pub use screen::{
+    LiveScreenCapture, MonitorInfo, RawVideoFrame, SyntheticCameraSource,
+    capture_primary_screen_once, list_monitors,
+};

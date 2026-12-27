@@ -8,7 +8,9 @@
 pub mod codec_onnx;
 pub mod lm_onnx;
 pub mod proto;
+pub mod vision_onnx;
 
 pub use codec_onnx::export_codec_to_onnx;
 pub use lm_onnx::export_lm_to_onnx;
 pub use proto::{OnnxAttribute, OnnxDtype, OnnxGraphBuilder, OnnxNode, OnnxTensor, OnnxValueInfo};
+pub use vision_onnx::export_vision_to_onnx;

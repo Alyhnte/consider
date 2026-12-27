@@ -11,6 +11,7 @@ blake3.workspace = true
 cognitive-codec = { path = "../cognitive-codec" }
 cognitive-core = { path = "../cognitive-core" }
 cognitive-lm = { path = "../cognitive-lm" }
+cognitive-vision = { path = "../cognitive-vision" }
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true

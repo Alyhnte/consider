@@ -30,11 +30,15 @@ use cognitive_codec::{
     save_codec_safetensors,
 };
 use cognitive_core::CoreError;
-use cognitive_export::{export_codec_to_onnx, export_lm_to_onnx};
+use cognitive_export::{export_codec_to_onnx, export_lm_to_onnx, export_vision_to_onnx};
 use cognitive_lm::{
     CognitiveLm, CognitiveLmConfig, load_lm_safetensors, omni_training_loss, save_lm_safetensors,
 };
 use cognitive_tokenizer::{MorphBpeConfig, MorphBpeTokenizer, SpecialTokens, Tokenizer};
+use cognitive_vision::{
+    ConsiderVisionEncoder, VisionEncoderConfig, load_vision_safetensors, save_vision_safetensors,
+    vision_training_loss,
+};
 
 #[cfg(feature = "gpu")]
 type ActiveBackend = burn::backend::Wgpu<f32, i32>;
@@ -64,6 +68,7 @@ fn main() -> Result<(), CoreError> {
     match args[0].as_str() {
         "train-tokenizer" => cmd_train_tokenizer(&args[1..]),
         "train-codec" => cmd_train_codec(&args[1..]),
+        "train-vision" => cmd_train_vision(&args[1..]),
         "train-lm" => cmd_train_lm(&args[1..]),
         "export-onnx" => cmd_export_onnx(&args[1..]),
         "demo-pipeline" => cmd_demo_pipeline(&args[1..]),
@@ -79,8 +84,9 @@ fn print_usage() {
          SUBCOMMANDS:\n\
          \x20 train-tokenizer --data <path> --out <tokenizer.json> [--vocab-size 32768] [--min-freq 2]\n\
          \x20 train-codec     --wav <file_or_dir> --out-dir <dir> [--steps 200] [--batch-size 4] [--frames-per-clip 4] [--lr 0.003] [--base-channels 32] [--latent-dim 64] [--rfsq-stages 8] [--save-every 50] [--resume <dir>]\n\
+         \x20 train-vision    --out-dir <dir> [--preset tiny|nano|small] [--out-dim 64] [--steps 40] [--lr 0.003] [--resume <dir>]\n\
          \x20 train-lm        --data <path> --tokenizer <tok.json> --out-dir <dir> [--preset tiny|nano|small|medium|base] [--d-model N] [--num-layers N] [--num-heads N] [--ffn-dim N] [--max-seq-len N] [--batch-size 4] [--seq-len 64] [--steps 500] [--lr 0.001] [--warmup-steps 20] [--codec-dir <dir>] [--duplex-manifest <jsonl>] [--save-every 100] [--resume <dir>]\n\
-         \x20 export-onnx     [--lm-dir <dir>] [--codec-dir <dir>] --out-dir <dir> [--seq-len 8]\n\
+         \x20 export-onnx     [--lm-dir <dir>] [--codec-dir <dir>] [--vision-dir <dir>] --out-dir <dir> [--seq-len 8]\n\
          \x20 demo-pipeline   --out-dir <dir> [--steps 25]",
         active_backend_name()
     );
@@ -573,6 +579,104 @@ fn cmd_train_lm(args: &[String]) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn cmd_train_vision(args: &[String]) -> Result<(), CoreError> {
+    let out_dir = flag_val(args, "--out-dir")
+        .ok_or_else(|| CoreError::InvalidConfig("missing --out-dir <dir>".into()))?;
+    let preset = flag_val(args, "--preset").unwrap_or_else(|| "tiny".into());
+    let out_dim: usize = flag_val(args, "--out-dim")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64);
+    let steps: usize = flag_val(args, "--steps")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+    let lr: f64 = flag_val(args, "--lr")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4e-3);
+    let min_lr = lr * 0.1;
+    let warmup_steps = (steps / 10).min(10);
+
+    let device: <TrainBackend as Backend>::Device = Default::default();
+    let (mut model, cfg) = if let Some(resume_dir) = flag_val(args, "--resume") {
+        let (loaded, loaded_cfg) = load_vision_safetensors::<TrainBackend>(&resume_dir, &device)?;
+        println!("[cognitive-train::vision] Resumed checkpoint from `{resume_dir}`");
+        (loaded, loaded_cfg)
+    } else {
+        let cfg = match preset.as_str() {
+            "nano" => VisionEncoderConfig::consider_vision_nano(out_dim),
+            "small" => VisionEncoderConfig::consider_vision_small(out_dim),
+            _ => VisionEncoderConfig::tiny_test(out_dim),
+        };
+        (ConsiderVisionEncoder::<TrainBackend>::new(&cfg, &device), cfg)
+    };
+
+    println!(
+        "[cognitive-train::vision] backend={} | preset={preset} | dual-stream {}x{} patch={} -> {} merged tokens -> out_dim={}",
+        active_backend_name(),
+        cfg.stream_size,
+        cfg.stream_size,
+        cfg.patch_size,
+        cfg.merged_tokens_per_stream() * 2,
+        cfg.out_dim
+    );
+
+    let n = cfg.num_patches_per_stream();
+    let p_dim = cfg.patch_raw_dim();
+    // Balanced calm-desktop (salience=0.1) vs high-contrast alert (salience=0.95) training batch
+    let mut g_vals = Vec::with_capacity(2 * n * p_dim);
+    let mut f_vals = Vec::with_capacity(2 * n * p_dim);
+    for sample in 0..2 {
+        for i in 0..(n * p_dim) {
+            let phase = (i as f32) * 0.03 + (sample as f32) * 1.7;
+            g_vals.push(if sample == 0 {
+                0.35 * phase.sin() - 0.2
+            } else {
+                0.85 * phase.cos() + 0.15
+            });
+            f_vals.push(if sample == 0 {
+                0.25 * phase.cos()
+            } else {
+                0.9 * phase.sin()
+            });
+        }
+    }
+    let g_t = Tensor::<TrainBackend, 1>::from_floats(g_vals.as_slice(), &device)
+        .reshape([2, n, p_dim]);
+    let f_t = Tensor::<TrainBackend, 1>::from_floats(f_vals.as_slice(), &device)
+        .reshape([2, n, p_dim]);
+    let sal_t = Tensor::<TrainBackend, 1>::from_floats([0.1_f32, 0.95_f32], &device)
+        .reshape([2, 1]);
+
+    let mut optim = AdamWConfig::new()
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
+        .init();
+    let t0 = Instant::now();
+    let mut last_loss = 0.0_f32;
+    let log_every = (steps / 5).max(1);
+
+    for step in 0..steps {
+        let cur_lr = cosine_lr(step, steps, warmup_steps, lr, min_lr);
+        let out = model.forward(g_t.clone(), f_t.clone());
+        let loss = vision_training_loss(&out, g_t.clone(), sal_t.clone());
+        last_loss = loss.clone().into_scalar();
+        if step == 0 || (step + 1) % log_every == 0 || (step + 1) == steps {
+            println!(
+                "[cognitive-train::vision] step {}/{steps} loss={last_loss:.4} lr={cur_lr:.2e}",
+                step + 1
+            );
+        }
+        let grads = loss.backward();
+        let grads = GradientsParams::from_grads(grads, &model);
+        model = optim.step(cur_lr, model, grads);
+    }
+
+    save_vision_safetensors(&model.valid(), &cfg, &out_dir)?;
+    println!(
+        "[cognitive-train] Saved SafeTensors VisionEncoder to `{out_dir}` (final_loss={last_loss:.4}, elapsed={:.2}s)",
+        t0.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
 fn cmd_export_onnx(args: &[String]) -> Result<(), CoreError> {
     let out_dir = PathBuf::from(
         flag_val(args, "--out-dir")
@@ -598,6 +702,14 @@ fn cmd_export_onnx(args: &[String]) -> Result<(), CoreError> {
         let n = export_lm_to_onnx(&lm_dir, &p, seq_len, rule_steps)?;
         println!(
             "[cognitive-train] Exported ONNX Opset 18 LM -> `{}` ({n} bytes)",
+            p.display()
+        );
+    }
+    if let Some(vision_dir) = flag_val(args, "--vision-dir") {
+        let p = out_dir.join("vision.onnx");
+        let n = export_vision_to_onnx(&vision_dir, &p)?;
+        println!(
+            "[cognitive-train] Exported ONNX Opset 18 VisionEncoder -> `{}` ({n} bytes)",
             p.display()
         );
     }
@@ -636,6 +748,7 @@ fn cmd_demo_pipeline(args: &[String]) -> Result<(), CoreError> {
 
     let tok_path = out_dir.join("tokenizer.json");
     let codec_dir = out_dir.join("codec");
+    let vision_dir = out_dir.join("vision");
     let lm_dir = out_dir.join("lm");
     let onnx_dir = out_dir.join("onnx");
 
@@ -652,6 +765,16 @@ fn cmd_demo_pipeline(args: &[String]) -> Result<(), CoreError> {
         wav_path.to_string_lossy().into(),
         "--out-dir".into(),
         codec_dir.to_string_lossy().into(),
+        "--steps".into(),
+        steps.to_string(),
+    ])?;
+    cmd_train_vision(&[
+        "--out-dir".into(),
+        vision_dir.to_string_lossy().into(),
+        "--preset".into(),
+        "tiny".into(),
+        "--out-dim".into(),
+        "64".into(),
         "--steps".into(),
         steps.to_string(),
     ])?;
@@ -672,6 +795,8 @@ fn cmd_demo_pipeline(args: &[String]) -> Result<(), CoreError> {
     cmd_export_onnx(&[
         "--codec-dir".into(),
         codec_dir.to_string_lossy().into(),
+        "--vision-dir".into(),
+        vision_dir.to_string_lossy().into(),
         "--lm-dir".into(),
         lm_dir.to_string_lossy().into(),
         "--out-dir".into(),
