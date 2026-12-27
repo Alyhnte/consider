@@ -1,0 +1,13 @@
+[package]
+name = "cognitive-inspector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Live 80 ms full-duplex cognitive telemetry inspector CLI for cognitive-core"
+
+[dependencies]
+cognitive-core = { path = "../cognitive-core" }
+cognitive-perception = { path = "../cognitive-perception" }
+cognitive-runtime = { path = "../cognitive-runtime" }
+tokio.workspace = true

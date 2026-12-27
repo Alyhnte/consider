@@ -3,6 +3,8 @@ members = [
     "crates/cognitive-core",
     "crates/cognitive-compute",
     "crates/cognitive-runtime",
+    "crates/cognitive-perception",
+    "crates/cognitive-inspector",
 ]
 resolver = "2"
 

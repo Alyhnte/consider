@@ -3,7 +3,7 @@ use wgpu::util::DeviceExt;
 
 use cognitive_core::{CoreError, EPS};
 
-use crate::{CmsBatchParams, ComputeBackend, CpuBackend};
+use crate::{CmsBatchParams, ComputeBackend};
 
 /// Metadata describing the selected WGPU hardware adapter.
 #[derive(Debug, Clone)]
@@ -31,6 +31,15 @@ struct CmsParamsUniform {
     eps: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct HebbianParamsUniform {
+    num_nodes: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
 /// Portable WGPU/WGSL compute backend executing fused kernels across Vulkan, DX12, and Metal.
 pub struct WgpuBackend {
     label: String,
@@ -39,7 +48,7 @@ pub struct WgpuBackend {
     queue: wgpu::Queue,
     episodic_pipeline: wgpu::ComputePipeline,
     cms_huber_pipeline: wgpu::ComputePipeline,
-    cpu_fallback: CpuBackend,
+    hebbian_spmv_pipeline: wgpu::ComputePipeline,
 }
 
 impl WgpuBackend {
@@ -106,6 +115,20 @@ impl WgpuBackend {
             cache: None,
         });
 
+        let hebbian_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hebbian_spmv_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/hebbian_spmv.wgsl").into()),
+        });
+        let hebbian_spmv_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("hebbian_spmv_pipeline"),
+                layout: None,
+                module: &hebbian_shader,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+
         Ok(Self {
             label,
             adapter_info,
@@ -113,7 +136,7 @@ impl WgpuBackend {
             queue,
             episodic_pipeline,
             cms_huber_pipeline,
-            cpu_fallback: CpuBackend,
+            hebbian_spmv_pipeline,
         })
     }
 
@@ -210,6 +233,123 @@ impl WgpuBackend {
             staging_buf,
             bind_group,
             _keys_buf: keys_buf,
+            _params_buf: params_buf,
+        })
+    }
+
+    /// Uploads multi-head CMS matrices once into persistent GPU VRAM so per-tick MIRAS-YAAD
+    /// Huber-delta + RWKV-7 updates run entirely in-place without PCIe matrix uploads or readbacks.
+    pub fn create_resident_cms_state(
+        &self,
+        matrices_flat: &[f32],
+        params: CmsBatchParams,
+    ) -> Result<GpuCmsState<'_>, CoreError> {
+        let h_count = params.num_heads;
+        let d_h = params.head_dim;
+        let vec_len = h_count * d_h;
+        let mat_len = h_count * d_h * d_h;
+        if h_count == 0 || d_h == 0 || matrices_flat.len() != mat_len {
+            return Err(CoreError::DimensionMismatch {
+                expected: mat_len,
+                actual: matrices_flat.len(),
+                context: "WgpuBackend::create_resident_cms_state",
+            });
+        }
+
+        let uniform = CmsParamsUniform {
+            num_heads: h_count as u32,
+            head_dim: d_h as u32,
+            huber_delta: params.huber_delta,
+            eps: EPS,
+        };
+        let params_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("resident_cms_params"),
+                contents: bytemuck::bytes_of(&uniform),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let mat_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("resident_cms_matrices"),
+                contents: bytemuck::cast_slice(matrices_flat),
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+            });
+
+        let vec_bytes = (vec_len * std::mem::size_of::<f32>()) as u64;
+        let make_vec_buf = |label: &str| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: vec_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let alpha_buf = make_vec_buf("resident_cms_alphas");
+        let beta_buf = make_vec_buf("resident_cms_betas");
+        let ke_buf = make_vec_buf("resident_cms_k_erase");
+        let kw_buf = make_vec_buf("resident_cms_k_write");
+        let y_buf = make_vec_buf("resident_cms_target_y");
+
+        let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("resident_cms_staging"),
+            size: (mat_len * std::mem::size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bind_group_layout = self.cms_huber_pipeline.get_bind_group_layout(0);
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("resident_cms_bind_group"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: mat_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: alpha_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: beta_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: ke_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: kw_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: y_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        Ok(GpuCmsState {
+            backend: self,
+            params,
+            vec_len,
+            mat_len,
+            mat_buf,
+            alpha_buf,
+            beta_buf,
+            ke_buf,
+            kw_buf,
+            y_buf,
+            staging_buf,
+            bind_group,
             _params_buf: params_buf,
         })
     }
@@ -504,8 +644,130 @@ impl ComputeBackend for WgpuBackend {
         inv_sqrt_d: &[f32],
         a_ep: &[f32],
     ) -> Result<Vec<f32>, CoreError> {
-        self.cpu_fallback
-            .hebbian_csr_spmv(row_ptr, col_idx, values, inv_sqrt_d, a_ep)
+        let n = a_ep.len();
+        if row_ptr.len() != n + 1 || inv_sqrt_d.len() != n || col_idx.len() != values.len() {
+            return Err(CoreError::DimensionMismatch {
+                expected: n + 1,
+                actual: row_ptr.len(),
+                context: "WgpuBackend::hebbian_csr_spmv",
+            });
+        }
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if values.is_empty() {
+            return Ok(vec![0.0_f32; n]);
+        }
+
+        let uniform = HebbianParamsUniform {
+            num_nodes: n as u32,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let params_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("hebbian_params"),
+                contents: bytemuck::bytes_of(&uniform),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let row_ptr_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("hebbian_row_ptr"),
+                contents: bytemuck::cast_slice(row_ptr),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let col_idx_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("hebbian_col_idx"),
+                contents: bytemuck::cast_slice(col_idx),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let values_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("hebbian_values"),
+                contents: bytemuck::cast_slice(values),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let inv_d_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("hebbian_inv_sqrt_d"),
+                contents: bytemuck::cast_slice(inv_sqrt_d),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let a_ep_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("hebbian_a_ep"),
+                contents: bytemuck::cast_slice(a_ep),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hebbian_out"),
+            size: std::mem::size_of_val(a_ep) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let bind_group_layout = self.hebbian_spmv_pipeline.get_bind_group_layout(0);
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hebbian_bind_group"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: row_ptr_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: col_idx_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: values_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: inv_d_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: a_ep_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: out_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hebbian_encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("hebbian_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.hebbian_spmv_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            let groups = (n as u32).div_ceil(64);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+
+        self.readback_f32(&out_buf, n)
     }
 }
 
@@ -555,6 +817,112 @@ impl GpuEpisodicTable<'_> {
             pass.dispatch_workgroups((self.num_slots as u32).div_ceil(64), 1, 1);
         }
         encoder.copy_buffer_to_buffer(&self.out_buf, 0, &self.staging_buf, 0, byte_size);
+        self.backend.queue.submit(Some(encoder.finish()));
+
+        let slice = self.staging_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.backend.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| CoreError::Io(format!("GPU map channel failed: {e}")))?
+            .map_err(|e| CoreError::Io(format!("GPU buffer map failed: {e}")))?;
+
+        let view = slice.get_mapped_range();
+        let floats: Vec<f32> = bytemuck::cast_slice(&view).to_vec();
+        drop(view);
+        self.staging_buf.unmap();
+        Ok(floats)
+    }
+}
+
+/// Persistent VRAM-resident multi-head CMS intuition matrix state (`H x d_h x d_h`),
+/// executing per-tick MIRAS-YAAD Huber-delta + RWKV-7 updates entirely in VRAM with zero
+/// matrix uploads or readbacks between ticks.
+pub struct GpuCmsState<'a> {
+    backend: &'a WgpuBackend,
+    params: CmsBatchParams,
+    vec_len: usize,
+    mat_len: usize,
+    mat_buf: wgpu::Buffer,
+    alpha_buf: wgpu::Buffer,
+    beta_buf: wgpu::Buffer,
+    ke_buf: wgpu::Buffer,
+    kw_buf: wgpu::Buffer,
+    y_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    _params_buf: wgpu::Buffer,
+}
+
+impl GpuCmsState<'_> {
+    /// Submits one in-place GPU Huber-delta + RWKV-7 update tick without blocking on readback.
+    pub fn update_step(
+        &self,
+        alphas: &[f32],
+        betas: &[f32],
+        k_erase: &[f32],
+        k_write: &[f32],
+        target_y: &[f32],
+    ) -> Result<(), CoreError> {
+        if alphas.len() != self.vec_len
+            || betas.len() != self.vec_len
+            || k_erase.len() != self.vec_len
+            || k_write.len() != self.vec_len
+            || target_y.len() != self.vec_len
+        {
+            return Err(CoreError::DimensionMismatch {
+                expected: self.vec_len,
+                actual: alphas.len(),
+                context: "GpuCmsState::update_step",
+            });
+        }
+        self.backend
+            .queue
+            .write_buffer(&self.alpha_buf, 0, bytemuck::cast_slice(alphas));
+        self.backend
+            .queue
+            .write_buffer(&self.beta_buf, 0, bytemuck::cast_slice(betas));
+        self.backend
+            .queue
+            .write_buffer(&self.ke_buf, 0, bytemuck::cast_slice(k_erase));
+        self.backend
+            .queue
+            .write_buffer(&self.kw_buf, 0, bytemuck::cast_slice(k_write));
+        self.backend
+            .queue
+            .write_buffer(&self.y_buf, 0, bytemuck::cast_slice(target_y));
+
+        let mut encoder =
+            self.backend
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("resident_cms_encoder"),
+                });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("resident_cms_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.backend.cms_huber_pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.dispatch_workgroups((self.params.num_heads as u32).div_ceil(64), 1, 1);
+        }
+        self.backend.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Synchronizes the GPU queue and reads back the VRAM-resident CMS matrices.
+    pub fn readback(&self) -> Result<Vec<f32>, CoreError> {
+        let byte_size = (self.mat_len * std::mem::size_of::<f32>()) as u64;
+        let mut encoder =
+            self.backend
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("resident_cms_readback_encoder"),
+                });
+        encoder.copy_buffer_to_buffer(&self.mat_buf, 0, &self.staging_buf, 0, byte_size);
         self.backend.queue.submit(Some(encoder.finish()));
 
         let slice = self.staging_buf.slice(..);

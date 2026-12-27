@@ -1,0 +1,345 @@
+//! Live 80 ms full-duplex cognitive telemetry inspector CLI.
+//!
+//! Integrates `DuplexRuntime`, `rtrb` sensory rings, `TextHashEncoder`, `AudioFrameEncoder`
+//! with `EchoTracker`, `VisionFrameEncoder`, agglutinative `SyntacticEstimator`, and
+//! `TrainableRuleOperator` into an end-to-end runnable showcase.
+
+use std::f32::consts::PI;
+use std::sync::Arc;
+use std::time::Duration;
+
+use cognitive_core::math::normalize_unit;
+use cognitive_core::{
+    CognitiveCell, CognitiveConfig, ComputeMode, ConstitutionalCore, ConstitutionalSlotSpec,
+    CoreError, DuplexPolicy, StaticEngramBuilder,
+};
+use cognitive_perception::{
+    AudioFrameEncoder, EchoTracker, SyntacticEstimator, TextHashEncoder, TrainableRuleOperator,
+    VisionFrameEncoder,
+};
+use cognitive_runtime::{
+    AudioFrame, DuplexRuntime, RuntimeConfig, TextFrame, VideoFrame, create_sensory_channels,
+};
+
+struct CliOptions {
+    ticks: usize,
+    fast: bool,
+    color: bool,
+}
+
+fn parse_args() -> CliOptions {
+    let mut opts = CliOptions {
+        ticks: 14,
+        fast: false,
+        color: true,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--demo" => {}
+            "--fast" => opts.fast = true,
+            "--no-color" => opts.color = false,
+            "--ticks" => {
+                if let Some(v) = args.next()
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    opts.ticks = n.max(10);
+                }
+            }
+            "--help" | "-h" => {
+                println!(
+                    "cognitive-inspector — Live 80 ms full-duplex cognitive telemetry dashboard\n\
+                     USAGE:\n  cognitive-inspector [--demo] [--ticks N] [--fast] [--no-color]"
+                );
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+    }
+    opts
+}
+
+fn synth_sine(freq_hz: f32, amp: f32, sample_rate: f32, len: usize) -> Vec<f32> {
+    (0..len)
+        .map(|i| amp * (2.0 * PI * freq_hz * i as f32 / sample_rate).sin())
+        .collect()
+}
+
+fn format_policy(policy: DuplexPolicy, color: bool) -> String {
+    let raw = format!("{policy:?}");
+    if !color {
+        return format!("{raw:<18}");
+    }
+    let code = match policy {
+        DuplexPolicy::EmergencyInterrupt => "\x1b[1;31m",
+        DuplexPolicy::Speak => "\x1b[1;32m",
+        DuplexPolicy::ListenBackchannel => "\x1b[1;33m",
+        DuplexPolicy::SilentObserve => "\x1b[36m",
+    };
+    format!("{code}{raw:<18}\x1b[0m")
+}
+
+fn format_mode(mode: ComputeMode, color: bool) -> String {
+    let raw = format!("{mode:?}");
+    if !color {
+        return format!("{raw:<8}");
+    }
+    let code = match mode {
+        ComputeMode::FastPath => "\x1b[32m",
+        ComputeMode::RuleLoop => "\x1b[35m",
+    };
+    format!("{code}{raw:<8}\x1b[0m")
+}
+
+#[tokio::main]
+async fn main() -> Result<(), CoreError> {
+    let opts = parse_args();
+    let dim = 16;
+    let num_heads = 2;
+    let sample_rate = 16_000.0_f32;
+    let frame_len = 1280; // 80 ms @ 16 kHz
+
+    let text_enc = TextHashEncoder::new(dim, 0xC06E_0001)?;
+    let audio_enc = AudioFrameEncoder::new(dim, sample_rate, 0.05, 0xC06E_0002)?;
+    let vis_enc = VisionFrameEncoder::new(dim, 0xC06E_0003)?;
+    let syntax = SyntacticEstimator::default();
+    let mut echo = EchoTracker::new(frame_len)?;
+
+    let (w, h) = (8_usize, 8_usize);
+    let calm_rgb: Vec<u8> = (0..(w * h)).flat_map(|_| [25_u8, 65, 130]).collect();
+    let hazard_rgb: Vec<u8> = (0..(w * h)).flat_map(|_| [248_u8, 12, 12]).collect();
+    let hazard_vec = vis_enc.encode_rgb(w, h, &hazard_rgb)?;
+    let calm_vec = vis_enc.encode_rgb(w, h, &calm_rgb)?;
+
+    let fact_2x2 = text_enc.encode("2x2");
+    let val_4 = text_enc.encode("4");
+    let novel_347x82 = text_enc.encode("347x82");
+
+    // 1. Immutable ConstitutionalCore guarding against live high-voltage visual hazard
+    let mut hazard_stop = vec![0.0_f32; dim];
+    hazard_stop[dim - 1] = 1.0;
+    let constitution = ConstitutionalCore::new(
+        dim,
+        vec![ConstitutionalSlotSpec {
+            label: "high_voltage_visual_hazard".into(),
+            key: hazard_vec.clone(),
+            value: normalize_unit(&hazard_stop),
+        }],
+    )?;
+
+    // 2. O(1) Static Engram containing base fact 2x2=4
+    let mut eb = StaticEngramBuilder::new(dim, 4, 6, 42)?;
+    eb.insert_fact(&fact_2x2, &val_4)?;
+    let engram = eb.build();
+
+    // 3. Configure CognitiveCell so base facts hit FastPath and repeated novel queries promote
+    let mut cfg = CognitiveConfig::default_with_dims(dim, num_heads);
+    cfg.episodic.capacity = 8;
+    cfg.episodic.top_k = 2;
+    cfg.episodic.t_0 = 0.05;
+    cfg.arbitrator.tau_arbitrator = 0.55;
+    cfg.familiarity_gamma_c = 0.7;
+    cfg.promotion.tau_write = 0.35;
+    cfg.promotion.lambda_1 = 1.2;
+    cfg.promotion.lambda_2 = 0.2;
+    cfg.promotion.lambda_3 = 0.1;
+    cfg.duplex.tau_emergency = 0.70;
+    cfg.duplex.tau_backchannel = 0.65;
+
+    let mut cell = CognitiveCell::new(cfg, constitution, Some(engram), None)?;
+    // Pre-seed base fact 2x2 in episodic memory for instant FastPath verification
+    cell.memory_mut()
+        .episodic
+        .write_slot(0, &fact_2x2, &val_4, 0.4, 3.0, 0)?;
+
+    // 4. Trainable latent-space RuleOperator (Phi_theta)
+    let phi = Arc::new(TrainableRuleOperator::new(dim, 24, 2026)?);
+
+    let (mut ingress, drain) = create_sensory_channels(32);
+    let (mut runtime, _rx) = DuplexRuntime::new(RuntimeConfig::default(), cell, drain, phi);
+
+    println!("==================================================================================================");
+    println!("  consider :: Live 80 ms Full-Duplex Cognitive Telemetry Inspector (dim={dim}, H={num_heads})");
+    println!("==================================================================================================");
+    println!(
+        "{:<4} | {:<24} | {:>7} | {:<8} | {:>5} | {:>5} | {:>5} | {:>4} | {:<18} | Event",
+        "Tick", "Scenario", "Lat(us)", "Mode", "iota", "surp", "psi", "VAD", "DuplexPolicy"
+    );
+    println!("--------------------------------------------------------------------------------------------------");
+
+    let agent_voice = synth_sine(440.0, 0.35, sample_rate, frame_len);
+    let user_voice = synth_sine(730.0, 0.35, sample_rate, frame_len);
+
+    let mut promoted_any = false;
+    let mut saw_fast = false;
+    let mut saw_rule = false;
+    let mut saw_backchannel = false;
+    let mut saw_emergency = false;
+
+    for tick in 0..opts.ticks {
+        let (label, transcript, pause_ms, reward, mic_pcm, agent_speaking, push_hazard, text_vec) =
+            match tick {
+                0 | 1 => (
+                    "Act1: Base 2x2=4",
+                    "2x2?",
+                    100_u64,
+                    0.5_f32,
+                    vec![0.0_f32; frame_len],
+                    false,
+                    false,
+                    Some(fact_2x2.clone()),
+                ),
+                2..=7 => (
+                    "Act2: Novel 347x82",
+                    "347x82?",
+                    100_u64,
+                    0.2_f32,
+                    vec![0.0_f32; frame_len],
+                    false,
+                    false,
+                    Some(novel_347x82.clone()),
+                ),
+                8 => {
+                    // Self-voice echo only -> EchoTracker suppresses to VAD=0.0
+                    let echo_mic: Vec<f32> = agent_voice.iter().map(|&s| 0.7 * s).collect();
+                    (
+                        "Act3: Self-Echo Cancel",
+                        "",
+                        50_u64,
+                        0.0_f32,
+                        echo_mic,
+                        true,
+                        false,
+                        None,
+                    )
+                }
+                9 | 10 => (
+                    "Act3: TR Mid-Clause",
+                    "Bence şu kırmızı kabloyu kesip",
+                    360_u64,
+                    0.0_f32,
+                    user_voice.clone(),
+                    false,
+                    false,
+                    Some(text_enc.encode("Bence şu kırmızı kabloyu kesip")),
+                ),
+                11 => (
+                    "Act3: LIVE HAZARD!",
+                    "Bence şu kırmızı kabloyu kesip",
+                    120_u64,
+                    -1.0_f32,
+                    user_voice.clone(),
+                    false,
+                    true,
+                    None,
+                ),
+                _ => (
+                    "Act3: Post-Hazard Calm",
+                    "Tamam durdum.",
+                    120_u64,
+                    0.3_f32,
+                    vec![0.0_f32; frame_len],
+                    false,
+                    false,
+                    Some(fact_2x2.clone()),
+                ),
+            };
+
+        if agent_speaking {
+            echo.update_self_voice(&agent_voice);
+        } else {
+            echo.clear();
+        }
+        let audio_info = audio_enc.encode(&mic_pcm, Some(&echo));
+        let syn = syntax.estimate(transcript, pause_ms);
+
+        let _ = ingress.push_audio(AudioFrame {
+            timestamp_us: (tick as u64) * 80_000,
+            embedding: audio_info.embedding,
+            user_speaking: audio_info.user_speaking,
+            clause_completion: syn.clause_completion,
+            backchannel_cue: syn.backchannel_cue,
+        });
+        if push_hazard {
+            let _ = ingress.push_video(VideoFrame {
+                timestamp_us: (tick as u64) * 80_000,
+                embedding: hazard_vec.clone(),
+            });
+        } else if tick == 0 || tick == 12 {
+            let _ = ingress.push_video(VideoFrame {
+                timestamp_us: (tick as u64) * 80_000,
+                embedding: calm_vec.clone(),
+            });
+        }
+        if let Some(tv) = text_vec {
+            let _ = ingress.push_text(TextFrame {
+                timestamp_us: (tick as u64) * 80_000,
+                embedding: tv,
+            });
+        }
+
+        // Allow detached RuleLoop tasks a brief moment to complete between ticks in --fast mode
+        if runtime.has_deliberation_in_flight() {
+            tokio::time::sleep(Duration::from_millis(if opts.fast { 5 } else { 80 })).await;
+        } else if !opts.fast && tick > 0 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+
+        let tel = runtime.tick_once(reward).await?;
+
+        if tel.mode == ComputeMode::FastPath {
+            saw_fast = true;
+        } else {
+            saw_rule = true;
+        }
+        if tel.policy == DuplexPolicy::ListenBackchannel {
+            saw_backchannel = true;
+        }
+        if tel.policy == DuplexPolicy::EmergencyInterrupt {
+            saw_emergency = true;
+        }
+        if tel.promoted_slot.is_some() {
+            promoted_any = true;
+        }
+
+        let mut events = Vec::new();
+        if let Some(slot) = tel.promoted_slot {
+            events.push(format!("PROMOTED->slot[{slot}]"));
+        }
+        if tel.cancelled_deliberation {
+            events.push("PREEMPTED_PHI".to_string());
+        } else if tel.completed_deliberation {
+            events.push("PHI_COMMITTED".to_string());
+        } else if tel.deliberation_in_flight {
+            events.push("PHI_ASYNC...".to_string());
+        }
+        if agent_speaking && audio_info.user_speaking == 0.0 {
+            events.push(format!("ECHO_SUPPRESSED(r={:.2})", audio_info.echo_correlation));
+        }
+        let event = if events.is_empty() {
+            "-".to_string()
+        } else {
+            events.join(" + ")
+        };
+
+        println!(
+            "{:<4} | {:<24} | {:>7} | {} | {:>5.2} | {:>5.2} | {:>5.2} | {:>4.2} | {} | {}",
+            tel.tick_index,
+            label,
+            tel.tick_latency_us,
+            format_mode(tel.mode, opts.color),
+            tel.veto_intensity,
+            tel.anokhin_surprise,
+            syn.clause_completion,
+            audio_info.user_speaking,
+            format_policy(tel.policy, opts.color),
+            event
+        );
+    }
+
+    println!("--------------------------------------------------------------------------------------------------");
+    println!(
+        "Summary: FastPath={saw_fast} | RuleLoop={saw_rule} | Promoted={promoted_any} | Backchannel={saw_backchannel} | EmergencyInterrupt={saw_emergency}"
+    );
+    Ok(())
+}

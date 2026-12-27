@@ -229,6 +229,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "cognitive-inspector"
+version = "0.2.0"
+dependencies = [
+ "cognitive-core",
+ "cognitive-perception",
+ "cognitive-runtime",
+ "tokio",
+]
+
+[[package]]
+name = "cognitive-perception"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "cognitive-core",
+ "rand 0.8.8",
+ "rand_chacha",
+ "serde",
+ "tempfile",
+]
+
+[[package]]
 name = "cognitive-runtime"
 version = "0.2.0"
 dependencies = [

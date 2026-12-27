@@ -30,11 +30,9 @@ fn stress_gpu_heavy_scale_4096_slots_and_64_heads() {
         .expect("cpu heavy sims");
     let cpu_sim_us = t_cpu.elapsed().as_micros();
 
-    let t_gpu = Instant::now();
     let gpu_sims = gpu
         .episodic_cosine_similarities(&keys, &query, num_slots, dim)
         .expect("gpu heavy sims");
-    let gpu_sim_us = t_gpu.elapsed().as_micros();
 
     // Resident VRAM path: upload 4 MB key table ONCE, then run 50 queries with zero reallocations.
     let resident = gpu
@@ -86,25 +84,84 @@ fn stress_gpu_heavy_scale_4096_slots_and_64_heads() {
         huber_delta: 0.5,
     };
 
-    let t_cpu_c = Instant::now();
     cpu.cms_huber_update_batch(&mut cpu_mats, &alphas, &betas, &ke, &kw, &ty, params)
         .expect("cpu heavy cms");
-    let cpu_cms_us = t_cpu_c.elapsed().as_micros();
 
     let t_gpu_c = Instant::now();
     gpu.cms_huber_update_batch(&mut gpu_mats, &alphas, &betas, &ke, &kw, &ty, params)
         .expect("gpu heavy cms");
     let gpu_cms_us = t_gpu_c.elapsed().as_micros();
 
+    // VRAM-resident GpuCmsState: upload 64x32x32 matrices ONCE, run 50 ticks in-place in VRAM!
+    let mut cpu_multi_mats: Vec<f32> = (0..(num_heads * head_dim * head_dim))
+        .map(|_| rng.gen_range(-0.2..0.2))
+        .collect();
+    let resident_cms = gpu
+        .create_resident_cms_state(&cpu_multi_mats, params)
+        .expect("resident cms");
+    let t_cpu_50 = Instant::now();
+    for _ in 0..50 {
+        cpu.cms_huber_update_batch(&mut cpu_multi_mats, &alphas, &betas, &ke, &kw, &ty, params)
+            .expect("cpu 50");
+    }
+    let cpu_cms_50_mean_us = t_cpu_50.elapsed().as_micros() / 50;
+
+    let t_gpu_50 = Instant::now();
+    for _ in 0..50 {
+        resident_cms
+            .update_step(&alphas, &betas, &ke, &kw, &ty)
+            .expect("gpu resident 50");
+    }
+    let gpu_multi_mats = resident_cms.readback().expect("resident readback");
+    let gpu_cms_50_mean_us = t_gpu_50.elapsed().as_micros() / 50;
+
     let mut max_cms_diff = 0.0_f32;
     for (c, g) in cpu_mats.iter().zip(gpu_mats.iter()) {
         assert!(g.is_finite(), "GPU produced NaN/Inf under 1e6 outlier!");
         max_cms_diff = max_cms_diff.max((c - g).abs());
     }
+    for (c, g) in cpu_multi_mats.iter().zip(gpu_multi_mats.iter()) {
+        assert!(g.is_finite(), "Resident GPU CMS produced NaN/Inf!");
+        max_cms_diff = max_cms_diff.max((c - g).abs());
+    }
     assert!(max_cms_diff < 1e-4, "heavy GPU CMS diff {max_cms_diff}");
 
+    // 3. Heavy GPU Hebbian CSR SpMV: 2048 nodes (~16k sparse edges)
+    use cognitive_core::memory::hebbian::CsrSparseGraph;
+    let n_nodes = 2048;
+    let mut graph = CsrSparseGraph::new(n_nodes, 0.02, 0.3, 0.0).expect("heavy graph");
+    for i in 0..n_nodes {
+        for hop in [1_usize, 7, 31, 127] {
+            let j = (i + hop) % n_nodes;
+            if i != j {
+                graph.set_undirected_edge(i, j, 0.5).expect("edge");
+            }
+        }
+    }
+    let a_ep: Vec<f32> = (0..n_nodes).map(|_| rng.gen_range(0.0..1.0)).collect();
+    let row_ptr: Vec<u32> = graph.row_ptr().iter().map(|&v| v as u32).collect();
+    let col_idx: Vec<u32> = graph.col_idx().iter().map(|&v| v as u32).collect();
+    let inv_sqrt_d: Vec<f32> = graph
+        .degrees_with_eps()
+        .into_iter()
+        .map(|d| 1.0 / d.sqrt())
+        .collect();
+    let cpu_spmv = cpu
+        .hebbian_csr_spmv(&row_ptr, &col_idx, graph.values(), &inv_sqrt_d, &a_ep)
+        .expect("cpu spmv");
+    let t_spmv = Instant::now();
+    let gpu_spmv = gpu
+        .hebbian_csr_spmv(&row_ptr, &col_idx, graph.values(), &inv_sqrt_d, &a_ep)
+        .expect("gpu spmv");
+    let gpu_spmv_us = t_spmv.elapsed().as_micros();
+    let mut max_spmv_diff = 0.0_f32;
+    for (c, g) in cpu_spmv.iter().zip(gpu_spmv.iter()) {
+        max_spmv_diff = max_spmv_diff.max((c - g).abs());
+    }
+    assert!(max_spmv_diff < 1e-4, "heavy GPU SpMV diff {max_spmv_diff}");
+
     eprintln!(
-        "[RUST GPU HEAVY on {}] 4096x256 sims: cpu={cpu_sim_us}us gpu_cold={gpu_sim_us}us gpu_resident_mean={gpu_res_mean_us}us max_diff={max_sim_diff:.2e} | 64x32x32 CMS (1e6 outliers): cpu={cpu_cms_us}us gpu={gpu_cms_us}us max_diff={max_cms_diff:.2e}",
+        "[RUST GPU HEAVY on {}] 4096x256 sims: cpu={cpu_sim_us}us gpu_res_mean={gpu_res_mean_us}us | 64x32x32 CMS (1e6 outliers): cpu_50_mean={cpu_cms_50_mean_us}us gpu_cold={gpu_cms_us}us gpu_res_50_mean={gpu_cms_50_mean_us}us max_diff={max_cms_diff:.2e} | 2048-node Hebbian SpMV: gpu={gpu_spmv_us}us max_diff={max_spmv_diff:.2e}",
         gpu.name()
     );
 }

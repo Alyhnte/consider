@@ -216,4 +216,78 @@ fn wgpu_gpu_kernels_match_cpu_on_hardware() {
         );
     }
     eprintln!("GPU vs CPU max abs diff across 4096 CMS entries: {max_diff:.2e}");
+
+    // 3. GPU Hebbian CSR SpMV shader parity against CPU on 128-node sparse graph
+    let n_nodes = 128;
+    let mut graph = CsrSparseGraph::new(n_nodes, 0.02, 0.3, 0.0).expect("graph");
+    for i in 0..n_nodes {
+        for step in [1_usize, 5, 13, 29] {
+            let j = (i + step) % n_nodes;
+            if i != j {
+                let w = rng.gen_range(0.05..0.95);
+                graph.set_undirected_edge(i, j, w).expect("edge");
+            }
+        }
+    }
+    let a_ep: Vec<f32> = (0..n_nodes).map(|_| rng.gen_range(0.0..1.0)).collect();
+    let row_ptr: Vec<u32> = graph.row_ptr().iter().map(|&v| v as u32).collect();
+    let col_idx: Vec<u32> = graph.col_idx().iter().map(|&v| v as u32).collect();
+    let inv_sqrt_d: Vec<f32> = graph
+        .degrees_with_eps()
+        .into_iter()
+        .map(|d| 1.0 / d.sqrt())
+        .collect();
+
+    let cpu_spmv = cpu
+        .hebbian_csr_spmv(&row_ptr, &col_idx, graph.values(), &inv_sqrt_d, &a_ep)
+        .expect("cpu spmv");
+    let gpu_spmv = gpu
+        .hebbian_csr_spmv(&row_ptr, &col_idx, graph.values(), &inv_sqrt_d, &a_ep)
+        .expect("gpu spmv");
+    let mut max_spmv_diff = 0.0_f32;
+    for (i, (c, g)) in cpu_spmv.iter().zip(gpu_spmv.iter()).enumerate() {
+        let d = (c - g).abs();
+        max_spmv_diff = max_spmv_diff.max(d);
+        assert!(
+            d < 1e-4,
+            "GPU vs CPU Hebbian SpMV mismatch at node {i}: cpu={c}, gpu={g}"
+        );
+    }
+    eprintln!("GPU vs CPU Hebbian CSR SpMV max abs diff: {max_spmv_diff:.2e}");
+
+    // 4. VRAM-resident GpuCmsState multi-tick parity against CPU
+    let init_mats: Vec<f32> = (0..(num_heads * head_dim * head_dim))
+        .map(|_| rng.gen_range(-0.15..0.15))
+        .collect();
+    let mut cpu_multi = init_mats.clone();
+    let resident_cms = gpu
+        .create_resident_cms_state(&init_mats, params)
+        .expect("resident cms");
+
+    for _tick in 0..5 {
+        cpu.cms_huber_update_batch(
+            &mut cpu_multi,
+            &alphas,
+            &betas,
+            &k_erase,
+            &k_write,
+            &target_y,
+            params,
+        )
+        .expect("cpu multi");
+        resident_cms
+            .update_step(&alphas, &betas, &k_erase, &k_write, &target_y)
+            .expect("gpu resident step");
+    }
+    let gpu_multi = resident_cms.readback().expect("gpu resident readback");
+    let mut max_res_diff = 0.0_f32;
+    for (i, (c, g)) in cpu_multi.iter().zip(gpu_multi.iter()).enumerate() {
+        let d = (c - g).abs();
+        max_res_diff = max_res_diff.max(d);
+        assert!(
+            d < 1e-4,
+            "VRAM-resident GpuCmsState mismatch at idx {i}: cpu={c}, gpu={g}"
+        );
+    }
+    eprintln!("GPU VRAM-resident 5-tick GpuCmsState max abs diff: {max_res_diff:.2e}");
 }

@@ -1,0 +1,17 @@
+[package]
+name = "cognitive-perception"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Streaming multimodal encoders, echo suppression, agglutinative turn-taking syntax estimator, and trainable latent RuleOperator for cognitive-core"
+
+[dependencies]
+blake3.workspace = true
+cognitive-core = { path = "../cognitive-core" }
+rand.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
