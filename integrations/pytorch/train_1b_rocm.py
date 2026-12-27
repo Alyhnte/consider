@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import time
 import wave
 from pathlib import Path
@@ -166,18 +167,60 @@ def main() -> None:
     optim = torch.optim.AdamW(
         model.parameters(), lr=args.lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1
     )
-    opt_state_path = (args.resume / "optimizer_state.pt") if args.resume else None
+    same_stage_resume = (
+        args.resume is not None and args.resume.resolve() == args.out_dir.resolve()
+    )
     start_step = 0
-    if opt_state_path and opt_state_path.is_file():
-        ckpt = torch.load(opt_state_path, map_location="cpu", weights_only=True)
-        if "optimizer" in ckpt:
-            optim.load_state_dict(ckpt["optimizer"])
-            start_step = int(ckpt.get("step", 0))
-            print(f"[train_1b_rocm] Restored AdamW state at step {start_step}", flush=True)
+    opt_reinitialized = False
+    if same_stage_resume and args.resume is not None:
+        state_json_path = args.resume / "train_state.json"
+        if state_json_path.is_file():
+            try:
+                state_meta = json.loads(state_json_path.read_text(encoding="utf-8"))
+                start_step = int(state_meta.get("step", 0))
+            except Exception as exc:
+                print(f"[train_1b_rocm] Warning: failed to read {state_json_path}: {exc}", flush=True)
+        opt_state_path = args.resume / "optimizer_state.pt"
+        if opt_state_path.is_file():
+            try:
+                ckpt = torch.load(opt_state_path, map_location="cpu", weights_only=True)
+                if "optimizer" in ckpt:
+                    optim.load_state_dict(ckpt["optimizer"])
+                    start_step = max(start_step, int(ckpt.get("step", 0)))
+                    print(f"[train_1b_rocm] Restored AdamW state at step {start_step}", flush=True)
+            except Exception as exc:
+                opt_reinitialized = True
+                print(
+                    f"[train_1b_rocm] Warning: corrupted optimizer_state.pt ({exc}); "
+                    f"continuing from step {start_step} with fresh AdamW + 25-step soft re-warmup",
+                    flush=True,
+                )
+        elif start_step > 0:
+            opt_reinitialized = True
+            print(
+                f"[train_1b_rocm] Resuming weights at step {start_step} from train_state.json "
+                f"with fresh AdamW + 25-step soft re-warmup",
+                flush=True,
+            )
+    elif args.resume is not None:
+        print(
+            f"[train_1b_rocm] Cross-stage transfer from `{args.resume}` -> `{args.out_dir}`: "
+            f"starting fresh AdamW at step 0/{args.steps}",
+            flush=True,
+        )
 
     min_lr = args.min_lr if args.min_lr is not None else args.lr * 0.1
     stream_usable = max(1, n_tokens - args.seq_len - 2)
     args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    def save_checkpoint(step_num: int) -> None:
+        save_consider_lm_safetensors(model, args.out_dir)
+        tmp_state = args.out_dir / "train_state.json.tmp"
+        tmp_state.write_text(json.dumps({"step": step_num}, indent=2), encoding="utf-8")
+        os.replace(tmp_state, args.out_dir / "train_state.json")
+        tmp_opt = args.out_dir / "optimizer_state.pt.tmp"
+        torch.save({"step": step_num, "optimizer": optim.state_dict()}, tmp_opt)
+        os.replace(tmp_opt, args.out_dir / "optimizer_state.pt")
 
     model.train()
     t0 = time.perf_counter()
@@ -185,6 +228,8 @@ def main() -> None:
 
     for step in range(start_step, args.steps):
         cur_lr = cosine_lr(step, args.steps, args.warmup_steps, args.lr, min_lr)
+        if opt_reinitialized and (step - start_step) < 25:
+            cur_lr *= float(step - start_step + 1) / 25.0
         for pg in optim.param_groups:
             pg["lr"] = cur_lr
 
@@ -280,12 +325,10 @@ def main() -> None:
             )
 
         if args.save_every > 0 and (step + 1) % args.save_every == 0 and (step + 1) < args.steps:
-            save_consider_lm_safetensors(model, args.out_dir)
-            torch.save({"step": step + 1, "optimizer": optim.state_dict()}, args.out_dir / "optimizer_state.pt")
+            save_checkpoint(step + 1)
             print(f"[train_1b_rocm] Saved Rust-compatible SafeTensors + BLAKE3 checkpoint @ step {step+1} -> `{args.out_dir}`", flush=True)
 
-    save_consider_lm_safetensors(model, args.out_dir)
-    torch.save({"step": args.steps, "optimizer": optim.state_dict()}, args.out_dir / "optimizer_state.pt")
+    save_checkpoint(args.steps)
     print(f"[train_1b_rocm] Complete! Saved final 1B SafeTensors model -> `{args.out_dir}`", flush=True)
 
 
