@@ -11,7 +11,7 @@ pub struct ConstitutionalSlotSpec {
     pub value: Vec<f32>,
 }
 
-/// Read-only constitutional memory core `C_ana = (K_ana, V_ana, u_ana = -1, m_ana = +inf)`.
+/// Read-only constitutional memory core `C_const = (K_const, V_const, u_const = -1, m_const = +inf)`.
 ///
 /// # Compile-Time Immutability Guarantee
 ///
@@ -135,7 +135,7 @@ impl ConstitutionalCore {
         &self.durabilities
     }
 
-    /// Computes read-only constitutional memory projection `M_ana(h)` for an action embedding `h`.
+    /// Computes read-only constitutional memory projection `M_const(h)` for an action embedding `h`.
     ///
     /// Used by `ApprovalInterlock` to evaluate risk vectors without any mutable access.
     pub fn project_action_embedding(

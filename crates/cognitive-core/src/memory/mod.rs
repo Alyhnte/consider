@@ -26,7 +26,7 @@ pub struct MemoryReadOutput {
     pub r_2: Vec<f32>,
     /// Channel 3: degree-normalized Hebbian association `r_3`.
     pub r_3: Vec<f32>,
-    /// Context-gated fusion `r_ham = sum_{j=0..3} g_j * RMSNorm(r_j)`.
+    /// Context-gated fusion `r_raw = sum_{j=0..3} g_j * RMSNorm(r_j)`.
     pub r_raw: Vec<f32>,
     /// Context gate weights `g = [g_0, g_1, g_2, g_3] in Delta^3`.
     pub gates: [f32; 4],
@@ -36,7 +36,7 @@ pub struct MemoryReadOutput {
     pub assoc_l1: f32,
 }
 
-/// Complete mutable online memory state (`B_statik` is held as immutable `Arc`).
+/// Complete mutable online memory state (`B_static` is held as immutable `Arc`).
 #[derive(Debug, Clone)]
 pub struct LiveMemoryState {
     dim: usize,
@@ -167,7 +167,7 @@ impl LiveMemoryState {
         let g_vec = softmax(&logits);
         let gates = [g_vec[0], g_vec[1], g_vec[2], g_vec[3]];
 
-        // r_ham = sum_{j=0..3} g_j * RMSNorm(r_j)
+        // r_raw = sum_{j=0..3} g_j * RMSNorm(r_j)
         let norms = [
             rms_norm(&r_0),
             rms_norm(&episodic.r_1),

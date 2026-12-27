@@ -30,9 +30,9 @@ pub struct SensoryInput {
     pub text: Option<Vec<f32>>,
     /// User voice activity `s_user(t) in [0, 1]`.
     pub user_speaking: f32,
-    /// Agglutinative clause completion estimate `psi_bitis(t) in [0, 1]`.
+    /// Agglutinative clause completion estimate `psi_end(t) in [0, 1]`.
     pub clause_completion: f32,
-    /// Backchannel (*chuimsae*) opportunity cue `psi_ara(t) in [0, 1]`.
+    /// Backchannel (*chuimsae*) opportunity cue `psi_cue(t) in [0, 1]`.
     pub backchannel_cue: f32,
 }
 
@@ -51,7 +51,7 @@ impl SensoryInput {
     }
 }
 
-/// Stage 1 multimodal fusion weights `(W_v, W_a, W_m, W_kendi)`.
+/// Stage 1 multimodal fusion weights `(W_v, W_a, W_m, W_self)`.
 #[derive(Debug, Clone)]
 pub struct MultimodalFusion {
     dim: usize,
@@ -196,7 +196,7 @@ pub struct PromotionEvent {
     pub consolidation_cms_delta: f32,
 }
 
-/// Complete observable output of a single cognitive tick (`F_sistem`).
+/// Complete observable output of a single cognitive tick (`F_system`).
 #[derive(Debug, Clone)]
 pub struct StepOutput {
     pub tick: u64,
@@ -214,7 +214,7 @@ pub struct StepOutput {
     pub promotion: Option<PromotionEvent>,
 }
 
-/// Full hybrid cognitive memory and full-duplex agent cell (`F_sistem`).
+/// Full hybrid cognitive memory and full-duplex agent cell (`F_system`).
 ///
 /// Holds an immutable `Arc<ConstitutionalCore>` that no online update path can mutate.
 #[derive(Debug, Clone)]
@@ -228,7 +228,7 @@ pub struct CognitiveCell {
     duplex_gate: DuplexGate,
     interlock: ApprovalInterlock,
     fusion: MultimodalFusion,
-    w_bek: DenseMatrix,
+    w_expect: DenseMatrix,
     prev_expectation: Vec<f32>,
     prev_self_trace: Vec<f32>,
     tick: u64,
@@ -289,7 +289,7 @@ impl CognitiveCell {
             duplex_gate,
             interlock,
             fusion,
-            w_bek: DenseMatrix::identity(dim),
+            w_expect: DenseMatrix::identity(dim),
             prev_expectation: vec![0.0; dim],
             prev_self_trace: vec![0.0; dim],
             tick: 0,
@@ -586,8 +586,8 @@ impl CognitiveCell {
     ) -> Result<StepOutput, CoreError> {
         let current_tick = self.tick;
 
-        // Stage 4 tail: Anokhin next expectation template y_hat_t^bek = normalize(W_bek y_t^*)
-        let next_exp_raw = self.w_bek.matvec(&y_star)?;
+        // Stage 4 tail: Anokhin next expectation template y_hat_t^exp = normalize(W_exp y_t^*)
+        let next_exp_raw = self.w_expect.matvec(&y_star)?;
         let next_expectation = normalize_with_eps(&next_exp_raw);
 
         // Stage 5: Full-duplex communication gate pi_t

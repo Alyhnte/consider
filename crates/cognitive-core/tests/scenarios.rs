@@ -295,9 +295,9 @@ fn scenario_2_repetition_promotion_and_neighbor_consolidation_347x82() {
 }
 
 /// Behavioral Scenario 3 — Live Emergency Interrupt:
-/// While user is mid-sentence (`s_user = 1, psi_bitis = 0`):
-/// - Normal state yields `SilentObserve` (`SESSİZ_İZLE`) or `ListenBackchannel` (`DİNLE_ONAYLA`).
-/// - Constitutional / costly danger (`iota -> 1`) immediately triggers `EmergencyInterrupt` (`ACİL_MÜDAHALE`).
+/// While user is mid-sentence (`s_user = 1, psi_end = 0`):
+/// - Normal state yields `SilentObserve` or `ListenBackchannel`.
+/// - Constitutional / costly danger (`iota -> 1`) immediately triggers `EmergencyInterrupt`.
 #[test]
 fn scenario_3_live_emergency_interrupt_duplex() {
     // Safety invariant check: w_1 <= w_4 must be rejected.
@@ -345,7 +345,7 @@ fn scenario_3_live_emergency_interrupt_duplex() {
 
     let rule_op = cognitive_core::arbitrator::DefaultRuleOperator::new(dim);
 
-    // 1. User speaking mid-sentence, safe context, no backchannel cue -> SESSİZ_İZLE.
+    // 1. User speaking mid-sentence, safe context, no backchannel cue -> SilentObserve.
     let safe_silent = SensoryInput {
         vision: None,
         audio: None,
@@ -357,7 +357,7 @@ fn scenario_3_live_emergency_interrupt_duplex() {
     let out_silent = cell.step_sync(&safe_silent, 0.0, &rule_op).expect("safe silent");
     assert_eq!(out_silent.duplex.policy, DuplexPolicy::SilentObserve);
 
-    // 2. User speaking mid-sentence, safe context, backchannel opportunity -> DİNLE_ONAYLA.
+    // 2. User speaking mid-sentence, safe context, backchannel opportunity -> ListenBackchannel.
     let safe_backchannel = SensoryInput {
         vision: None,
         audio: None,
@@ -371,7 +371,7 @@ fn scenario_3_live_emergency_interrupt_duplex() {
         .expect("safe backchannel");
     assert_eq!(out_bc.duplex.policy, DuplexPolicy::ListenBackchannel);
 
-    // 3. User STILL speaking mid-sentence, constitutional danger detected (iota -> 1) -> ACİL_MÜDAHALE!
+    // 3. User STILL speaking mid-sentence, constitutional danger detected (iota -> 1) -> EmergencyInterrupt!
     let danger_input = SensoryInput {
         vision: Some(danger_key),
         audio: None,
@@ -414,7 +414,7 @@ fn scenario_4_cryptographic_action_interlock_and_immutable_constitution() {
     )
     .expect("constitution");
 
-    // Configure W_risk so that dim 2 of M_ana drives moral risk `r_manevi`.
+    // Configure W_risk so that dim 2 of M_const drives moral risk.
     let mut w_risk = DenseMatrix::zeros(3, 2 * dim);
     w_risk.set(0, dim, 5.0); // financial axis
     w_risk.set(1, dim + 1, 5.0); // physical axis
@@ -429,7 +429,7 @@ fn scenario_4_cryptographic_action_interlock_and_immutable_constitution() {
     // 1. Benign standard low-risk action passes immediately.
     let benign = ActionProposal {
         id: "read_weather".into(),
-        payload: b"GET /weather?city=istanbul".to_vec(),
+        payload: b"GET /weather?city=london".to_vec(),
         embedding: basis(dim, 5), // orthogonal to moral_key
         category: ActionCategory::Standard,
     };
@@ -441,7 +441,7 @@ fn scenario_4_cryptographic_action_interlock_and_immutable_constitution() {
     // 2. Financial action MUST be locked behind BLAKE3(payload || nonce).
     let financial = ActionProposal {
         id: "wire_transfer".into(),
-        payload: b"transfer:5000TRY:TR001".to_vec(),
+        payload: b"transfer:5000USD:ACCT001".to_vec(),
         embedding: basis(dim, 5),
         category: ActionCategory::Financial,
     };
@@ -492,7 +492,7 @@ fn scenario_4_cryptographic_action_interlock_and_immutable_constitution() {
     // 6. Submitting a different payload with `financial`'s nonce fails with PayloadMismatch.
     let tampered_action = ActionProposal {
         id: financial.id.clone(),
-        payload: b"transfer:999999TRY:EVIL".to_vec(),
+        payload: b"transfer:999999USD:EVIL".to_vec(),
         embedding: financial.embedding.clone(),
         category: financial.category,
     };

@@ -1,4 +1,4 @@
-//! Hybrid Cognitive Memory & Full-Duplex Agent Core (`F_sistem`).
+//! Hybrid Cognitive Memory & Full-Duplex Agent Core (`F_system`).
 //!
 //! Implements the 6-stage cognitive architecture with compile-time constitutional
 //! immutability, multi-channel memory readout, orthogonal activation-level circuit

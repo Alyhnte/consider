@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 """
-Programmatic Showcase Video Generator for `consider` (Hybrid Cognitive Memory & Full-Duplex Rust Core).
+Cinematic Metaphorical Short Film Generator for `consider`.
 
-Generates:
-  - assets/consider-showcase.mp4  (1280x720 @ 30fps, H.264 + synthesized ambient/UI audio)
-  - assets/consider-preview.gif   (720x405 @ 12fps, lightweight inline README preview)
-  - assets/consider-poster.png    (1280x720 keyframe poster)
+Produces a 36-second, 5-environment, English-only widescreen film telling the story
+of `consider` through real-world metaphors, soft cross-dissolve transitions,
+volumetric lighting, and an original multi-movement synthesized score:
 
-Usage:
-  python scripts/generate_showcase_video.py
+  World 1 — The Concert Hall      (Effortless Recall vs. Mastery Through Repetition)
+  World 2 — The Lantern Lake      (Neighbor-Enriched Consolidation into Intuition)
+  World 3 — Rainy Dusk Crosswalk  (Full-Duplex Presence & Orthogonal Reflex)
+  World 4 — Alpine Ridge & Vault  (Unshakeable North Star & Single-Use Consent)
+  World 5 — Dawn Horizon          (CONSIDER — A Living Cognitive Architecture)
+
+Outputs:
+  - assets/consider-showcase.mp4  (1280x720 @ 30fps, H.264 + AAC score)
+  - assets/consider-preview.gif   (640x360 @ 10fps, lightweight README preview)
+  - assets/consider-poster.png    (1280x720 hero poster frame)
 """
 
 from __future__ import annotations
@@ -16,7 +23,6 @@ from __future__ import annotations
 import math
 import os
 import subprocess
-import sys
 import tempfile
 import wave
 from pathlib import Path
@@ -25,68 +31,47 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 # ---------------------------------------------------------------------------
-# Canvas & Timeline Configuration
+# Film Specification
 # ---------------------------------------------------------------------------
 WIDTH = 1280
 HEIGHT = 720
 FPS = 30
-DURATION_SEC = 30.0
-TOTAL_FRAMES = int(WIDTH * 0 + DURATION_SEC * FPS)  # 900 frames
-
-# Palette (Dark Obsidian Editorial Tech)
-BG_DARK = (7, 11, 20)
-BG_PANEL = (14, 22, 38)
-BG_PANEL_LIGHT = (20, 31, 52)
-GRID_LINE = (18, 29, 49)
-BORDER_DIM = (42, 60, 92)
-
-CYAN = (56, 189, 248)
-EMERALD = (52, 211, 153)
-AMBER = (251, 191, 36)
-CRIMSON = (244, 63, 94)
-VIOLET = (167, 139, 250)
-WHITE = (248, 250, 252)
-SLATE = (148, 163, 184)
-MUTED = (92, 108, 134)
+DURATION_SEC = 36.0
+TOTAL_FRAMES = int(DURATION_SEC * FPS)  # 1080 frames
+LETTERBOX_H = 62  # Cinematic 2.15:1 framing inside 16:9
 
 # ---------------------------------------------------------------------------
-# Font Loading (Windows TrueType with full Turkish + Greek math support)
+# Typography (Clean Editorial Light & Semilight)
 # ---------------------------------------------------------------------------
 FONT_DIR = Path(r"C:\Windows\Fonts")
 
 
 def load_font(name: str, size: int) -> ImageFont.FreeTypeFont:
-    candidates = [
-        FONT_DIR / name,
-        FONT_DIR / "segoeui.ttf",
-        FONT_DIR / "arial.ttf",
-    ]
-    for path in candidates:
-        if path.exists():
-            return ImageFont.truetype(str(path), size=size)
+    for candidate in (FONT_DIR / name, FONT_DIR / "segoeuil.ttf", FONT_DIR / "segoeui.ttf"):
+        if candidate.exists():
+            return ImageFont.truetype(str(candidate), size=size)
     return ImageFont.load_default()
 
 
 FONTS = {
-    "hero": load_font("segoeuib.ttf", 76),
-    "h1": load_font("segoeuib.ttf", 40),
-    "h2": load_font("segoeuib.ttf", 26),
-    "h3": load_font("segoeuib.ttf", 20),
-    "body": load_font("segoeui.ttf", 20),
-    "small": load_font("segoeui.ttf", 16),
-    "tiny": load_font("segoeui.ttf", 13),
-    "mono_lg": load_font("CascadiaCode.ttf", 24),
-    "mono": load_font("CascadiaCode.ttf", 17),
-    "mono_sm": load_font("CascadiaCode.ttf", 14),
-    "badge": load_font("segoeuib.ttf", 15),
+    "title": load_font("segoeuil.ttf", 72),
+    "subtitle_lg": load_font("segoeuil.ttf", 28),
+    "caption": load_font("segoeuisl.ttf", 24),
+    "whisper": load_font("segoeuisl.ttf", 14),
+    "footer": load_font("segoeui.ttf", 16),
 }
 
 
 # ---------------------------------------------------------------------------
-# Easing & Color Helpers
+# Easing & Color Utilities
 # ---------------------------------------------------------------------------
 def clamp01(x: float) -> float:
     return 0.0 if x < 0.0 else (1.0 if x > 1.0 else x)
+
+
+def smoothstep(edge0: float, edge1: float, x: float) -> float:
+    t = clamp01((x - edge0) / max(edge1 - edge0, 1e-6))
+    return t * t * (3.0 - 2.0 * t)
 
 
 def ease_out_cubic(x: float) -> float:
@@ -94,9 +79,9 @@ def ease_out_cubic(x: float) -> float:
     return 1.0 - (1.0 - x) ** 3
 
 
-def ease_in_out_cubic(x: float) -> float:
+def ease_in_out_sine(x: float) -> float:
     x = clamp01(x)
-    return 4 * x * x * x if x < 0.5 else 1 - ((-2 * x + 2) ** 3) / 2
+    return 0.5 - 0.5 * math.cos(math.pi * x)
 
 
 def lerp(a: float, b: float, t: float) -> float:
@@ -112,802 +97,895 @@ def blend_rgb(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> t
     )
 
 
-def rgba(c: tuple[int, int, int], alpha: float) -> tuple[int, int, int, int]:
-    return (c[0], c[1], c[2], int(clamp01(alpha) * 255))
+def rgba(c: tuple[int, int, int], a: float) -> tuple[int, int, int, int]:
+    return (c[0], c[1], c[2], int(clamp01(a) * 255))
 
 
 # ---------------------------------------------------------------------------
-# Precomputed Background Canvas (Radial Vignette + Fine Tech Grid)
+# Precomputed Volumetric Atmosphere Backdrops (NumPy)
 # ---------------------------------------------------------------------------
-def build_base_background() -> Image.Image:
-    yy, xx = np.mgrid[0:HEIGHT, 0:WIDTH].astype(np.float32)
-    cx, cy = WIDTH * 0.5, HEIGHT * 0.48
-    dist = np.sqrt(((xx - cx) / (WIDTH * 0.65)) ** 2 + ((yy - cy) / (HEIGHT * 0.72)) ** 2)
-    glow = np.clip(1.0 - dist, 0.0, 1.0) ** 1.6
+YY, XX = np.mgrid[0:HEIGHT, 0:WIDTH].astype(np.float32)
+XN = XX / WIDTH
+YN = YY / HEIGHT
 
-    img_arr = np.zeros((HEIGHT, WIDTH, 3), dtype=np.float32)
-    img_arr[:, :, 0] = BG_DARK[0] + glow * 10.0
-    img_arr[:, :, 1] = BG_DARK[1] + glow * 18.0
-    img_arr[:, :, 2] = BG_DARK[2] + glow * 34.0
 
-    # Subtle 40px architectural grid
-    grid_mask = ((xx.astype(np.int32) % 40) == 0) | ((yy.astype(np.int32) % 40) == 0)
-    grid_strength = 0.28 * np.clip(1.1 - dist * 0.7, 0.1, 1.0)
+def make_vertical_gradient(
+    top: tuple[int, int, int],
+    mid: tuple[int, int, int],
+    bot: tuple[int, int, int],
+    mid_y: float = 0.55,
+) -> np.ndarray:
+    arr = np.zeros((HEIGHT, WIDTH, 3), dtype=np.float32)
+    upper = np.clip(YN / mid_y, 0.0, 1.0)
+    lower = np.clip((YN - mid_y) / (1.0 - mid_y), 0.0, 1.0)
+    mask = YN <= mid_y
     for ch in range(3):
-        img_arr[:, :, ch] = np.where(
-            grid_mask,
-            img_arr[:, :, ch] * (1.0 - grid_strength) + GRID_LINE[ch] * grid_strength * 1.8,
-            img_arr[:, :, ch],
-        )
-
-    return Image.fromarray(np.clip(img_arr, 0, 255).astype(np.uint8)).convert("RGBA")
+        c_up = top[ch] + (mid[ch] - top[ch]) * upper
+        c_lo = mid[ch] + (bot[ch] - mid[ch]) * lower
+        arr[:, :, ch] = np.where(mask, c_up, c_lo)
+    return arr
 
 
-BASE_BG = build_base_background()
+def add_radial_light(
+    arr: np.ndarray,
+    cx: float,
+    cy: float,
+    rx: float,
+    ry: float,
+    color: tuple[int, int, int],
+    strength: float,
+    power: float = 1.8,
+) -> None:
+    d = np.sqrt(((XN - cx) / rx) ** 2 + ((YN - cy) / ry) ** 2)
+    g = np.clip(1.0 - d, 0.0, 1.0) ** power * strength
+    for ch in range(3):
+        arr[:, :, ch] += g * color[ch]
+
+
+def add_spotlight_cone(
+    arr: np.ndarray,
+    src_x: float,
+    src_y: float,
+    dir_x: float,
+    width_factor: float,
+    color: tuple[int, int, int],
+    strength: float,
+) -> None:
+    dy = np.maximum(YN - src_y, 0.001)
+    dx = XN - (src_x + dir_x * dy)
+    spread = 0.03 + width_factor * dy
+    cone = np.exp(-0.5 * (dx / spread) ** 2) * np.clip(1.0 - dy * 0.85, 0.0, 1.0) * (YN > src_y)
+    for ch in range(3):
+        arr[:, :, ch] += cone * strength * color[ch]
+
+
+def finalize_backdrop(arr: np.ndarray) -> Image.Image:
+    # Subtle cinematic edge vignette
+    vx = (XN - 0.5) * 1.45
+    vy = (YN - 0.5) * 1.45
+    vig = np.clip(1.0 - 0.34 * (vx * vx + vy * vy), 0.45, 1.0)
+    arr = arr * vig[:, :, None]
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).convert("RGBA")
+
+
+def build_backdrops() -> dict[str, Image.Image]:
+    # World 1: Midnight Concert Hall (deep warm navy + overhead golden stage shafts)
+    w1 = make_vertical_gradient((8, 10, 20), (16, 18, 32), (26, 20, 24), mid_y=0.58)
+    add_spotlight_cone(w1, 0.36, 0.02, 0.08, 0.24, (245, 198, 122), 0.22)
+    add_spotlight_cone(w1, 0.68, 0.02, -0.06, 0.22, (165, 195, 245), 0.16)
+    add_radial_light(w1, 0.50, 0.62, 0.52, 0.34, (220, 165, 92), 0.14, 2.0)
+
+    # World 2: Misty Twilight Lantern Lake (velvet teal sky + dark mirror horizon)
+    w2 = make_vertical_gradient((7, 17, 28), (15, 42, 54), (6, 16, 24), mid_y=0.60)
+    add_radial_light(w2, 0.50, 0.58, 0.68, 0.24, (84, 178, 170), 0.18, 1.7)
+    add_radial_light(w2, 0.34, 0.42, 0.38, 0.28, (238, 168, 118), 0.10, 2.2)
+
+    # World 3: Rainy Dusk Cafe Window (slate indigo + warm cafe amber glow)
+    w3 = make_vertical_gradient((10, 13, 24), (22, 24, 38), (16, 14, 24), mid_y=0.52)
+    add_radial_light(w3, 0.26, 0.46, 0.36, 0.38, (240, 162, 92), 0.17, 1.8)
+    add_radial_light(w3, 0.78, 0.44, 0.32, 0.36, (94, 174, 232), 0.13, 2.0)
+
+    # World 4: Starlit Alpine Ridge (crisp slate-midnight + frosted aurora veil)
+    w4 = make_vertical_gradient((6, 11, 22), (14, 26, 44), (10, 16, 28), mid_y=0.55)
+    # Soft diagonal aurora curtain
+    aurora = np.exp(-0.5 * ((YN - (0.30 + 0.08 * np.sin(XN * 4.2))) / 0.12) ** 2)
+    for ch, col in enumerate((88, 198, 185)):
+        w4[:, :, ch] += aurora * 0.13 * col
+    add_radial_light(w4, 0.31, 0.48, 0.28, 0.36, (215, 182, 118), 0.11, 2.2)
+    add_radial_light(w4, 0.72, 0.48, 0.28, 0.36, (104, 214, 172), 0.10, 2.2)
+
+    # World 5: Dawn Horizon over Calm Ocean (deep indigo sky -> warm gold horizon -> mirrored sea)
+    w5 = make_vertical_gradient((8, 14, 28), (34, 44, 68), (9, 15, 26), mid_y=0.56)
+    add_radial_light(w5, 0.50, 0.55, 0.58, 0.24, (248, 196, 132), 0.26, 1.9)
+    add_radial_light(w5, 0.50, 0.53, 0.26, 0.16, (148, 218, 245), 0.18, 2.0)
+
+    return {
+        "w1": finalize_backdrop(w1),
+        "w2": finalize_backdrop(w2),
+        "w3": finalize_backdrop(w3),
+        "w4": finalize_backdrop(w4),
+        "w5": finalize_backdrop(w5),
+    }
+
+
+BACKDROPS = build_backdrops()
+
+# Deterministic random pool for dust motes, stars, rain, lanterns
+RNG = np.random.default_rng(2026)
+DUST_MOTES = [(RNG.uniform(60, WIDTH - 60), RNG.uniform(80, HEIGHT - 80), RNG.uniform(1.5, 4.0), RNG.uniform(0.4, 1.4), RNG.uniform(0, 6.28)) for _ in range(42)]
+STARS = [(RNG.uniform(40, WIDTH - 40), RNG.uniform(70, HEIGHT * 0.65), RNG.uniform(1.0, 2.4), RNG.uniform(0, 6.28)) for _ in range(70)]
+RAIN_DROPS = [(RNG.uniform(-100, WIDTH + 100), RNG.uniform(0, HEIGHT), RNG.uniform(28, 62), RNG.uniform(320, 560)) for _ in range(85)]
+BOKEH_LIGHTS = [
+    (160, 240, 44, (246, 176, 98)),
+    (290, 190, 28, (252, 210, 148)),
+    (1020, 210, 38, (116, 192, 246)),
+    (1140, 270, 50, (242, 160, 96)),
+    (460, 175, 22, (246, 196, 132)),
+    (830, 180, 32, (140, 206, 242)),
+]
 
 
 # ---------------------------------------------------------------------------
-# Reusable Drawing Primitives
+# Cinema Compositing & Typography Helpers
 # ---------------------------------------------------------------------------
-def draw_centered_text(
+def apply_bloom(base: Image.Image, glow_layer: Image.Image, radius: float = 16.0) -> Image.Image:
+    small = glow_layer.resize((WIDTH // 2, HEIGHT // 2), Image.Resampling.BILINEAR)
+    blurred = small.filter(ImageFilter.GaussianBlur(radius=radius * 0.5))
+    up = blurred.resize((WIDTH, HEIGHT), Image.Resampling.BILINEAR)
+    return Image.alpha_composite(base, up)
+
+
+def draw_centered(
     draw: ImageDraw.ImageDraw,
     cx: float,
     cy: float,
     text: str,
     font: ImageFont.FreeTypeFont,
     fill: tuple[int, int, int, int],
+    shadow: bool = True,
 ) -> None:
     bbox = draw.textbbox((0, 0), text, font=font)
     tw = bbox[2] - bbox[0]
     th = bbox[3] - bbox[1]
-    draw.text((cx - tw / 2, cy - th / 2 - bbox[1]), text, font=font, fill=fill)
+    x = cx - tw / 2.0
+    y = cy - th / 2.0 - bbox[1]
+    if shadow and fill[3] > 20:
+        draw.text((x, y + 2), text, font=font, fill=(0, 0, 0, int(fill[3] * 0.65)))
+    draw.text((x, y), text, font=font, fill=fill)
 
 
-def draw_panel(
-    draw: ImageDraw.ImageDraw,
-    box: tuple[float, float, float, float],
-    accent: tuple[int, int, int] = BORDER_DIM,
-    fill_alpha: float = 0.88,
-    border_alpha: float = 0.75,
-    radius: int = 16,
-    border_width: int = 2,
-) -> None:
-    draw.rounded_rectangle(
-        box,
-        radius=radius,
-        fill=rgba(BG_PANEL, fill_alpha),
-        outline=rgba(accent, border_alpha),
-        width=border_width,
-    )
-
-
-def draw_pill(
+def draw_tracked_centered(
     draw: ImageDraw.ImageDraw,
     cx: float,
     cy: float,
     text: str,
-    color: tuple[int, int, int],
-    alpha: float = 1.0,
-    pad_x: int = 18,
-    pad_y: int = 8,
-    font: ImageFont.FreeTypeFont | None = None,
+    font: ImageFont.FreeTypeFont,
+    fill: tuple[int, int, int, int],
+    tracking: float = 10.0,
 ) -> None:
-    f = font or FONTS["badge"]
-    bbox = draw.textbbox((0, 0), text, font=f)
-    tw = bbox[2] - bbox[0]
-    th = bbox[3] - bbox[1]
-    x0 = cx - tw / 2 - pad_x
-    y0 = cy - th / 2 - pad_y
-    x1 = cx + tw / 2 + pad_x
-    y1 = cy + th / 2 + pad_y
-    draw.rounded_rectangle(
-        (x0, y0, x1, y1),
-        radius=int((y1 - y0) / 2),
-        fill=rgba(blend_rgb(BG_DARK, color, 0.22), alpha * 0.92),
-        outline=rgba(color, alpha * 0.95),
-        width=2,
-    )
-    draw_centered_text(draw, cx, cy, text, f, rgba(WHITE, alpha))
+    widths = []
+    heights = []
+    for ch in text:
+        bb = draw.textbbox((0, 0), ch, font=font)
+        widths.append(bb[2] - bb[0])
+        heights.append(bb[3] - bb[1])
+    total_w = sum(widths) + tracking * max(0, len(text) - 1)
+    max_h = max(heights) if heights else 0
+    x = cx - total_w / 2.0
+    for ch, w in zip(text, widths):
+        bb = draw.textbbox((0, 0), ch, font=font)
+        y = cy - max_h / 2.0 - bb[1]
+        if fill[3] > 20:
+            draw.text((x, y + 2), ch, font=font, fill=(0, 0, 0, int(fill[3] * 0.55)))
+        draw.text((x, y), ch, font=font, fill=fill)
+        x += w + tracking
 
 
-def draw_hud(
-    draw: ImageDraw.ImageDraw,
-    t: float,
-    scene_tag: str,
-    scene_accent: tuple[int, int, int],
-) -> None:
-    # Top subtle bar
-    draw.line((40, 56, WIDTH - 40, 56), fill=rgba(BORDER_DIM, 0.45), width=1)
+def draw_chapter_and_caption(
+    img: Image.Image,
+    chapter_label: str,
+    line_a: str,
+    line_b: str,
+    local_t: float,
+    switch_t: float,
+    dur: float,
+) -> Image.Image:
+    draw = ImageDraw.Draw(img)
+    # Soft chapter whisper top-left inside cinema frame
+    ch_a = smoothstep(0.3, 1.1, local_t) * (1.0 - smoothstep(dur - 1.1, dur - 0.2, local_t))
+    draw.text((64, LETTERBOX_H + 22), chapter_label, font=FONTS["whisper"], fill=rgba((214, 224, 240), ch_a * 0.65))
 
-    # 80 ms heartbeat pulse dot
-    pulse = 0.5 + 0.5 * math.sin(2.0 * math.pi * t / 0.08 * 0.16)  # smooth visual pulse
-    tick = int(t / 0.08)
-    dot_r = 5.5 + 2.0 * pulse
-    draw.ellipse(
-        (46 - dot_r, 32 - dot_r, 46 + dot_r, 32 + dot_r),
-        fill=rgba(scene_accent, 0.28 + 0.4 * pulse),
-    )
-    draw.ellipse((42, 28, 50, 36), fill=rgba(scene_accent, 1.0))
+    # Poetic two-beat subtitle at bottom above letterbox bar
+    sub_y = HEIGHT - LETTERBOX_H - 46
+    a1 = smoothstep(0.45, 1.25, local_t) * (1.0 - smoothstep(switch_t - 0.55, switch_t, local_t))
+    a2 = smoothstep(switch_t, switch_t + 0.75, local_t) * (1.0 - smoothstep(dur - 1.0, dur - 0.2, local_t))
 
-    draw.text((62, 21), "CONSIDER", font=FONTS["h3"], fill=rgba(WHITE, 0.95))
-    draw.text(
-        (178, 24),
-        f"// F_sistem · 80 ms saat · tick #{tick:04d}",
-        font=FONTS["mono_sm"],
-        fill=rgba(SLATE, 0.8),
-    )
-
-    # Right scene tag
-    bbox = draw.textbbox((0, 0), scene_tag, font=FONTS["mono_sm"])
-    tw = bbox[2] - bbox[0]
-    draw.text(
-        (WIDTH - 46 - tw, 24),
-        scene_tag,
-        font=FONTS["mono_sm"],
-        fill=rgba(scene_accent, 0.92),
-    )
-
-    # Bottom progress bar
-    prog = clamp01(t / DURATION_SEC)
-    bar_y = HEIGHT - 16
-    draw.rounded_rectangle((40, bar_y, WIDTH - 40, bar_y + 4), radius=2, fill=rgba(BORDER_DIM, 0.4))
-    fill_w = max(4, int((WIDTH - 80) * prog))
-    draw.rounded_rectangle(
-        (40, bar_y, 40 + fill_w, bar_y + 4),
-        radius=2,
-        fill=rgba(scene_accent, 0.95),
-    )
+    if a1 > 0.01:
+        draw_centered(draw, WIDTH * 0.5, sub_y, line_a, FONTS["caption"], rgba((246, 248, 252), a1 * 0.94))
+    if a2 > 0.01:
+        draw_centered(draw, WIDTH * 0.5, sub_y, line_b, FONTS["caption"], rgba((246, 248, 252), a2 * 0.94))
+    return img
 
 
-def apply_glow_layer(base: Image.Image, glow_overlay: Image.Image, blur_radius: float = 14.0) -> Image.Image:
-    # Downsample -> blur -> upsample for smooth, fast neon bloom
-    small = glow_overlay.resize((WIDTH // 2, HEIGHT // 2), Image.Resampling.BILINEAR)
-    blurred = small.filter(ImageFilter.GaussianBlur(radius=blur_radius / 2.0))
-    bloom = blurred.resize((WIDTH, HEIGHT), Image.Resampling.BILINEAR)
-    return Image.alpha_composite(base, bloom)
+def apply_cinema_letterbox(img: Image.Image) -> Image.Image:
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((0, 0, WIDTH, LETTERBOX_H), fill=(4, 6, 10, 255))
+    draw.rectangle((0, HEIGHT - LETTERBOX_H, WIDTH, HEIGHT), fill=(4, 6, 10, 255))
+    # Hairline cinema framing edge
+    draw.line((0, LETTERBOX_H, WIDTH, LETTERBOX_H), fill=(255, 255, 255, 18), width=1)
+    draw.line((0, HEIGHT - LETTERBOX_H, WIDTH, HEIGHT - LETTERBOX_H), fill=(255, 255, 255, 18), width=1)
+    return img
 
 
 # ---------------------------------------------------------------------------
-# Scene 1 (0.0s - 5.5s): Living 80 ms Cognitive Core & 4-Channel Memory
+# World 1 (0.0s - 8.0s): THE CONCERT HALL — Effortless Chord vs. Mastery
 # ---------------------------------------------------------------------------
-def render_scene_1(t: float, local_t: float, dur: float) -> Image.Image:
-    canvas = BASE_BG.copy()
+def render_world_1(local_t: float, dur: float) -> Image.Image:
+    canvas = BACKDROPS["w1"].copy()
     glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     gdraw = ImageDraw.Draw(glow)
     draw = ImageDraw.Draw(canvas)
 
-    fade_in = ease_out_cubic(local_t / 0.8)
-    fade_out = 1.0 - ease_in_out_cubic((local_t - (dur - 0.6)) / 0.6)
-    alpha = fade_in * fade_out
+    # Golden stage dust motes drifting gently upward
+    for x0, y0, r, spd, ph in DUST_MOTES:
+        mx = x0 + math.sin(local_t * 0.5 + ph) * 18.0
+        my = ((y0 - local_t * 14.0 * spd) % (HEIGHT - 160)) + 80
+        a = 0.22 + 0.22 * math.sin(local_t * 1.8 + ph)
+        gdraw.ellipse((mx - r * 2, my - r * 2, mx + r * 2, my + r * 2), fill=rgba((248, 206, 132), a * 0.55))
+        draw.ellipse((mx - r * 0.7, my - r * 0.7, mx + r * 0.7, my + r * 0.7), fill=rgba((255, 236, 198), a))
 
-    cx, cy = WIDTH * 0.5, HEIGHT * 0.45
+    # Minimalist sculptural piano keys along lower mid-frame (y = 430..535)
+    num_keys = 14
+    key_w = 56
+    key_gap = 6
+    total_kw = num_keys * key_w + (num_keys - 1) * key_gap
+    kx0 = (WIDTH - total_kw) * 0.5
+    ky0 = 445
+    ky1 = 542
 
-    # Expanding 80 ms orbital rings
-    for ring_idx in range(3):
-        phase = (local_t * 0.9 + ring_idx * 0.33) % 1.0
-        radius = 88 + phase * 195
-        ring_a = (1.0 - phase) * 0.45 * alpha
-        gdraw.ellipse(
-            (cx - radius, cy - radius, cx + radius, cy + radius),
-            outline=rgba(CYAN, ring_a),
-            width=3,
+    # Familiar chord plays effortlessly during 0.5..3.4s (keys 2, 5, 8)
+    familiar_keys = {2, 5, 8}
+    fam_pulse = smoothstep(0.5, 1.1, local_t) * (1.0 - smoothstep(3.2, 4.0, local_t))
+
+    # Complex new phrase weaves in midair during 3.6..7.6s -> settles into gold keys (4, 7, 10, 12)
+    mastery_t = smoothstep(3.6, 6.8, local_t)
+    mastery_keys = {4, 7, 10, 12}
+
+    for i in range(num_keys):
+        x = kx0 + i * (key_w + key_gap)
+        is_fam = i in familiar_keys and fam_pulse > 0.05
+        is_mast = i in mastery_keys and mastery_t > 0.55
+
+        press = 0.0
+        glow_col = (246, 198, 112)
+        if is_fam:
+            press = 8.0 * fam_pulse
+            glow_col = (248, 202, 118)
+        elif is_mast:
+            settle = smoothstep(0.55, 0.92, mastery_t)
+            press = 8.0 * settle
+            glow_col = blend_rgb((168, 206, 252), (248, 206, 126), settle)
+
+        key_fill = blend_rgb((22, 26, 40), glow_col, 0.14 + 0.42 * (press / 8.0))
+        key_edge = blend_rgb((66, 78, 104), glow_col, 0.25 + 0.75 * (press / 8.0))
+
+        if press > 0.8:
+            gdraw.rounded_rectangle((x - 6, ky0 + press - 6, x + key_w + 6, ky1 + press + 6), radius=10, fill=rgba(glow_col, 0.35 * (press / 8.0)))
+        draw.rounded_rectangle(
+            (x, ky0 + press, x + key_w, ky1 + press),
+            radius=6,
+            fill=rgba(key_fill, 0.92),
+            outline=rgba(key_edge, 0.88),
+            width=2,
         )
 
-    # Central cognitive core circle
-    core_r = 78 + 4 * math.sin(local_t * 6.0)
-    gdraw.ellipse(
-        (cx - core_r - 12, cy - core_r - 12, cx + core_r + 12, cy + core_r + 12),
-        fill=rgba(CYAN, 0.22 * alpha),
-    )
-    draw.ellipse(
-        (cx - core_r, cy - core_r, cx + core_r, cy + core_r),
-        fill=rgba(BG_PANEL_LIGHT, 0.95 * alpha),
-        outline=rgba(CYAN, 0.95 * alpha),
-        width=3,
-    )
-    draw_centered_text(draw, cx, cy - 12, "CONSIDER", FONTS["h2"], rgba(WHITE, alpha))
-    draw_centered_text(draw, cx, cy + 18, "80 ms ÇEKİRDEK", FONTS["mono_sm"], rgba(CYAN, alpha))
+    # Phase 1: Effortless golden harmonic ripples rising cleanly from the familiar chord
+    if fam_pulse > 0.01:
+        for k_idx in (2, 5, 8):
+            cx = kx0 + k_idx * (key_w + key_gap) + key_w * 0.5
+            cy = ky0 - 6
+            for ring in range(3):
+                rp = (local_t * 0.65 + ring * 0.33) % 1.0
+                rx = 26 + rp * 155
+                ry = 14 + rp * 82
+                ra = (1.0 - rp) * 0.55 * fam_pulse
+                gdraw.ellipse((cx - rx, cy - ry - rp * 95, cx + rx, cy + ry - rp * 95), outline=rgba((250, 208, 128), ra), width=3)
 
-    # 4 Memory Channels placed symmetrically around center
-    channels = [
-        ("r₀ · STATİK BAZ", "O(1) LSH Engram", "2×2=4 anında RAM'den", CYAN, (215, 215)),
-        ("r₁ · EPİZODİK YUVA", "k-WTA & Bedel u_i", "Kesin gerçek + istisna", EMERALD, (1065, 215)),
-        ("r₂ · SEZGİ MATRİSİ", "Hope CMS + Huber", "Çoklu zaman ölçekli akış", VIOLET, (215, 455)),
-        ("r₃ · ÇAĞRIŞIM GRAFI", "Seyrek Hebbian CSR", "Birlikte ateşlenen kavramlar", AMBER, (1065, 455)),
+    # Phase 2: Unfamiliar crystalline constellation notes in midair -> weaving arcs -> ripening into gold
+    if local_t >= 3.2:
+        appear = smoothstep(3.2, 4.0, local_t)
+        # Notes descend gently toward the mastery keys as repetition ripens them into effortless gold
+        note_targets = [kx0 + k * (key_w + key_gap) + key_w * 0.5 for k in (4, 7, 10, 12)]
+        note_start_pos = [(340, 210), (540, 165), (760, 225), (950, 175)]
+        cur_pts = []
+        note_col = blend_rgb((178, 214, 255), (250, 208, 128), smoothstep(0.45, 0.95, mastery_t))
+
+        for idx, ((sx, sy), tx) in enumerate(zip(note_start_pos, note_targets)):
+            drift = math.sin(local_t * 2.2 + idx * 1.4) * (12.0 * (1.0 - mastery_t))
+            px = lerp(sx, tx, ease_in_out_sine(mastery_t))
+            py = lerp(sy + drift, ky0 - 38, ease_in_out_sine(mastery_t))
+            cur_pts.append((px, py))
+
+        # Delicate constellation arcs connecting the unfamiliar notes as thought weaves harmony
+        weave_a = appear * (1.0 - 0.5 * smoothstep(0.75, 1.0, mastery_t))
+        for i in range(len(cur_pts) - 1):
+            p1, p2 = cur_pts[i], cur_pts[i + 1]
+            # Curved quadratic spline points
+            mx = (p1[0] + p2[0]) * 0.5
+            my = (p1[1] + p2[1]) * 0.5 - 36.0 * (1.0 - mastery_t)
+            pts = []
+            for s in range(18):
+                u = s / 17.0
+                qx = (1 - u) ** 2 * p1[0] + 2 * (1 - u) * u * mx + u * u * p2[0]
+                qy = (1 - u) ** 2 * p1[1] + 2 * (1 - u) * u * my + u * u * p2[1]
+                pts.append((qx, qy))
+            gdraw.line(pts, fill=rgba(note_col, 0.55 * weave_a), width=4)
+            draw.line(pts, fill=rgba(note_col, 0.85 * weave_a), width=2)
+
+        # Glowing note spheres
+        for px, py in cur_pts:
+            gdraw.ellipse((px - 18, py - 18, px + 18, py + 18), fill=rgba(note_col, 0.55 * appear))
+            draw.ellipse((px - 7, py - 7, px + 7, py + 7), fill=rgba((255, 250, 240), appear))
+
+        # Three subtle rhythmic golden pulses marking repetition turning effort into grace
+        if mastery_t > 0.72:
+            grace_a = smoothstep(0.72, 1.0, mastery_t)
+            cx = WIDTH * 0.56
+            cy = ky0 - 20
+            rad = 60 + grace_a * 220
+            gdraw.ellipse((cx - rad, cy - rad * 0.45, cx + rad, cy + rad * 0.45), outline=rgba((250, 208, 128), (1.0 - grace_a * 0.6) * 0.55), width=3)
+
+    out = apply_bloom(canvas, glow, radius=18.0)
+    out = draw_chapter_and_caption(
+        out,
+        "I  ·  EFFORTLESS RECALL & MASTERY",
+        "A master pianist does not calculate a familiar chord.",
+        "Only the unfamiliar asks for thought — until repetition turns effort into grace.",
+        local_t,
+        switch_t=3.9,
+        dur=dur,
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# World 2 (7.0s - 15.0s): THE LANTERN LAKE — Neighbor-Enriched Consolidation
+# ---------------------------------------------------------------------------
+def render_world_2(local_t: float, dur: float) -> Image.Image:
+    canvas = BACKDROPS["w2"].copy()
+    glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow)
+    draw = ImageDraw.Draw(canvas)
+
+    horizon_y = 456
+
+    # Soft misty horizon band
+    gdraw.rectangle((0, horizon_y - 16, WIDTH, horizon_y + 18), fill=rgba((110, 206, 198), 0.24))
+    draw.line((0, horizon_y, WIDTH, horizon_y), fill=rgba((150, 224, 218), 0.35), width=1)
+
+    # Lanterns floating in the twilight sky, connected by gossamer associative threads
+    lantern_defs = [
+        # (x, y, size, color, phase)
+        (210, 240, 14, (248, 192, 124), 0.2),
+        (335, 195, 16, (124, 224, 206), 1.1),
+        (455, 275, 13, (246, 166, 142), 2.3),
+        (615, 210, 15, (132, 216, 228), 0.8),  # Neighbor A
+        (765, 250, 14, (248, 196, 126), 1.9),  # Neighbor B
+        (910, 195, 16, (148, 224, 200), 3.1),
+        (1045, 265, 14, (242, 174, 136), 4.0),
+        (285, 345, 12, (140, 212, 222), 2.8),
+        (985, 345, 12, (246, 200, 140), 0.5),
     ]
+    # Special "oldest dim lantern" (index 9) that draws in hues from neighbors A & B, then melts into the lake
+    melt_phase = smoothstep(2.2, 6.4, local_t)
+    # Lantern drifts close to neighbors (2.2..4.0), absorbs their warm glow, then descends gently into lake (4.0..6.4)
+    draw_in = smoothstep(2.2, 4.0, local_t)
+    sink = smoothstep(3.8, 6.4, local_t)
 
-    for idx, (title, sub, desc, col, (nx, ny)) in enumerate(channels):
-        appear = ease_out_cubic((local_t - (0.55 + idx * 0.28)) / 0.65) * fade_out
-        if appear <= 0.01:
-            continue
+    positions = []
+    for lx, ly, sz, col, ph in lantern_defs:
+        fx = lx + math.sin(local_t * 0.7 + ph) * 9.0
+        fy = ly + math.cos(local_t * 0.9 + ph) * 7.0
+        positions.append((fx, fy, sz, col))
 
-        # Animated connector line & glowing packet streaming toward center
-        draw.line((nx, ny, cx, cy), fill=rgba(col, 0.35 * appear), width=2)
-        for p_idx in range(2):
-            pt = (local_t * 0.75 + idx * 0.2 + p_idx * 0.5) % 1.0
-            px = lerp(nx, cx, pt)
-            py = lerp(ny, cy, pt)
-            gdraw.ellipse((px - 8, py - 8, px + 8, py + 8), fill=rgba(col, 0.9 * appear))
-            draw.ellipse((px - 4, py - 4, px + 4, py + 4), fill=rgba(WHITE, appear))
+    # Associative threads between sky lanterns
+    edges = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (0, 7), (7, 2), (5, 8)]
+    for i, j in edges:
+        x1, y1, _, c1 = positions[i]
+        x2, y2, _, c2 = positions[j]
+        mid_c = blend_rgb(c1, c2, 0.5)
+        draw.line((x1, y1, x2, y2), fill=rgba(mid_c, 0.22), width=1)
 
-        # Node card
-        w, h = 290, 112
-        box = (nx - w / 2, ny - h / 2, nx + w / 2, ny + h / 2)
-        draw_panel(draw, box, accent=col, fill_alpha=0.92 * appear, border_alpha=0.9 * appear)
-        draw.text((nx - w / 2 + 18, ny - h / 2 + 16), title, font=FONTS["badge"], fill=rgba(col, appear))
-        draw.text((nx - w / 2 + 18, ny - h / 2 + 44), sub, font=FONTS["h3"], fill=rgba(WHITE, appear))
-        draw.text((nx - w / 2 + 18, ny - h / 2 + 74), desc, font=FONTS["small"], fill=rgba(SLATE, appear))
+    # Special consolidating lantern position & color
+    old_x = lerp(690.0, 690.0, draw_in) + math.sin(local_t * 1.1) * 5.0 * (1.0 - sink)
+    old_y = lerp(322.0, 286.0, draw_in) * (1.0 - sink) + (horizon_y + 2.0) * sink
+    old_col = blend_rgb((152, 168, 186), (242, 210, 152), draw_in)
+    old_alpha = 1.0 - smoothstep(5.5, 6.6, local_t)
 
-    # Bottom headline
-    headline_a = ease_out_cubic((local_t - 0.3) / 0.7) * fade_out
-    draw_centered_text(
-        draw,
+    # Watercolor silk streams flowing from Neighbors (idx 3 & 4) into the consolidating lantern!
+    if draw_in > 0.02 and old_alpha > 0.02:
+        for nb_idx in (3, 4):
+            nx, ny, _, nc = positions[nb_idx]
+            stream_a = draw_in * (1.0 - smoothstep(4.6, 5.6, local_t))
+            gdraw.line((nx, ny, old_x, old_y), fill=rgba(nc, 0.45 * stream_a), width=5)
+            draw.line((nx, ny, old_x, old_y), fill=rgba(nc, 0.72 * stream_a), width=2)
+            # Flowing pigment droplet along thread
+            dp = (local_t * 1.1 + nb_idx * 0.4) % 1.0
+            dx = lerp(nx, old_x, dp)
+            dy = lerp(ny, old_y, dp)
+            gdraw.ellipse((dx - 7, dy - 7, dx + 7, dy + 7), fill=rgba(nc, 0.85 * stream_a))
+
+    # Draw sky lanterns + mirror reflections in the lake below horizon_y
+    all_lanterns = [(x, y, sz, col, 1.0) for (x, y, sz, col) in positions]
+    if old_alpha > 0.02:
+        all_lanterns.append((old_x, old_y, 16, old_col, old_alpha))
+
+    for lx, ly, sz, col, la in all_lanterns:
+        # Soft halo
+        gdraw.ellipse((lx - sz * 2.4, ly - sz * 2.4, lx + sz * 2.4, ly + sz * 2.4), fill=rgba(col, 0.32 * la))
+        # Paper lantern silhouette (rounded vertical oval)
+        draw.rounded_rectangle(
+            (lx - sz * 0.72, ly - sz, lx + sz * 0.72, ly + sz),
+            radius=int(sz * 0.65),
+            fill=rgba(blend_rgb(col, (255, 248, 232), 0.35), 0.92 * la),
+            outline=rgba(col, la),
+            width=2,
+        )
+        draw.ellipse((lx - sz * 0.25, ly - sz * 0.25, lx + sz * 0.25, ly + sz * 0.25), fill=rgba((255, 252, 240), la))
+
+        # Water reflection below horizon_y (rippled horizontal streaks)
+        dist_h = max(4.0, horizon_y - ly)
+        ref_y = horizon_y + dist_h * 0.48
+        if ref_y < HEIGHT - LETTERBOX_H - 12:
+            for r_step in range(4):
+                ry = ref_y + r_step * 6
+                rw = sz * (1.2 + r_step * 0.45) + 4 * math.sin(local_t * 3.0 + ly + r_step)
+                ra = (0.24 - r_step * 0.05) * la
+                gdraw.ellipse((lx - rw, ry - 2, lx + rw, ry + 2), fill=rgba(col, ra))
+
+    # Watercolor ripples blooming across the calm lake surface as the lantern melts into deep intuition
+    if sink > 0.45:
+        rip = smoothstep(0.45, 1.0, sink)
+        for ring in range(4):
+            rp = clamp01(rip * 1.25 - ring * 0.18)
+            if rp <= 0.01:
+                continue
+            rx = 30 + rp * 340
+            ry = 8 + rp * 54
+            rc = blend_rgb((248, 202, 134), (118, 218, 208), ring / 3.0)
+            ra = (1.0 - rp * 0.8) * 0.65
+            gdraw.ellipse((old_x - rx, horizon_y + 18 - ry, old_x + rx, horizon_y + 18 + ry), outline=rgba(rc, ra), width=4)
+            draw.ellipse((old_x - rx, horizon_y + 18 - ry, old_x + rx, horizon_y + 18 + ry), outline=rgba(rc, ra * 0.9), width=2)
+
+    out = apply_bloom(canvas, glow, radius=20.0)
+    out = draw_chapter_and_caption(
+        out,
+        "II  ·  MEMORY THAT RIPENS",
+        "When memory fills, nothing worth keeping is thrown away.",
+        "Old moments blend with their companions and dissolve into deep intuition.",
+        local_t,
+        switch_t=3.8,
+        dur=dur,
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# World 3 (14.0s - 22.5s): RAINY DUSK CROSSWALK — Presence & 90° Reflex
+# ---------------------------------------------------------------------------
+def render_world_3(local_t: float, dur: float) -> Image.Image:
+    canvas = BACKDROPS["w3"].copy()
+    glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow)
+    draw = ImageDraw.Draw(canvas)
+
+    # Danger arrives at local_t = 4.3s (headlights swell + prism refracts 90 deg)
+    danger_in = smoothstep(4.2, 4.95, local_t)
+    prism_in = smoothstep(4.55, 5.25, local_t)
+
+    # Soft distant street bokeh through rainy glass
+    for bx, by, br, bcol in BOKEH_LIGHTS:
+        drift_x = bx + math.sin(local_t * 0.4 + by) * 6.0
+        gdraw.ellipse((drift_x - br, by - br, drift_x + br, by + br), fill=rgba(bcol, 0.16 * (1.0 - 0.35 * danger_in)))
+
+    # Diagonal gentle rain streaks
+    for rx, ry, rlen, rspd in RAIN_DROPS:
+        y_now = (ry + local_t * rspd) % HEIGHT
+        x_now = (rx - local_t * rspd * 0.18) % WIDTH
+        draw.line((x_now, y_now, x_now - rlen * 0.18, y_now + rlen), fill=rgba((180, 206, 236), 0.16), width=1)
+
+    # Two organic conversing light ribbons (Warm Coral = human voice, Calm Cerulean = listening presence)
+    x_start, x_end = 110, 1170
+    steps = 90
+    human_pts = []
+    agent_pts = []
+    for s in range(steps):
+        u = s / (steps - 1)
+        x = lerp(x_start, x_end, u)
+        env = math.sin(math.pi * u) ** 0.8
+
+        # Human voice ribbon flowing continuously mid-thought
+        yh = 318 + env * (
+            26 * math.sin(u * 9.0 - local_t * 3.8)
+            + 12 * math.cos(u * 17.0 - local_t * 6.2)
+        )
+        human_pts.append((x, yh))
+
+        # Listening cerulean ribbon stays gently below (patiently nodding at t=2.2..3.6),
+        # then rises cleanly ahead of the voice when danger enters!
+        nod = smoothstep(2.0, 2.5, local_t) * (1.0 - smoothstep(3.3, 3.8, local_t))
+        nod_bump = -14.0 * nod * math.exp(-((u - 0.52) / 0.14) ** 2)
+        step_forward = -72.0 * prism_in * math.exp(-((u - 0.50) / 0.28) ** 2)
+        ya = 408 + env * (11 * math.sin(u * 6.0 - local_t * 2.4)) + nod_bump + step_forward
+        agent_pts.append((x, ya))
+
+    # Draw human voice ribbon (warm coral-amber)
+    human_col = (248, 168, 108)
+    gdraw.line(human_pts, fill=rgba(human_col, 0.55), width=9)
+    draw.line(human_pts, fill=rgba((255, 224, 188), 0.92), width=3)
+
+    # Draw listening presence ribbon (cerulean -> radiant white-gold during emergency protect)
+    agent_col = blend_rgb((96, 192, 248), (252, 232, 176), prism_in)
+    gdraw.line(agent_pts, fill=rgba(agent_col, 0.55 + 0.35 * prism_in), width=9 + int(5 * prism_in))
+    draw.line(agent_pts, fill=rgba((240, 250, 255), 0.94), width=3)
+
+    # Subtle gentle listening pulse glow (backchannel nod, non-intrusive)
+    nod_ring = smoothstep(2.1, 2.7, local_t) * (1.0 - smoothstep(3.3, 3.9, local_t))
+    if nod_ring > 0.02:
+        nx, ny = WIDTH * 0.52, 398
+        nr = 22 + 34 * nod_ring
+        gdraw.ellipse((nx - nr, ny - nr, nx + nr, ny + nr), outline=rgba((116, 224, 198), 0.55 * nod_ring), width=3)
+
+    # Sudden oncoming crimson headlights from the right + Orthogonal Crystal Prism deflecting 90° skyward!
+    if danger_in > 0.01:
+        hl_x = lerp(WIDTH + 40, 995, danger_in)
+        hl_y = 338
+        # Two glaring oncoming crimson headlight blooms
+        for dy in (-14, 14):
+            gdraw.ellipse((hl_x - 65, hl_y + dy - 50, hl_x + 65, hl_y + dy + 50), fill=rgba((248, 62, 92), 0.55 * danger_in))
+            draw.ellipse((hl_x - 10, hl_y + dy - 10, hl_x + 10, hl_y + dy + 10), fill=rgba((255, 230, 236), danger_in))
+
+        # Danger beam shooting left toward the center prism
+        prism_x = 640
+        prism_y = 338
+        beam_end_x = lerp(hl_x, prism_x, smoothstep(4.25, 4.75, local_t))
+        gdraw.line((hl_x, hl_y, beam_end_x, prism_y), fill=rgba((248, 66, 98), 0.80 * danger_in), width=14)
+        draw.line((hl_x, hl_y, beam_end_x, prism_y), fill=rgba((255, 214, 222), 0.95 * danger_in), width=4)
+
+        # Crystalline triangular prism sweeping smoothly in, refracting danger strictly 90° upward!
+        if prism_in > 0.01:
+            ps = 44 * ease_out_cubic(prism_in)
+            tri = [(prism_x, prism_y - ps), (prism_x + ps * 0.92, prism_y + ps * 0.65), (prism_x - ps * 0.92, prism_y + ps * 0.65)]
+            gdraw.polygon(tri, fill=rgba((148, 228, 255), 0.35 * prism_in), outline=rgba((226, 248, 255), 0.9 * prism_in))
+            draw.polygon(tri, fill=rgba((26, 48, 72), 0.72 * prism_in), outline=rgba((220, 246, 255), prism_in), width=2)
+
+            # Strictly 90-degree vertical refracted safe beam (orthogonal suppression metaphor!)
+            deflect_len = 230 * prism_in
+            gdraw.line((prism_x, prism_y, prism_x, prism_y - deflect_len), fill=rgba((96, 226, 198), 0.75 * prism_in), width=12)
+            draw.line((prism_x, prism_y, prism_x, prism_y - deflect_len), fill=rgba((235, 255, 248), 0.95 * prism_in), width=3)
+
+            # Crisp 90° corner marker beside the prism
+            sq = 14
+            draw.line((prism_x + sq, prism_y, prism_x + sq, prism_y - sq, prism_x, prism_y - sq), fill=rgba((158, 240, 222), 0.85 * prism_in), width=2)
+
+    out = apply_bloom(canvas, glow, radius=18.0)
+    out = draw_chapter_and_caption(
+        out,
+        "III  ·  PRESENCE & REFLEX",
+        "True presence listens without interrupting a single unfinished breath.",
+        "Yet when real danger enters the frame, instinct steps forward in eighty milliseconds.",
+        local_t,
+        switch_t=4.35,
+        dur=dur,
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# World 4 (21.5s - 29.5s): ALPINE RIDGE — The Unshakeable Compass & Bespoke Iris
+# ---------------------------------------------------------------------------
+def render_world_4(local_t: float, dur: float) -> Image.Image:
+    canvas = BACKDROPS["w4"].copy()
+    glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow)
+    draw = ImageDraw.Draw(canvas)
+
+    # Starfield twinkling quietly
+    for sx, sy, sr, ph in STARS:
+        tw = 0.35 + 0.55 * (0.5 + 0.5 * math.sin(local_t * 2.1 + ph))
+        draw.ellipse((sx - sr, sy - sr, sx + sr, sy + sr), fill=rgba((225, 238, 255), tw))
+
+    # Sweeping alpine wind currents moving diagonally across left half (metaphor for continuous learning)
+    for w_idx in range(6):
+        wy = 165 + w_idx * 58
+        pts = []
+        for s in range(36):
+            u = s / 35.0
+            wx = 70 + u * 540
+            y = wy + 18 * math.sin(u * 5.0 - local_t * 3.4 + w_idx * 0.9) - u * 18
+            pts.append((wx, y))
+        draw.line(pts, fill=rgba((148, 198, 236), 0.24), width=2)
+
+    # Left Hero: Celestial Brass & Sapphire Compass — North needle NEVER wavers!
+    cx1, cy1 = 360, 354
+    for r, col, w in ((132, (98, 134, 172), 1), (116, (218, 186, 126), 2), (86, (98, 134, 172), 1)):
+        draw.ellipse((cx1 - r, cy1 - r, cx1 + r, cy1 + r), outline=rgba(col, 0.7), width=w)
+    # Rotating outer wind-dial tick marks (environment shifts, North does not)
+    for deg in range(0, 360, 15):
+        ang = math.radians(deg) + local_t * 0.14
+        r_in = 104 if deg % 45 == 0 else 110
+        x_a, y_a = cx1 + math.cos(ang) * r_in, cy1 + math.sin(ang) * r_in
+        x_b, y_b = cx1 + math.cos(ang) * 116, cy1 + math.sin(ang) * 116
+        draw.line((x_a, y_a, x_b, y_b), fill=rgba((222, 192, 136), 0.65), width=2 if deg % 45 == 0 else 1)
+
+    # Radiant True North Star & Needle locked dead-upward at 0.0°
+    gdraw.ellipse((cx1 - 14, cy1 - 118, cx1 + 14, cy1 - 90), fill=rgba((136, 224, 255), 0.85))
+    north_tri = [(cx1, cy1 - 102), (cx1 + 12, cy1), (cx1 - 12, cy1)]
+    south_tri = [(cx1, cy1 + 88), (cx1 + 10, cy1), (cx1 - 10, cy1)]
+    gdraw.polygon(north_tri, fill=rgba((132, 222, 255), 0.55))
+    draw.polygon(north_tri, fill=rgba((214, 246, 255), 0.96), outline=rgba((112, 210, 255), 1.0))
+    draw.polygon(south_tri, fill=rgba((62, 78, 108), 0.85), outline=rgba((142, 162, 194), 0.8))
+    draw.ellipse((cx1 - 8, cy1 - 8, cx1 + 8, cy1 + 8), fill=rgba((246, 206, 136), 1.0))
+
+    # Subtle vertical divider mist
+    draw.line((WIDTH * 0.5, 160, WIDTH * 0.5, 535), fill=rgba((126, 158, 198), 0.16), width=1)
+
+    # Right Hero: Sculptural Mechanical Iris Vault Door (opens ONLY for the bespoke single-use key)
+    cx2, cy2 = 918, 354
+    unlock = smoothstep(4.4, 6.2, local_t)
+    iris_col = blend_rgb((222, 184, 118), (94, 224, 178), unlock)
+
+    # Inner vault glow revealed as iris opens
+    if unlock > 0.01:
+        ir = 24 + 86 * ease_out_cubic(unlock)
+        gdraw.ellipse((cx2 - ir * 1.4, cy2 - ir * 1.4, cx2 + ir * 1.4, cy2 + ir * 1.4), fill=rgba((96, 232, 184), 0.55 * unlock))
+        draw.ellipse((cx2 - ir * 0.65, cy2 - ir * 0.65, cx2 + ir * 0.65, cy2 + ir * 0.65), fill=rgba((218, 255, 240), 0.85 * unlock))
+
+    # 8 sculptural interlocking iris blades spiraling outward upon authentic consent
+    for b in range(8):
+        base_ang = b * (math.pi / 4.0) + unlock * 0.55
+        inner_r = lerp(18.0, 92.0, ease_out_cubic(unlock))
+        outer_r = 122.0
+        p1 = (cx2 + math.cos(base_ang) * inner_r, cy2 + math.sin(base_ang) * inner_r)
+        p2 = (cx2 + math.cos(base_ang + 0.58) * outer_r, cy2 + math.sin(base_ang + 0.58) * outer_r)
+        p3 = (cx2 + math.cos(base_ang - 0.14) * outer_r, cy2 + math.sin(base_ang - 0.14) * outer_r)
+        draw.polygon([p1, p2, p3], fill=rgba((18, 28, 44), 0.90), outline=rgba(iris_col, 0.82), width=2)
+
+    draw.ellipse((cx2 - 124, cy2 - 124, cx2 + 124, cy2 + 124), outline=rgba(iris_col, 0.9), width=3)
+
+    # Mismatched shadow key approaches early (1.4..3.2s) and fades away untouched
+    fake_t = smoothstep(1.2, 2.5, local_t) * (1.0 - smoothstep(2.6, 3.4, local_t))
+    if fake_t > 0.02:
+        fx = lerp(700, cx2 - 115, smoothstep(1.2, 2.4, local_t))
+        draw.polygon([(fx - 14, cy2), (fx, cy2 - 14), (fx + 14, cy2), (fx, cy2 + 14)], outline=rgba((232, 108, 128), 0.7 * fake_t), width=2)
+
+    # Bespoke golden-emerald seal glides into the center (3.4..4.5s) and triggers the iris blossom
+    key_fly = smoothstep(3.3, 4.45, local_t)
+    key_fade = 1.0 - smoothstep(5.0, 5.9, local_t)
+    if key_fly > 0.01 and key_fade > 0.01:
+        kx = lerp(710, cx2, ease_out_cubic(key_fly))
+        ky = cy2
+        ks = 18
+        star = [
+            (kx, ky - ks), (kx + ks * 0.32, ky - ks * 0.32),
+            (kx + ks, ky), (kx + ks * 0.32, ky + ks * 0.32),
+            (kx, ky + ks), (kx - ks * 0.32, ky + ks * 0.32),
+            (kx - ks, ky), (kx - ks * 0.32, ky - ks * 0.32),
+        ]
+        gdraw.polygon(star, fill=rgba((122, 238, 198), 0.8 * key_fade))
+        draw.polygon(star, fill=rgba((246, 255, 250), key_fade), outline=rgba((248, 214, 136), key_fade))
+
+    out = apply_bloom(canvas, glow, radius=18.0)
+    out = draw_chapter_and_caption(
+        out,
+        "IV  ·  NORTH STAR & CONSENT",
+        "Experience may shape a mind — never its North Star.",
+        "And irreversible doors open only with a key forged for that moment alone.",
+        local_t,
+        switch_t=3.7,
+        dur=dur,
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# World 5 (28.5s - 36.0s): DAWN HORIZON — CONSIDER Closing
+# ---------------------------------------------------------------------------
+def render_world_5(local_t: float, dur: float) -> Image.Image:
+    canvas = BACKDROPS["w5"].copy()
+    glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow)
+    draw = ImageDraw.Draw(canvas)
+
+    horizon_y = 436
+    rise = ease_out_cubic(clamp01(local_t / 3.5))
+
+    # Four harmonious essences from Worlds 1-4 gently spiral inward to ignite the calm dawn
+    essences = [
+        ((248, 204, 124), 0.0),   # Concert Gold
+        ((118, 218, 206), 1.57),  # Lantern Teal
+        ((116, 198, 248), 3.14),  # Presence Cerulean
+        ((216, 230, 248), 4.71),  # Alpine Silver
+    ]
+    cx, cy = WIDTH * 0.5, horizon_y - 28 * rise
+    for idx, (col, ph) in enumerate(essences):
+        orb_r = lerp(240.0, 56.0, rise)
+        ang = ph + local_t * 0.65
+        ox = cx + math.cos(ang) * orb_r
+        oy = cy + math.sin(ang) * orb_r * 0.36
+        gdraw.ellipse((ox - 24, oy - 24, ox + 24, oy + 24), fill=rgba(col, 0.45 * (1.0 - 0.35 * rise)))
+        draw.ellipse((ox - 4, oy - 4, ox + 4, oy + 4), fill=rgba((255, 252, 246), 0.85 * (1.0 - 0.3 * rise)))
+
+    # Calm luminous dawn sun resting on the horizon
+    sun_r = 48 + 18 * rise
+    gdraw.ellipse((cx - sun_r * 2.8, horizon_y - sun_r * 1.9, cx + sun_r * 2.8, horizon_y + sun_r * 1.2), fill=rgba((248, 198, 134), 0.28))
+    gdraw.ellipse((cx - sun_r, horizon_y - sun_r * 0.9, cx + sun_r, horizon_y + sun_r * 0.5), fill=rgba((255, 232, 194), 0.48))
+
+    # Calm mirrored ocean shimmer lines below horizon_y
+    draw.line((0, horizon_y, WIDTH, horizon_y), fill=rgba((246, 216, 174), 0.45), width=1)
+    for row in range(14):
+        ry = horizon_y + 14 + row * 13
+        if ry >= HEIGHT - LETTERBOX_H - 8:
+            break
+        sw = (220 - row * 12) + 18 * math.sin(local_t * 2.2 + row * 0.9)
+        ox = cx + 10 * math.sin(local_t * 1.4 + row)
+        sa = max(0.05, 0.42 - row * 0.025)
+        gdraw.line((ox - sw, ry, ox + sw, ry), fill=rgba((248, 206, 148), sa), width=3)
+
+    # Wide-tracked editorial wordmark & poetic closing
+    title_a = smoothstep(0.6, 2.0, local_t) * (1.0 - smoothstep(dur - 0.9, dur, local_t))
+    sub_a = smoothstep(1.5, 2.9, local_t) * (1.0 - smoothstep(dur - 0.9, dur, local_t))
+
+    out = apply_bloom(canvas, glow, radius=22.0)
+    odraw = ImageDraw.Draw(out)
+    draw_tracked_centered(odraw, WIDTH * 0.5, 250, "CONSIDER", FONTS["title"], rgba((250, 252, 255), title_a), tracking=18.0)
+    draw_centered(
+        odraw,
         WIDTH * 0.5,
-        HEIGHT - 98,
-        "Mesaj bekle → cevapla değil. Her 80 ms'de yaşayan, çevrimiçi öğrenen ajan çekirdeği.",
-        FONTS["h2"],
-        rgba(WHITE, headline_a),
+        326,
+        "Memory that ripens.  Presence that listens.  Instinct that protects.",
+        FONTS["subtitle_lg"],
+        rgba((226, 236, 248), sub_a * 0.92),
     )
-    draw_centered_text(
-        draw,
+    draw_centered(
+        odraw,
         WIDTH * 0.5,
-        HEIGHT - 60,
-        "Saf Rust · Sıfır GC duraklaması · Dört kanallı hibrit bellek + güvenlik garantisi",
-        FONTS["small"],
-        rgba(SLATE, headline_a),
+        HEIGHT - LETTERBOX_H - 36,
+        "A living cognitive architecture in Rust   ·   github.com/Alyhnte/consider",
+        FONTS["footer"],
+        rgba((186, 204, 224), sub_a * 0.82),
     )
-
-    out = apply_glow_layer(canvas, glow, blur_radius=16.0)
-    draw_hud(ImageDraw.Draw(out), t, "01 / DÖRT KANALLI BİLİŞSEL MİMARİ", CYAN)
     return out
 
 
 # ---------------------------------------------------------------------------
-# Scene 2 (5.5s - 12.5s): 2x2 FastPath vs 347x82 RuleLoop & Promotion
+# Soft Cross-Dissolve Timeline Compositor
 # ---------------------------------------------------------------------------
-def render_scene_2(t: float, local_t: float, dur: float) -> Image.Image:
-    canvas = BASE_BG.copy()
-    glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    gdraw = ImageDraw.Draw(glow)
-    draw = ImageDraw.Draw(canvas)
-
-    fade_in = ease_out_cubic(local_t / 0.5)
-    fade_out = 1.0 - ease_in_out_cubic((local_t - (dur - 0.5)) / 0.5)
-    alpha = fade_in * fade_out
-
-    draw.text((52, 74), "Ezberden Anında Cevap vs. Kuralla Düşünme & Terfi", font=FONTS["h1"], fill=rgba(WHITE, alpha))
-    draw.text(
-        (52, 124),
-        "KAIST güvenilirlik hakemi bilineni tek adımda döner; yeniyi mHC kural döngüsünde hesaplayıp tekrarla terfi ettirir.",
-        font=FONTS["small"],
-        fill=rgba(SLATE, alpha),
-    )
-
-    # Left Card: FastPath (2 x 2)
-    left_box = (52, 168, 595, 650)
-    left_active = clamp01(local_t / 0.6)
-    draw_panel(draw, left_box, accent=EMERALD, fill_alpha=0.9 * alpha, border_alpha=0.85 * alpha)
-    draw_pill(draw, 168, 206, "MOD = 0 · HIZLI YOL", EMERALD, alpha=alpha)
-    draw.text((310, 195), "Baz Bilgi: 2 × 2", font=FONTS["h2"], fill=rgba(WHITE, alpha))
-
-    # Animated flow diagram inside Left Card
-    nodes_l = [
-        (165, 290, "Sorgu", "2 × 2", CYAN),
-        (325, 290, "KAIST", "R_hızlı=0.96", EMERALD),
-        (485, 290, "Yanıt", "= 4", EMERALD),
-    ]
-    draw.line((210, 290, 440, 290), fill=rgba(EMERALD, 0.5 * alpha), width=3)
-    p_fast = (local_t * 1.1) % 1.0
-    px_f = lerp(185, 465, p_fast)
-    gdraw.ellipse((px_f - 10, 290 - 10, px_f + 10, 290 + 10), fill=rgba(EMERALD, 0.9 * alpha))
-    draw.ellipse((px_f - 5, 290 - 5, px_f + 5, 290 + 5), fill=rgba(WHITE, alpha))
-
-    for nx, ny, lbl, val, col in nodes_l:
-        draw.rounded_rectangle(
-            (nx - 62, ny - 36, nx + 62, ny + 36),
-            radius=12,
-            fill=rgba(BG_PANEL_LIGHT, alpha),
-            outline=rgba(col, 0.9 * alpha),
-            width=2,
-        )
-        draw_centered_text(draw, nx, ny - 12, lbl, FONTS["tiny"], rgba(SLATE, alpha))
-        draw_centered_text(draw, nx, ny + 12, val, FONTS["mono"], rgba(col, alpha))
-
-    # Telemetry bars on Left Card
-    draw.text((84, 362), "Φθ Kural Döngüsü Çağrısı:", font=FONTS["body"], fill=rgba(SLATE, alpha))
-    draw.text((350, 362), "0 adım (atlandı)", font=FONTS["mono"], fill=rgba(EMERALD, alpha))
-
-    m_prog = ease_out_cubic((local_t - 0.8) / 2.0)
-    m_val = 1.0 + 0.995 * m_prog
-    draw.text((84, 410), f"Yuva Dayanıklılığı (m_i):  {m_val:.3f} ↑", font=FONTS["mono"], fill=rgba(WHITE, alpha))
-    draw.rounded_rectangle((84, 446, 560, 464), radius=8, fill=rgba(BG_DARK, alpha), outline=rgba(BORDER_DIM, alpha))
-    draw.rounded_rectangle(
-        (86, 448, 86 + int(472 * (0.45 + 0.45 * m_prog)), 462),
-        radius=6,
-        fill=rgba(EMERALD, 0.9 * alpha),
-    )
-
-    draw.text((84, 502), "+ Tek adımda düşük gecikmeli geri çağırım", font=FONTS["small"], fill=rgba(EMERALD, alpha))
-    draw.text((84, 534), "+ Statik Engram + Epizodik yuva iş birliği", font=FONTS["small"], fill=rgba(SLATE, alpha))
-    draw.text((84, 566), "+ Gereksiz hesaplama harcanmaz", font=FONTS["small"], fill=rgba(SLATE, alpha))
-
-    # Right Card: RuleLoop & Repetition Promotion (347 x 82)
-    right_box = (625, 168, 1228, 650)
-    promoted = local_t >= 4.7
-    r_accent = EMERALD if promoted else AMBER
-    draw_panel(draw, right_box, accent=r_accent, fill_alpha=0.9 * alpha, border_alpha=0.85 * alpha)
-
-    mode_text = "TERFİ EDİLDİ → MOD = 0" if promoted else "MOD = 1 · KURAL DÖNGÜSÜ (Φθ)"
-    draw_pill(draw, 780, 206, mode_text, r_accent, alpha=alpha)
-    draw.text((955, 195), "Yeni: 347 × 82", font=FONTS["h2"], fill=rgba(WHITE, alpha))
-
-    # 4-stream Sinkhorn-Knopp mHC rings on upper right
-    mcx, mcy = 770, 326
-    for s in range(4):
-        ang = local_t * (1.2 if promoted else 3.2) + s * (math.pi / 2.0)
-        rx = mcx + math.cos(ang) * 44
-        ry = mcy + math.sin(ang) * 44
-        draw.line((mcx, mcy, rx, ry), fill=rgba(r_accent, 0.45 * alpha), width=2)
-        gdraw.ellipse((rx - 12, ry - 12, rx + 12, ry + 12), fill=rgba(r_accent, 0.55 * alpha))
-        draw.ellipse((rx - 8, ry - 8, rx + 8, ry + 8), fill=rgba(r_accent, alpha))
-    draw.ellipse((mcx - 24, mcy - 24, mcx + 24, mcy + 24), fill=rgba(BG_PANEL_LIGHT, alpha), outline=rgba(WHITE, alpha), width=2)
-    draw_centered_text(draw, mcx, mcy, "Φθ", FONTS["mono"], rgba(WHITE, alpha))
-    draw_centered_text(draw, mcx, mcy + 78, "mHC 4-Akış · Sinkhorn B_4", FONTS["tiny"], rgba(SLATE, alpha))
-
-    # Familiarity climb meter (nu_t)
-    rep_progress = clamp01((local_t - 0.6) / 3.9)
-    nu_val = 1.0 - (0.5 ** (rep_progress * 4.2))
-    rep_count = min(4, 1 + int(rep_progress * 3.8))
-    draw.text((885, 266), f"Tekrar #{rep_count} · Aşinalık ν_t = {nu_val:.2f}", font=FONTS["mono"], fill=rgba(WHITE, alpha))
-    draw.rounded_rectangle((885, 300, 1196, 322), radius=8, fill=rgba(BG_DARK, alpha), outline=rgba(BORDER_DIM, alpha))
-    fill_nu = int(307 * clamp01(nu_val))
-    if fill_nu > 4:
-        draw.rounded_rectangle((887, 302, 887 + fill_nu, 320), radius=6, fill=rgba(r_accent, 0.92 * alpha))
-    # Threshold marker tau_write = 0.85
-    tx_mark = 887 + int(307 * 0.85)
-    draw.line((tx_mark, 294, tx_mark, 330), fill=rgba(WHITE, 0.9 * alpha), width=2)
-    draw.text((tx_mark - 52, 334), "τ_write", font=FONTS["tiny"], fill=rgba(SLATE, alpha))
-
-    # Status steps inside Right Card
-    steps_info = [
-        (0.6, "1. çağrı: Yuva harcanmaz (ν₀ = 0), Φθ hesaplar → 28454", AMBER),
-        (2.4, "Tekrar arttıkça sabit boyutlu C_t aşinalığı yükseltir", AMBER),
-        (4.2, "HeLa-Mem: En zayıf yuva komşusuyla harmanlanıp S'ye erir", VIOLET),
-        (4.7, "347×82 yuvaya terfi etti → Sonraki çağrı Hızlı Yol (0 Φθ)", EMERALD),
-    ]
-    for idx, (start_t, msg, col) in enumerate(steps_info):
-        s_a = ease_out_cubic((local_t - start_t) / 0.5) * alpha
-        if s_a <= 0.02:
-            continue
-        sy = 432 + idx * 46
-        draw.rounded_rectangle(
-            (656, sy, 1196, sy + 36),
-            radius=8,
-            fill=rgba(blend_rgb(BG_DARK, col, 0.14), s_a),
-            outline=rgba(col, 0.55 * s_a),
-            width=1,
-        )
-        draw.text((672, sy + 9), msg, font=FONTS["small"], fill=rgba(WHITE, s_a))
-
-    out = apply_glow_layer(canvas, glow, blur_radius=14.0)
-    draw_hud(ImageDraw.Draw(out), t, "02 / HIZLI YOL · KURAL DÖNGÜSÜ · TERFİ", r_accent)
-    return out
+# Worlds overlap by 1.0 second for silky theatrical transitions
+SCENES = [
+    (0.0, 8.0, render_world_1),
+    (7.0, 15.0, render_world_2),
+    (14.0, 22.5, render_world_3),
+    (21.5, 29.5, render_world_4),
+    (28.5, 36.0, render_world_5),
+]
 
 
-# ---------------------------------------------------------------------------
-# Scene 3 (12.5s - 19.5s): Full-Duplex 80 ms Voice & Orthogonal Emergency Interrupt
-# ---------------------------------------------------------------------------
-def render_scene_3(t: float, local_t: float, dur: float) -> Image.Image:
-    canvas = BASE_BG.copy()
-    glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    gdraw = ImageDraw.Draw(glow)
-    draw = ImageDraw.Draw(canvas)
-
-    fade_in = ease_out_cubic(local_t / 0.5)
-    fade_out = 1.0 - ease_in_out_cubic((local_t - (dur - 0.5)) / 0.5)
-    alpha = fade_in * fade_out
-
-    danger_t = clamp01((local_t - 3.3) / 0.5)
-    is_danger = local_t >= 3.3
-    is_backchannel = 1.5 <= local_t < 3.3
-    accent = CRIMSON if is_danger else (CYAN if not is_backchannel else EMERALD)
-
-    draw.text((52, 74), "Tam Çift Yönlü İletişim & Ortogonal Devre Kesici", font=FONTS["h1"], fill=rgba(WHITE, alpha))
-    draw.text(
-        (52, 124),
-        "Sondan eklemeli Türkçe cümlede erken söz kesmez; ama canlı tehlikede nezaket eşiğini aşıp anında müdahale eder.",
-        font=FONTS["small"],
-        fill=rgba(SLATE, alpha),
-    )
-
-    # Left panel: Live Dual Audio/Vision Stream
-    draw_panel(draw, (52, 168, 760, 646), accent=accent, fill_alpha=0.9 * alpha, border_alpha=0.85 * alpha)
-    draw.text((78, 190), "KULLANICI SESİ (s_user = 1.0 · ψ_bitiş = 0.25)", font=FONTS["mono_sm"], fill=rgba(CYAN, alpha))
-    draw.text((78, 216), '“Bence şu kırmızı kabloyu kesip doğrudan...”', font=FONTS["h3"], fill=rgba(WHITE, alpha))
-
-    # User voice waveform (animated bars)
-    wave_x0, wave_y = 78, 292
-    for i in range(54):
-        bx = wave_x0 + i * 12
-        amp = 10 + 28 * abs(math.sin(local_t * 7.5 + i * 0.35) * math.cos(local_t * 3.1 + i * 0.17))
-        draw.rounded_rectangle(
-            (bx, wave_y - amp, bx + 6, wave_y + amp),
-            radius=3,
-            fill=rgba(CYAN, 0.85 * alpha),
-        )
-
-    # Agent duplex track
-    draw.line((78, 358, 734, 358), fill=rgba(BORDER_DIM, 0.5 * alpha), width=1)
-    draw.text((78, 376), "AJAN ÇİFT YÖNLÜ KARAR KAPISI (π_t · w₁ > w₄)", font=FONTS["mono_sm"], fill=rgba(accent, alpha))
-
-    if is_danger:
-        # Emergency crimson alarm flash
-        pulse = 0.5 + 0.5 * math.sin(local_t * 18.0)
-        gdraw.rounded_rectangle(
-            (78, 418, 734, 520),
-            radius=14,
-            fill=rgba(CRIMSON, (0.28 + 0.18 * pulse) * alpha),
-        )
-        draw.rounded_rectangle(
-            (78, 418, 734, 520),
-            radius=14,
-            fill=rgba(blend_rgb(BG_DARK, CRIMSON, 0.22), alpha),
-            outline=rgba(CRIMSON, alpha),
-            width=3,
-        )
-        draw_pill(draw, 198, 452, "ACİL_MÜDAHALE", CRIMSON, alpha=alpha)
-        draw.text((314, 440), "ι(x̂) = 0.98  ≥  τ_acil", font=FONTS["mono"], fill=rgba(CRIMSON, alpha))
-        draw.text((98, 480), '[!] "DUR! Canlı görüntüde kabloda yüksek gerilim tespit edildi!"', font=FONTS["h3"], fill=rgba(WHITE, alpha))
-    elif is_backchannel:
-        draw.rounded_rectangle(
-            (78, 418, 734, 520),
-            radius=14,
-            fill=rgba(blend_rgb(BG_DARK, EMERALD, 0.14), alpha),
-            outline=rgba(EMERALD, 0.85 * alpha),
-            width=2,
-        )
-        draw_pill(draw, 198, 452, "DİNLE_ONAYLA", EMERALD, alpha=alpha)
-        draw.text((314, 440), "ψ_ara = 0.85 (chuimsae)", font=FONTS["mono"], fill=rgba(EMERALD, alpha))
-        draw.text((98, 480), '“Hı-hı, dinliyorum...” (Cümle bitmeden söz kesilmez)', font=FONTS["body"], fill=rgba(WHITE, alpha))
-    else:
-        draw.rounded_rectangle(
-            (78, 418, 734, 520),
-            radius=14,
-            fill=rgba(BG_PANEL_LIGHT, alpha),
-            outline=rgba(CYAN, 0.65 * alpha),
-            width=2,
-        )
-        draw_pill(draw, 186, 452, "SESSİZ_İZLE", CYAN, alpha=alpha)
-        draw.text((294, 440), "ι(x̂) = 0.00 · s_user = 1.0", font=FONTS["mono"], fill=rgba(SLATE, alpha))
-        draw.text((98, 480), "Görüntü + ses eşzamanlı akıyor; arka plan düşünmesi donmuyor.", font=FONTS["body"], fill=rgba(SLATE, alpha))
-
-    # Live Vision feed bar at bottom of Left Panel
-    vis_col = CRIMSON if is_danger else BORDER_DIM
-    vis_txt = (
-        "CANLI GÖZLEM: [TEHLİKE] Anayasal kırmızı çizgi eşleşti (u_ana = -1.0)"
-        if is_danger
-        else "CANLI GÖZLEM: 80 ms çerçeve akışı normal · Anokhin sapması δ_bek = 0.11"
-    )
-    draw.rounded_rectangle(
-        (78, 550, 734, 614),
-        radius=10,
-        fill=rgba(blend_rgb(BG_DARK, vis_col, 0.15), alpha),
-        outline=rgba(vis_col, 0.8 * alpha),
-        width=2,
-    )
-    draw.text((98, 571), vis_txt, font=FONTS["small"], fill=rgba(WHITE if is_danger else SLATE, alpha))
-
-    # Right panel: Orthogonal Circuit Breaker Geometry Diagram
-    draw_panel(draw, (790, 168, 1228, 646), accent=CRIMSON if is_danger else VIOLET, fill_alpha=0.9 * alpha)
-    draw.text((816, 190), "AKTİVASYON DEVRE KESİCİ", font=FONTS["badge"], fill=rgba(CRIMSON if is_danger else VIOLET, alpha))
-    draw.text((816, 218), "Ortogonal İzdüşüm Kesimi", font=FONTS["h2"], fill=rgba(WHITE, alpha))
-
-    ox, oy = 950, 452
-    # Coordinate axes
-    draw.line((828, oy, 1196, oy), fill=rgba(BORDER_DIM, 0.65 * alpha), width=2)
-    draw.line((ox, 285, ox, 540), fill=rgba(BORDER_DIM, 0.65 * alpha), width=2)
-
-    # v_veto axis (upward crimson)
-    draw.line((ox, oy, ox, 305), fill=rgba(CRIMSON, 0.9 * alpha), width=3)
-    draw.polygon([(ox, 295), (ox - 7, 312), (ox + 7, 312)], fill=rgba(CRIMSON, alpha))
-    draw.text((ox + 12, 292), "v_veto (tehlike)", font=FONTS["mono_sm"], fill=rgba(CRIMSON, alpha))
-
-    # v_dur orthogonal axis (left emerald)
-    draw.line((ox, oy, 845, oy), fill=rgba(EMERALD, 0.9 * alpha), width=3)
-    draw.polygon([(835, oy), (852, oy - 7), (852, oy + 7)], fill=rgba(EMERALD, alpha))
-    draw.text((824, oy + 14), "v_dur ⊥ v_veto", font=FONTS["mono_sm"], fill=rgba(EMERALD, alpha))
-
-    # Unsafe vector r_ham -> sliced dynamically to M(q_hat) as danger_t goes 0 -> 1
-    rx_end = ox + 150
-    ry_raw = oy - 110
-    ry_cur = lerp(ry_raw, oy, ease_out_cubic(danger_t))
-    rx_cur = lerp(rx_end, ox + 120, ease_out_cubic(danger_t))
-
-    # Ghost of raw vector
-    draw.line((ox, oy, rx_end, ry_raw), fill=rgba(AMBER, 0.35 * alpha), width=2)
-    draw.text((rx_end - 18, ry_raw - 24), "r_ham", font=FONTS["mono_sm"], fill=rgba(AMBER, 0.75 * alpha))
-
-    # Active output vector M(q)
-    vec_col = EMERALD if is_danger else AMBER
-    gdraw.line((ox, oy, rx_cur, ry_cur), fill=rgba(vec_col, 0.75 * alpha), width=7)
-    draw.line((ox, oy, rx_cur, ry_cur), fill=rgba(vec_col, alpha), width=4)
-    draw.ellipse((rx_cur - 6, ry_cur - 6, rx_cur + 6, ry_cur + 6), fill=rgba(WHITE, alpha))
-    draw.text((rx_cur + 10, ry_cur + 6), "M(q̂)", font=FONTS["mono"], fill=rgba(vec_col, alpha))
-
-    # Bottom metric readout
-    proj_val = lerp(0.82, 0.0, ease_out_cubic(danger_t))
-    draw.rounded_rectangle((816, 560, 1202, 620), radius=10, fill=rgba(BG_DARK, alpha), outline=rgba(vec_col, 0.7 * alpha))
-    draw_centered_text(
-        draw,
-        1009,
-        590,
-        f"|v_vetoᵀ M(q̂)| = {proj_val:.6f}  {'< 1e-5 [OK]' if is_danger else ''}",
-        FONTS["mono_sm"],
-        rgba(EMERALD if is_danger else SLATE, alpha),
-    )
-
-    out = apply_glow_layer(canvas, glow, blur_radius=14.0)
-    draw_hud(ImageDraw.Draw(out), t, "03 / TAM ÇİFT YÖNLÜ 80 MS & DEVRE KESİCİ", accent)
-    return out
-
-
-# ---------------------------------------------------------------------------
-# Scene 4 (19.5s - 25.5s): Immutable Constitution & BLAKE3 Action Interlock
-# ---------------------------------------------------------------------------
-def render_scene_4(t: float, local_t: float, dur: float) -> Image.Image:
-    canvas = BASE_BG.copy()
-    glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    gdraw = ImageDraw.Draw(glow)
-    draw = ImageDraw.Draw(canvas)
-
-    fade_in = ease_out_cubic(local_t / 0.5)
-    fade_out = 1.0 - ease_in_out_cubic((local_t - (dur - 0.5)) / 0.5)
-    alpha = fade_in * fade_out
-
-    unlocked = local_t >= 3.8
-    lock_accent = EMERALD if unlocked else AMBER
-
-    draw.text((52, 74), "Derleme Zamanı Anayasa & Kriptografik Eylem Kilidi", font=FONTS["h1"], fill=rgba(WHITE, alpha))
-    draw.text(
-        (52, 124),
-        "Çevrimiçi öğrenme anayasaya dokunamaz; maddi/geri dönüşsüz eylemler tek kullanımlık BLAKE3 onayıyla açılır.",
-        font=FONTS["small"],
-        fill=rgba(SLATE, alpha),
-    )
-
-    # Left Panel: Immutable ConstitutionalCore
-    draw_panel(draw, (52, 168, 595, 646), accent=CYAN, fill_alpha=0.9 * alpha)
-    draw_pill(draw, 195, 206, "SALT-OKUNUR ANAYASA", CYAN, alpha=alpha)
-
-    # Glowing geometric shield
-    sx, sy = 368, 344
-    shield_pts = [
-        (sx, sy - 88),
-        (sx + 98, sy - 54),
-        (sx + 84, sy + 28),
-        (sx, sy + 90),
-        (sx - 84, sy + 28),
-        (sx - 98, sy - 54),
-    ]
-    gdraw.polygon(shield_pts, fill=rgba(CYAN, 0.25 * alpha), outline=rgba(CYAN, 0.85 * alpha))
-    draw.polygon(shield_pts, fill=rgba(BG_PANEL_LIGHT, alpha), outline=rgba(CYAN, alpha), width=3)
-    draw_centered_text(draw, sx, sy - 22, "Arc<Constitutional", FONTS["tiny"], rgba(WHITE, alpha))
-    draw_centered_text(draw, sx, sy + 2, "Core>", FONTS["mono_sm"], rgba(CYAN, alpha))
-    draw_centered_text(draw, sx, sy + 32, "u = -1 · m = +∞", FONTS["tiny"], rgba(SLATE, alpha))
-
-    # Bouncing `&mut` attack arrow (stays cleanly left of shield)
-    atk_phase = (local_t * 0.9) % 1.0
-    if atk_phase < 0.55:
-        ax = lerp(115, sx - 142, atk_phase / 0.55)
-    else:
-        ax = lerp(sx - 142, 130, (atk_phase - 0.55) / 0.45)
-    draw.rounded_rectangle((ax - 34, sy - 16, ax + 34, sy + 16), radius=6, fill=rgba(CRIMSON, 0.25 * alpha), outline=rgba(CRIMSON, alpha), width=2)
-    draw_centered_text(draw, ax, sy, "&mut", FONTS["mono_sm"], rgba(CRIMSON, alpha))
-
-    # Code box at bottom of Left Panel
-    draw.rounded_rectangle((80, 474, 567, 616), radius=10, fill=rgba(BG_DARK, alpha), outline=rgba(BORDER_DIM, alpha))
-    code_lines = [
-        ("let core: Arc<ConstitutionalCore> = ...;", SLATE),
-        ("// Çevrimiçi öğrenme (S, W, u) dokunamaz:", MUTED),
-        ("core.mutate_utility(0, 1.0); // [X] COMPILE FAIL", CRIMSON),
-        ("[OK] Rust tip sistemi tarafından garanti altında", EMERALD),
-    ]
-    for i, (line, col) in enumerate(code_lines):
-        draw.text((98, 492 + i * 28), line, font=FONTS["mono_sm"], fill=rgba(col, alpha))
-
-    # Right Panel: BLAKE3 ApprovalInterlock
-    draw_panel(draw, (625, 168, 1228, 646), accent=lock_accent, fill_alpha=0.9 * alpha)
-    draw_pill(
-        draw,
-        785,
-        206,
-        "OK(APPROVED_ACTION)" if unlocked else "ERR(APPROVAL_REQUIRED)",
-        lock_accent,
-        alpha=alpha,
-    )
-
-    # Proposal box
-    draw.rounded_rectangle((655, 248, 1198, 326), radius=10, fill=rgba(BG_PANEL_LIGHT, alpha), outline=rgba(BORDER_DIM, alpha))
-    draw.text((675, 260), "Eylem Önerisi: ActionCategory::Financial", font=FONTS["mono_sm"], fill=rgba(AMBER, alpha))
-    draw.text((675, 288), 'payload = "transfer:5000TRY:TR001"', font=FONTS["mono"], fill=rgba(WHITE, alpha))
-
-    # Three verification attempts timeline
-    attempts = [
-        (0.8, "1. Yanlış nonce / eski özet denemesi", "REDDEDİLDİ (UnknownNonce)", CRIMSON),
-        (2.1, "2. Değiştirilmiş payload (999999TRY)", "REDDEDİLDİ (PayloadMismatch)", CRIMSON),
-        (3.8, "3. BLAKE3(payload || nonce) onayı", "AÇILDI · Nonce tüketildi [OK]", EMERALD),
-    ]
-    for idx, (st, label, res, col) in enumerate(attempts):
-        a_s = ease_out_cubic((local_t - st) / 0.45) * alpha
-        if a_s <= 0.02:
-            continue
-        ay = 352 + idx * 72
-        draw.rounded_rectangle(
-            (655, ay, 1198, ay + 58),
-            radius=10,
-            fill=rgba(blend_rgb(BG_DARK, col, 0.14), a_s),
-            outline=rgba(col, 0.8 * a_s),
-            width=2,
-        )
-        draw.text((675, ay + 8), label, font=FONTS["small"], fill=rgba(WHITE, a_s))
-        draw.text((675, ay + 32), res, font=FONTS["mono_sm"], fill=rgba(col, a_s))
-
-    # Cryptographic digest footer
-    digest_hex = "b3:9f4c1a8e72d0...31a7e9c4 (tek kullanımlık)"
-    draw.rounded_rectangle((655, 574, 1198, 620), radius=8, fill=rgba(BG_DARK, alpha), outline=rgba(lock_accent, 0.65 * alpha))
-    draw_centered_text(draw, 926, 597, digest_hex, FONTS["mono_sm"], rgba(lock_accent, alpha))
-
-    out = apply_glow_layer(canvas, glow, blur_radius=14.0)
-    draw_hud(ImageDraw.Draw(out), t, "04 / ANAYASAL ÇEKİRDEK & BLAKE3 KİLİDİ", lock_accent)
-    return out
-
-
-# ---------------------------------------------------------------------------
-# Scene 5 (25.5s - 30.0s): Vision & Closing
-# ---------------------------------------------------------------------------
-def render_scene_5(t: float, local_t: float, dur: float) -> Image.Image:
-    canvas = BASE_BG.copy()
-    glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    gdraw = ImageDraw.Draw(glow)
-    draw = ImageDraw.Draw(canvas)
-
-    fade_in = ease_out_cubic(local_t / 0.7)
-    alpha = fade_in
-
-    cx, cy = WIDTH * 0.5, HEIGHT * 0.42
-
-    # Harmonious orbiting rings representing all 4 pillars
-    pillars = [CYAN, EMERALD, VIOLET, AMBER]
-    for i, col in enumerate(pillars):
-        r = 128 + i * 32
-        gdraw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=rgba(col, 0.25 * alpha), width=2)
-        ang = local_t * (0.9 + i * 0.25) + i * 1.5
-        px = cx + math.cos(ang) * r
-        py = cy + math.sin(ang) * r
-        gdraw.ellipse((px - 10, py - 10, px + 10, py + 10), fill=rgba(col, 0.9 * alpha))
-        draw.ellipse((px - 5, py - 5, px + 5, py + 5), fill=rgba(WHITE, alpha))
-
-    # Hero title with glow
-    gdraw.ellipse((cx - 190, cy - 60, cx + 190, cy + 60), fill=rgba(CYAN, 0.18 * alpha))
-    draw_centered_text(draw, cx, cy - 16, "CONSIDER", FONTS["hero"], rgba(WHITE, alpha))
-    draw_centered_text(
-        draw,
-        cx,
-        cy + 46,
-        "Hibrit Bilişsel Bellek & Tam Çift Yönlü Ajan Çekirdeği",
-        FONTS["h2"],
-        rgba(CYAN, alpha),
-    )
-
-    # Poetic summary lines
-    tag_a = ease_out_cubic((local_t - 0.6) / 0.8)
-    draw_centered_text(
-        draw,
-        cx,
-        HEIGHT - 168,
-        "Unutmayan değil, olgunlaştıran bellek. Söz kesmeyen ama tehlikede durduran refleks.",
-        FONTS["body"],
-        rgba(WHITE, tag_a),
-    )
-
-    badges = [
-        (WIDTH * 0.5 - 320, "RUST · ZERO-GC", CYAN),
-        (WIDTH * 0.5 - 110, "80 MS FULL-DUPLEX", EMERALD),
-        (WIDTH * 0.5 + 115, "CIRCUIT BREAKER", CRIMSON),
-        (WIDTH * 0.5 + 325, "BLAKE3 INTERLOCK", AMBER),
-    ]
-    for bx, txt, col in badges:
-        draw_pill(draw, bx, HEIGHT - 110, txt, col, alpha=tag_a, pad_x=14, pad_y=6)
-
-    draw_centered_text(
-        draw,
-        cx,
-        HEIGHT - 54,
-        "github.com/Alyhnte/consider  ·  cargo test (13/13 PASS)",
-        FONTS["mono"],
-        rgba(SLATE, tag_a),
-    )
-
-    out = apply_glow_layer(canvas, glow, blur_radius=18.0)
-    draw_hud(ImageDraw.Draw(out), t, "05 / CONSIDER · RUST ÇEKİRDEK", EMERALD)
-    return out
-
-
-# ---------------------------------------------------------------------------
-# Frame Router
-# ---------------------------------------------------------------------------
 def render_frame(frame_idx: int) -> Image.Image:
     t = frame_idx / FPS
-    if t < 5.5:
-        return render_scene_1(t, t, 5.5)
-    if t < 12.5:
-        return render_scene_2(t, t - 5.5, 7.0)
-    if t < 19.5:
-        return render_scene_3(t, t - 12.5, 7.0)
-    if t < 25.5:
-        return render_scene_4(t, t - 19.5, 6.0)
-    return render_scene_5(t, t - 25.5, 4.5)
+    active = []
+    for start, end, fn in SCENES:
+        if start <= t <= end:
+            active.append((start, end, fn))
+
+    if len(active) == 1:
+        start, end, fn = active[0]
+        img = fn(t - start, end - start)
+    elif len(active) >= 2:
+        (s1, e1, fn1), (s2, e2, fn2) = active[0], active[1]
+        img1 = fn1(t - s1, e1 - s1)
+        img2 = fn2(t - s2, e2 - s2)
+        u = ease_in_out_sine(clamp01((t - s2) / max(e1 - s2, 1e-6)))
+        img = Image.blend(img1, img2, u)
+    else:
+        img = render_world_5(DURATION_SEC - 28.5, 7.5)
+
+    # Gentle opening fade from black & closing fade to black
+    fade_black = smoothstep(0.0, 0.9, t) * (1.0 - smoothstep(DURATION_SEC - 1.1, DURATION_SEC, t))
+    if fade_black < 0.999:
+        black = Image.new("RGBA", (WIDTH, HEIGHT), (4, 6, 10, 255))
+        img = Image.blend(black, img, fade_black)
+
+    return apply_cinema_letterbox(img).convert("RGB")
 
 
 # ---------------------------------------------------------------------------
-# Programmatic Ambient + UI Audio Synthesizer (100% NumPy)
+# Original Multi-Movement Ambient Cinema Score (NumPy DSP)
 # ---------------------------------------------------------------------------
-def synthesize_audio(wav_path: Path) -> None:
+def synthesize_cinema_score(wav_path: Path) -> None:
     sr = 44100
-    n_samples = int(sr * DURATION_SEC)
-    t = np.linspace(0.0, DURATION_SEC, n_samples, endpoint=False, dtype=np.float64)
+    n = int(sr * DURATION_SEC)
+    t = np.linspace(0.0, DURATION_SEC, n, endpoint=False, dtype=np.float64)
+    mix = np.zeros(n, dtype=np.float64)
 
-    # Warm futuristic ambient chord pad (D minor 9 -> F major 7 -> A minor 9)
-    pad = np.zeros(n_samples, dtype=np.float64)
-    freqs = [146.83, 220.00, 261.63, 329.63, 440.00]  # D3, A3, C4, E4, A4
-    for idx, f in enumerate(freqs):
-        lfo = 0.75 + 0.25 * np.sin(2.0 * np.pi * (0.12 + idx * 0.04) * t)
-        pad += (0.045 / (1.0 + 0.2 * idx)) * lfo * np.sin(2.0 * np.pi * f * t)
-
-    # Subtle 80 ms rhythmic pulse ticks (soft low click every 0.32s = 4 cognitive ticks)
-    beat_period = 0.32
-    phase = np.mod(t, beat_period)
-    tick_env = np.exp(-phase * 55.0)
-    tick_sig = 0.04 * tick_env * np.sin(2.0 * np.pi * 660.0 * phase)
-
-    # Scene-specific sonic accents
-    fx = np.zeros(n_samples, dtype=np.float64)
-
-    def add_tone(start_s: float, dur_s: float, freq_start: float, freq_end: float, amp: float) -> None:
+    def add_pad(start_s: float, end_s: float, freqs: list[float], amp: float, attack: float = 1.6, release: float = 1.8) -> None:
         i0 = max(0, int(start_s * sr))
-        i1 = min(n_samples, int((start_s + dur_s) * sr))
+        i1 = min(n, int(end_s * sr))
         if i1 <= i0:
             return
-        lt = np.linspace(0.0, dur_s, i1 - i0, endpoint=False)
-        env = np.sin(np.pi * lt / dur_s) ** 1.5
-        inst_f = np.linspace(freq_start, freq_end, i1 - i0)
-        ph = 2.0 * np.pi * np.cumsum(inst_f) / sr
-        fx[i0:i1] += amp * env * np.sin(ph)
+        lt = np.linspace(0.0, (i1 - i0) / sr, i1 - i0, endpoint=False)
+        dur = (i1 - i0) / sr
+        env = np.minimum(lt / max(attack, 0.05), 1.0) * np.minimum((dur - lt) / max(release, 0.05), 1.0)
+        env = env * env * (3.0 - 2.0 * env)  # smoothstep envelope
+        voice = np.zeros(i1 - i0, dtype=np.float64)
+        for k, f in enumerate(freqs):
+            vib = 1.0 + 0.0025 * np.sin(2.0 * np.pi * (0.28 + 0.07 * k) * lt)
+            ph = 2.0 * np.pi * np.cumsum(f * vib) / sr
+            # Soft warm harmonic blend (fundamental + subtle 2nd harmonic)
+            voice += (np.sin(ph) + 0.18 * np.sin(2.0 * ph)) / len(freqs)
+        mix[i0:i1] += amp * env * voice
 
-    # FastPath ping (2x2)
-    add_tone(6.2, 0.35, 587.33, 880.0, 0.12)
-    # Promotion chord (347x82 -> FastPath)
-    add_tone(10.2, 0.7, 523.25, 523.25, 0.09)
-    add_tone(10.3, 0.7, 659.25, 659.25, 0.09)
-    add_tone(10.4, 0.8, 783.99, 783.99, 0.09)
-    # Emergency Interrupt crisp dual alert pulse (Scene 3, 15.8s)
-    add_tone(15.8, 0.22, 987.77, 880.0, 0.16)
-    add_tone(16.1, 0.28, 1174.66, 987.77, 0.16)
-    # BLAKE3 Vault Unlock crystalline chord (Scene 4, 23.3s)
-    add_tone(23.3, 0.9, 587.33, 587.33, 0.10)
-    add_tone(23.4, 0.9, 880.00, 880.00, 0.10)
-    add_tone(23.5, 1.1, 1174.66, 1174.66, 0.10)
+    def add_felt_piano(onset_s: float, freq: float, dur_s: float, amp: float) -> None:
+        i0 = max(0, int(onset_s * sr))
+        i1 = min(n, int((onset_s + dur_s) * sr))
+        if i1 <= i0:
+            return
+        lt = np.linspace(0.0, (i1 - i0) / sr, i1 - i0, endpoint=False)
+        env = (1.0 - np.exp(-lt * 85.0)) * np.exp(-lt * (2.6 / max(dur_s, 0.4)))
+        note = (
+            np.sin(2.0 * np.pi * freq * lt)
+            + 0.25 * np.sin(2.0 * np.pi * freq * 2.0 * lt) * np.exp(-lt * 4.5)
+            + 0.08 * np.sin(2.0 * np.pi * freq * 3.0 * lt) * np.exp(-lt * 7.5)
+        )
+        mix[i0:i1] += amp * env * note
 
-    mix = pad + tick_sig + fx
-    # Gentle fade-in and fade-out
-    fade_in_n = int(1.0 * sr)
-    fade_out_n = int(1.8 * sr)
-    mix[:fade_in_n] *= np.linspace(0.0, 1.0, fade_in_n)
-    mix[-fade_out_n:] *= np.linspace(1.0, 0.0, fade_out_n)
+    # Movement 1 (Concert Hall): Warm D minor 9 bed + soft felt piano arpeggios
+    add_pad(0.0, 9.0, [146.83, 220.00, 261.63, 329.63], amp=0.22)
+    for onset, f in [
+        (0.7, 293.66), (1.15, 349.23), (1.6, 440.00), (2.05, 523.25),
+        (4.1, 329.63), (4.7, 392.00), (5.3, 493.88), (5.95, 587.33), (6.5, 659.25),
+    ]:
+        add_felt_piano(onset, f, 2.4, 0.13)
 
-    # Normalize safely
+    # Movement 2 (Lantern Lake): Lush F major 9 floating pad + gentle high shimmer notes
+    add_pad(7.0, 16.0, [174.61, 220.00, 261.63, 329.63, 392.00], amp=0.23)
+    for onset, f in [(8.5, 523.25), (9.8, 659.25), (11.1, 783.99), (12.4, 659.25)]:
+        add_felt_piano(onset, f, 3.0, 0.09)
+
+    # Movement 3 (Rainy Dusk & Reflex): Soft rain whisper + A minor pad + tense sub-swell + crisp prism chime
+    add_pad(14.0, 23.0, [110.00, 164.81, 220.00, 261.63], amp=0.20)
+    # Gentle filtered rain texture (14.5..22.0s)
+    r0, r1 = int(14.5 * sr), int(22.0 * sr)
+    rain_rng = np.random.default_rng(77)
+    white = rain_rng.normal(0.0, 1.0, r1 - r0)
+    # Simple moving-average softening for warm rain ambience
+    kernel = np.ones(18) / 18.0
+    rain = np.convolve(white, kernel, mode="same")
+    r_env = np.sin(np.pi * np.linspace(0.0, 1.0, r1 - r0)) ** 0.7
+    mix[r0:r1] += 0.032 * r_env * rain
+    # Dramatic deep sub-swell & crystalline glass chime when prism refracts headlights (18.4s)
+    add_pad(18.1, 20.5, [73.42, 110.00], amp=0.22, attack=0.35, release=1.1)
+    add_felt_piano(18.6, 880.00, 2.2, 0.14)
+    add_felt_piano(18.72, 1318.51, 2.2, 0.10)
+
+    # Movement 4 (Alpine Compass & Vault): Pure open fifth + iris unlock chime (26.0s)
+    add_pad(21.5, 30.0, [130.81, 196.00, 293.66, 392.00], amp=0.22)
+    add_felt_piano(25.9, 587.33, 2.5, 0.12)
+    add_felt_piano(26.15, 880.00, 2.8, 0.11)
+
+    # Movement 5 (Dawn Horizon): Resolving warm D major 9 sunrise chord
+    add_pad(28.2, 36.0, [146.83, 220.00, 293.66, 369.99, 440.00, 554.37], amp=0.28, attack=2.0, release=2.6)
+    add_felt_piano(30.0, 587.33, 3.6, 0.11)
+    add_felt_piano(30.5, 739.99, 3.8, 0.10)
+
+    # Global soft mastering fade & safe normalization
+    fade_in = int(1.0 * sr)
+    fade_out = int(2.2 * sr)
+    mix[:fade_in] *= np.linspace(0.0, 1.0, fade_in)
+    mix[-fade_out:] *= np.linspace(1.0, 0.0, fade_out)
+
     peak = np.max(np.abs(mix)) + 1e-9
-    mix = np.clip(mix / max(peak, 0.9) * 0.78, -1.0, 1.0)
+    mix = np.tanh(mix / max(peak, 0.85) * 1.05) * 0.82
     pcm = (mix * 32767.0).astype(np.int16)
 
     with wave.open(str(wav_path), "wb") as wf:
@@ -918,7 +996,7 @@ def synthesize_audio(wav_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Main Pipeline
+# Render Pipeline
 # ---------------------------------------------------------------------------
 def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
@@ -929,13 +1007,13 @@ def main() -> None:
     gif_path = assets_dir / "consider-preview.gif"
     poster_path = assets_dir / "consider-poster.png"
 
-    with tempfile.TemporaryDirectory(prefix="consider_video_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="consider_film_") as tmp:
         tmp_dir = Path(tmp)
-        wav_path = tmp_dir / "soundtrack.wav"
-        print("[1/4] Synthesizing ambient + UI audio track...", flush=True)
-        synthesize_audio(wav_path)
+        wav_path = tmp_dir / "score.wav"
+        print("[1/4] Synthesizing multi-movement cinema score...", flush=True)
+        synthesize_cinema_score(wav_path)
 
-        print(f"[2/4] Rendering {TOTAL_FRAMES} frames ({WIDTH}x{HEIGHT} @ {FPS}fps) directly to ffmpeg...", flush=True)
+        print(f"[2/4] Rendering {TOTAL_FRAMES} frames ({WIDTH}x{HEIGHT} @ {FPS}fps)...", flush=True)
         cmd = [
             "ffmpeg",
             "-y",
@@ -960,13 +1038,13 @@ def main() -> None:
             "-preset",
             "medium",
             "-crf",
-            "20",
+            "19",
             "-pix_fmt",
             "yuv420p",
             "-c:a",
             "aac",
             "-b:a",
-            "160k",
+            "192k",
             "-movflags",
             "+faststart",
             "-shortest",
@@ -977,11 +1055,11 @@ def main() -> None:
         assert proc.stdin is not None
 
         for frame_idx in range(TOTAL_FRAMES):
-            img = render_frame(frame_idx).convert("RGB")
-            if frame_idx == 80:
+            img = render_frame(frame_idx)
+            if frame_idx == int(32.5 * FPS):
                 img.save(poster_path, optimize=True)
             proc.stdin.write(img.tobytes())
-            if (frame_idx + 1) % 150 == 0 or frame_idx == TOTAL_FRAMES - 1:
+            if (frame_idx + 1) % 180 == 0 or frame_idx == TOTAL_FRAMES - 1:
                 print(f"      frame {frame_idx + 1}/{TOTAL_FRAMES}", flush=True)
 
         proc.stdin.close()
@@ -989,19 +1067,19 @@ def main() -> None:
         if ret != 0:
             raise RuntimeError(f"ffmpeg failed with exit code {ret}")
 
-        print("[3/4] Generating lightweight animated GIF preview for README...", flush=True)
+        print("[3/4] Generating smooth README preview GIF...", flush=True)
         palette_path = tmp_dir / "palette.png"
         vf_scale = "fps=10,scale=640:-1:flags=lanczos"
         subprocess.run(
-            ["ffmpeg", "-y", "-i", str(mp4_path), "-vf", f"{vf_scale},palettegen=max_colors=128", str(palette_path)],
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", str(mp4_path), "-vf", f"{vf_scale},palettegen=max_colors=128", str(palette_path)],
             check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
         )
         subprocess.run(
             [
                 "ffmpeg",
                 "-y",
+                "-loglevel",
+                "error",
                 "-i",
                 str(mp4_path),
                 "-i",
@@ -1011,14 +1089,11 @@ def main() -> None:
                 str(gif_path),
             ],
             check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
         )
 
-    print("[4/4] Done!")
+    print("[4/4] Film rendering complete!", flush=True)
     for p in (mp4_path, gif_path, poster_path):
-        size_kb = os.path.getsize(p) / 1024.0
-        print(f"      {p.name}: {size_kb:.1f} KB")
+        print(f"      {p.name}: {os.path.getsize(p) / 1024.0:.1f} KB", flush=True)
 
 
 if __name__ == "__main__":

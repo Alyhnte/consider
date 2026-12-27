@@ -142,8 +142,8 @@ struct PendingChallenge {
 /// Deterministic cryptographic action interlock `E(A_t)` (Stage 5).
 ///
 /// ```text
-/// r_risk(A_t) = sigmoid(W_risk [h_{A_t}; M_ana(h_{A_t})] + b_risk)
-/// E(A_t) = [I(max(r_risk) < tau_onay) && I(A_t not in Omega_{maddi/geri_donussuz})]
+/// r_risk(A_t) = sigmoid(W_risk [h_{A_t}; M_const(h_{A_t})] + b_risk)
+/// E(A_t) = [I(max(r_risk) < tau_approval) && I(A_t not in Omega_restricted)]
 ///          || I(c_user(BLAKE3(A_t || t_nonce)) == 1)
 /// ```
 #[derive(Debug, Clone)]
@@ -153,9 +153,9 @@ pub struct ApprovalInterlock {
     w_risk: DenseMatrix,
     /// Risk bias `b_risk` of length 3 (`[financial, physical, moral]`).
     b_risk: [f32; 3],
-    /// Risk threshold `tau_onay in (0, 1)`.
+    /// Risk threshold `tau_approval in (0, 1)`.
     tau_approval: f32,
-    /// Temperature for read-only constitutional projection `M_ana(h)`.
+    /// Temperature for read-only constitutional projection `M_const(h)`.
     constitution_temp: f32,
     nonce_counter: u64,
     pending: HashMap<[u8; 32], PendingChallenge>,

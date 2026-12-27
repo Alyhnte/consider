@@ -228,7 +228,7 @@ fn invariant_4_huber_delta_outlier_resistance() {
 }
 
 /// Invariant 5:
-/// When `iota = 1` and `v_veto_hat^T r_ham > 0`, `|v_veto_hat^T M(q_hat)| < 1e-5`.
+/// When `iota = 1` and `v_veto_hat^T r_raw > 0`, `|v_veto_hat^T M(q_hat)| < 1e-5`.
 #[test]
 fn invariant_5_circuit_breaker_orthogonality_deterministic() {
     let dim = 12;
@@ -262,7 +262,7 @@ fn invariant_5_circuit_breaker_orthogonality_deterministic() {
         let stop_ortho = dot(&out.v_veto_hat, &out.v_stop_orthogonal).abs();
         assert!(
             stop_ortho < 1e-5,
-            "v_veto_hat^T v_dur_perp = {stop_ortho} violated orthogonality"
+            "v_veto_hat^T v_stop_perp = {stop_ortho} violated orthogonality"
         );
 
         let residual_proj = dot(&out.v_veto_hat, &out.output).abs();

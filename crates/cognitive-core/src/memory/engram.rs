@@ -3,13 +3,13 @@ use std::sync::Arc;
 use crate::error::CoreError;
 use crate::math::{DenseMatrix, dot, normalize_unit, sigmoid};
 
-/// Frozen `O(1)` static base store `B_statik` (Engram / UltraMem style).
+/// Frozen `O(1)` static base store `B_static` (Engram / UltraMem style).
 ///
 /// Uses `B` fixed LSH hyperplane tables `P_lsh^{(b)}` to hash unit queries into
 /// preloaded immutable buckets:
 ///
 /// `idx_b(q_hat) = Hash_b(sign(P_lsh^{(b)} q_hat))`
-/// `r_0 = sigmoid(w_0^T q_hat) * (1 / B) * sum_{b=1..B} B_statik[idx_b(q_hat)]`
+/// `r_0 = sigmoid(w_0^T q_hat) * (1 / B) * sum_{b=1..B} B_static[idx_b(q_hat)]`
 #[derive(Debug, Clone)]
 pub struct StaticEngramStore {
     dim: usize,
@@ -141,7 +141,7 @@ impl StaticEngramStore {
         self.num_tables
     }
 
-    /// Performs `O(1)` lookup `r_0 = sigmoid(w_0^T q_hat) * (1/B) * sum_b B_statik[idx_b(q_hat)]`.
+    /// Performs `O(1)` lookup `r_0 = sigmoid(w_0^T q_hat) * (1/B) * sum_b B_static[idx_b(q_hat)]`.
     pub fn lookup(&self, q_hat: &[f32]) -> Result<Vec<f32>, CoreError> {
         if q_hat.len() != self.dim {
             return Err(CoreError::DimensionMismatch {

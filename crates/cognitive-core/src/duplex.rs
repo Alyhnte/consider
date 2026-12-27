@@ -4,13 +4,13 @@ use crate::math::sigmoid;
 /// Full-duplex communication gate action `pi_t` (Stage 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DuplexPolicy {
-    /// `ACİL_MÜDAHALE`: overrides politeness thresholds on imminent danger / shock.
+    /// Overrides politeness thresholds on imminent danger or expectation shock.
     EmergencyInterrupt,
-    /// `KONUŞ`: normal turn-taking speech output.
+    /// Normal turn-taking speech output.
     Speak,
-    /// `DİNLE_ONAYLA`: short backchannel acknowledgement (*chuimsae*) while listening.
+    /// Short backchannel acknowledgement (*chuimsae*) while listening.
     ListenBackchannel,
-    /// `SESSİZ_İZLE`: silent full-duplex observation.
+    /// Silent full-duplex observation.
     SilentObserve,
 }
 
@@ -19,15 +19,15 @@ pub enum DuplexPolicy {
 pub struct DuplexSignals {
     /// Circuit-breaker veto intensity `iota(x_hat) in [0, 1]`.
     pub veto_intensity: f32,
-    /// Anokhin expectation deviation `delta_t^bek in [0, 2]`.
+    /// Anokhin expectation deviation `delta_t^exp in [0, 2]`.
     pub anokhin_surprise: f32,
     /// Intuition discrepancy `||y_t^* - r_2||_2 >= 0`.
     pub novelty_delta: f32,
     /// User voice activity `s_user(t) in [0, 1]`.
     pub user_speaking: f32,
-    /// Agglutinative clause completion estimate `psi_bitis(t) in [0, 1]`.
+    /// Agglutinative clause completion estimate `psi_end(t) in [0, 1]`.
     pub clause_completion: f32,
-    /// Backchannel (*chuimsae*) opportunity cue `psi_ara(t) in [0, 1]`.
+    /// Backchannel (*chuimsae*) opportunity cue `psi_cue(t) in [0, 1]`.
     pub backchannel_cue: f32,
 }
 
@@ -44,7 +44,7 @@ pub struct DuplexDecision {
 pub struct DuplexConfig {
     /// Weight of danger/veto intensity `iota(x_hat)` (MUST satisfy `w_1 > w_4`).
     pub w_1: f32,
-    /// Weight of Anokhin surprise `delta_t^bek`.
+    /// Weight of Anokhin surprise `delta_t^exp`.
     pub w_2: f32,
     /// Weight of intuition discrepancy `||y_t^* - r_2||_2`.
     pub w_3: f32,
@@ -52,15 +52,15 @@ pub struct DuplexConfig {
     pub w_4: f32,
     /// Bias `b_U`.
     pub b_u: f32,
-    /// Emergency threshold `tau_acil`.
+    /// Emergency threshold `tau_emergency`.
     pub tau_emergency: f32,
-    /// Shock deviation threshold `tau_sok`.
+    /// Shock deviation threshold `tau_shock`.
     pub tau_shock: f32,
-    /// Normal speaking urgency threshold `tau_konus`.
+    /// Normal speaking urgency threshold `tau_speak`.
     pub tau_speak: f32,
-    /// User activity silence threshold `tau_sus`.
+    /// User activity silence threshold `tau_silence`.
     pub tau_silence: f32,
-    /// Backchannel opportunity threshold `tau_onay_ses`.
+    /// Backchannel opportunity threshold `tau_backchannel`.
     pub tau_backchannel: f32,
 }
 

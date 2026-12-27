@@ -1,63 +1,63 @@
 # consider
 
-**Yaşayan, tam çift yönlü (full-duplex), çevrimiçi öğrenen ve derleme zamanı güvenlik garantili hibrit bilişsel bellek çekirdeği (Rust).**
+**A living, full-duplex, online-learning hybrid cognitive memory core in Rust with compile-time safety guarantees.**
 
-`consider`, klasik "mesaj bekle → cevap üret" döngüsü yerine insan bilişindeki iş bölümünü 80 ms saat darbesiyle tek bir deterministik Rust çekirdeğinde (`F_sistem`) birleştirmeyi amaçlar:
+Instead of the traditional "wait for message -> generate reply" loop, `consider` models the division of labor found in human cognition inside a deterministic 80 ms Rust core:
 
-- **Dört Kanallı Bellek:** Sabit $O(1)$ statik baz deposu (`r_0`), belirsizlik duyarlı epizodik yuvalar (`r_1`), çoklu zaman ölçekli Huber-dirençli sezgi matrisi (`r_2`) ve seyrek Hebbian çağrışım grafı (`r_3`).
-- **Hızlı Yol vs. Kuralla Düşünme & Terfi:** Bilinen temel bilgi (`2×2`) tek adımda döner; yeni/karmaşık görev (`347×82`) mHC (Sinkhorn-Knopp) kural döngüsünde ($\Phi_\theta$) hesaplanır ve yalnızca tekrarlandıkça aşinalıkla (`C_t`) ezbere terfi eder. Dolu bellekte kurban yuva silinmez, komşularıyla harmanlanıp en yavaş sezgi matrisine (`S`) eritilir.
-- **Tam Çift Yönlü 80 ms İletişim & Ortogonal Devre Kesici:** Sondan eklemeli dillerde cümle bitmeden söz kesmez (`SESSİZ_İZLE` / `DİNLE_ONAYLA`); ancak canlı tehlikede aktivasyon düzeyinde dikey devre kesici ile refleksi bastırır ve `ACİL_MÜDAHALE` üretir.
-- **Derleme Zamanı Anayasa & Kriptografik Eylem Kilidi:** Çevrimiçi öğrenme `Arc<ConstitutionalCore>` yapısına asla `&mut` erişemez. Maddi, geri dönüşsüz veya yüksek riskli eylemler tek kullanımlık `BLAKE3(payload || nonce)` kullanıcı onayı olmadan açılamaz.
+- **Four-Channel Hybrid Memory:** $O(1)$ static base recall (`r_0`), uncertainty-aware episodic slots (`r_1`), multi-timescale Huber-resilient intuition matrices (`r_2`), and a sparse saturating Hebbian association graph (`r_3`).
+- **Effortless Recall vs. Deliberate Thought & Consolidation:** Familiar knowledge resolves in a single step without invoking reasoning; novel problems enter an iterative, cancellable Sinkhorn-Knopp mHC rule loop ($\Phi_\theta$) and promote to fast recall only through repetition. When memory is full, outgoing slots are blended with their associative neighbors and melted into slow intuition rather than discarded.
+- **Full-Duplex 80 ms Presence & Orthogonal Circuit Breaker:** Listens continuously without interrupting unfinished sentences (`SilentObserve` / `ListenBackchannel`), while overriding politeness in real danger via activation-level orthogonal suppression (`EmergencyInterrupt`).
+- **Compile-Time Constitution & Cryptographic Consent:** Online learning can never obtain `&mut` access to `Arc<ConstitutionalCore>`. Financial, irreversible, or high-risk actions remain deterministically locked until unlocked by a single-use `BLAKE3(payload || nonce)` user approval.
 
 ---
 
-## Bu Çekirdekle Neler Mümkün? (Programatik Tanıtım Videosu)
+## Vision Film (Code-Generated)
 
 ![consider showcase preview](assets/consider-preview.gif)
 
-- **Tam HD Video (720p + sentezlenmiş ses):** [assets/consider-showcase.mp4](assets/consider-showcase.mp4)
-- **Videoyu üreten kod:** [scripts/generate_showcase_video.py](scripts/generate_showcase_video.py) (`python scripts/generate_showcase_video.py`)
+- **Watch Full Film (720p + original synthesized score):** [assets/consider-showcase.mp4](assets/consider-showcase.mp4)
+- **Procedural Cinema Generator:** [scripts/generate_showcase_video.py](scripts/generate_showcase_video.py)
 
 ---
 
-## Hızlı Başlangıç
+## Quickstart
 
 ```bash
 cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-**Doğrulanan sözleşmeler (13/13 test):**
-- **5 Matematiksel Değişmez:** Sinkhorn-Knopp Birkhoff norm korunumu ($1 \pm 10^{-5}$, spektral norm $\le 1$), 10.000 adımda clamp'sız Hebbian $[0, 1]$ kapalılığı, aşinalık $\nu_t \in [0, 1]$ kapalılığı, $\|e\|_2 = 10^4$ Huber-delta direnci, devre kesici ortogonalliği ($|\hat{v}_{\text{veto}}^\top \mathcal{M}(\hat{q})| < 10^{-5}$).
-- **4 Davranış Senaryosu + İptal + Derleme Zamanı Güvenlik:** `2×2` hızlı yol, `347×82` tekrarla terfi + komşulu konsolidasyon, canlı `ACİL_MÜDAHALE`, `BLAKE3(payload || nonce)` eylem kilidi, `CancellationToken` iptali ve `ConstitutionalCore` `compile_fail` testi.
+**Verified Contract (13/13 tests):**
+- **5 Mathematical Invariants:** Sinkhorn-Knopp Birkhoff norm preservation ($1 \pm 10^{-5}$, spectral norm $\le 1$), 10,000-step clamp-free Hebbian closure in $[0, 1]$, familiarity closure $\nu_t \in [0, 1]$, Huber-delta resistance to $\|e\|_2 = 10^4$ outliers, and circuit-breaker orthogonality ($|\hat{v}_{\text{veto}}^\top \mathcal{M}(\hat{q})| < 10^{-5}$).
+- **4 Behavioral Scenarios + Async Cancellation + Compile-Time Proof:** Instant base recall (`2x2`), repetition-driven promotion and neighbor-enriched consolidation (`347x82`), live emergency interrupt, single-use `BLAKE3` action interlock, `CancellationToken` mid-loop abort, and a `compile_fail` doctest proving `ConstitutionalCore` immutability.
 
-### Modül Haritası
+### Module Layout
 
 ```text
 crates/cognitive-core/src/
-├── constitution.rs      # Salt-okunur Arc<ConstitutionalCore>
+├── constitution.rs      # Read-only Arc<ConstitutionalCore>
 ├── memory/
-│   ├── engram.rs        # O(1) LSH statik baz deposu (r_0)
-│   ├── episodic.rs      # Belirsizlik duyarlı k-WTA & HeLa-Mem budama (r_1)
+│   ├── engram.rs        # O(1) LSH static base store (r_0)
+│   ├── episodic.rs      # Uncertainty-aware k-WTA & HeLa-Mem consolidation (r_1)
 │   ├── cms_matrix.rs    # Hope CMS + MIRAS-YAAD Huber + RWKV-7 (r_2)
-│   ├── hebbian.rs       # Clamp'sız [0,1] kapalı seyrek CSR graf (r_3)
-│   └── familiarity.rs   # Başlık bazlı aşinalık takibi (C_t, nu_t)
-├── circuit_breaker.rs   # Aktivasyon düzeyi ortogonal devre kesici
-├── arbitrator.rs        # KAIST hakemliği, mHC Sinkhorn-Knopp & Phi_theta
-├── duplex.rs            # 80 ms tam çift yönlü iletişim kapısı (w_1 > w_4)
-├── interlock.rs         # Özel kuruculu ApprovedAction & BLAKE3 kilidi
-└── cell.rs              # Bütünleşik CognitiveCell (sync + async)
+│   ├── hebbian.rs       # Clamp-free [0,1] sparse CSR association graph (r_3)
+│   └── familiarity.rs   # Head-wise symmetric familiarity tracker (C_t, nu_t)
+├── circuit_breaker.rs   # Activation-level orthogonal circuit breaker
+├── arbitrator.rs        # KAIST reliability arbitrator, Sinkhorn mHC & Phi_theta
+├── duplex.rs            # 80 ms full-duplex communication gate (w_1 > w_4)
+├── interlock.rs         # Private-constructor ApprovedAction & BLAKE3 interlock
+└── cell.rs              # Integrated CognitiveCell (sync + cancellable async)
 ```
 
 ---
 
-## TODO (Henüz Geliştirilmemiş Fazlar)
+## TODO
 
-Aşağıdaki bileşenler henüz çekirdekte bulunmuyor ve sonraki fazlarda eklenecektir:
+Planned capabilities not yet implemented in Phase 1:
 
-- [ ] **GPU Fused Çekirdekler (`burn` + `cubecl`):** `DenseMatrix` ve CMS/mHC işlemlerinin CUDA, ROCm/HIP ve Vulkan/WGPU hedeflerine taşınması.
-- [ ] **DRAM-Offload Engram (`memmap2`):** Milyonlarca statik baz kaydının bellek eşlemeli (mmap) $O(1)$ depolama ve öngörülü ön-yükleme (InfLLM/InfiniGen) ile yönetimi.
-- [ ] **Gerçek Zamanlı 80 ms Medya Boru Hattı (`rtrb` / `crossbeam`):** Kilit-siz ses/video halka tamponları, canlı mikrofon/kamera yakalama ve kendi ses izi iptali.
-- [ ] **Çok Modlu Kodlayıcılar & Eğitilmiş $\Phi_\theta$:** Görüntü (`E_gör`), ses (`E_ses` / Mimi codec) ve metin (`E_metin`) kodlayıcıları ile eğitilmiş kural operatörü ağırlıkları.
-- [ ] **Türkçe Sözdizimsel Tamamlanma Modeli ($\psi_{\text{bitiş}}$ / $\psi_{\text{ara}}$):** Sondan eklemeli cümlelerde canlı yüklem/tamamlanma kestirimi ve doğal *backchannel* zamanlayıcısı.
-- [ ] **Kalıcı Bellek Anlık Görüntüsü & Gözlemlenebilirlik:** Epizodik yuvalar, CMS matrisleri ve Hebbian grafı için sıfır-kopya disk checkpoint ve canlı telemetri arayüzü.
+- [ ] **Fused GPU Kernels (`burn` + `cubecl`):** Port matrix, CMS, and mHC operations to portable CUDA, ROCm/HIP, and Vulkan/WGPU backends.
+- [ ] **DRAM-Offload Engram (`memmap2`):** Memory-mapped $O(1)$ static base tables at million-entry scale with predictive prefetching.
+- [ ] **Real-Time 80 ms Audio/Video Pipeline (`rtrb` / `crossbeam`):** Lock-free ring buffers, live sensory capture, and self-voice echo tracking.
+- [ ] **Multimodal Encoders & Trained $\Phi_\theta$:** Vision, streaming audio codec, and text encoders paired with learned latent rule operators.
+- [ ] **Syntactic Completion Estimator:** Streaming clause-completion and natural backchannel timing model for agglutinative and head-final languages.
+- [ ] **Zero-Copy Persistence & Live Telemetry:** Checkpointing for episodic slots, CMS matrices, and Hebbian graphs with a real-time inspection UI.

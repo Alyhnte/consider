@@ -12,7 +12,7 @@ pub struct CircuitBreakerOutput {
     pub veto_intensity: f32,
     /// Unit veto direction `v_veto_hat` (zero vector if no negative-utility mass active).
     pub v_veto_hat: Vec<f32>,
-    /// Orthogonalized stop direction `v_dur_perp` satisfying `v_veto_hat^T v_dur_perp = 0`.
+    /// Orthogonalized stop direction `v_stop_perp` satisfying `v_veto_hat^T v_stop_perp = 0`.
     pub v_stop_orthogonal: Vec<f32>,
 }
 
@@ -22,8 +22,8 @@ pub struct CircuitBreakerOutput {
 /// a_veto = a (*) max(0, -u_all)
 /// iota(q_hat) = (1 - H_tilde(p_0)) * ||a_veto||_1  in [0, 1]
 /// v_veto_hat = (V_all^T a_veto) / (||V_all^T a_veto||_2 + eps)
-/// v_veto_hat^T v_dur = 0   (enforced via Gram-Schmidt orthogonalization)
-/// M(q_hat; Z_t) = r_ham - iota * max(0, v_veto_hat^T r_ham) * v_veto_hat - iota * gamma_dur * v_dur
+/// v_veto_hat^T v_stop = 0   (enforced via Gram-Schmidt orthogonalization)
+/// M(q_hat; Z_t) = r_raw - iota * max(0, v_veto_hat^T r_raw) * v_veto_hat - iota * gamma_stop * v_stop
 /// ```
 #[derive(Debug, Clone)]
 pub struct CircuitBreaker {
