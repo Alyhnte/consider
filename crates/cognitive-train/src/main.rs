@@ -834,7 +834,7 @@ fn cmd_train_vision(args: &[String]) -> Result<(), CoreError> {
 
         let cur_lr = cosine_lr(step, steps, warmup_steps, lr, min_lr);
         let out = model.forward(g_t.clone(), f_t.clone());
-        let loss = vision_training_loss(&out, g_t, sal_t);
+        let loss = vision_training_loss(&out, g_t, f_t, sal_t);
         last_loss = loss.clone().into_scalar();
         if step == 0 || (step + 1) % log_every == 0 || (step + 1) == steps {
             println!(

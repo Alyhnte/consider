@@ -611,7 +611,9 @@ class ConsiderVisionEncoder(nn.Module):
         self.final_norm = RmsNorm(d)
         self.out_proj = nn.Linear(d, cfg.out_dim, bias=True)
         self.salience_head = nn.Linear(cfg.out_dim, 1, bias=True)
-        self.recon_head = nn.Linear(d, p_dim * 4, bias=True)
+        recon_hidden = max(d * 2, 128)
+        self.recon_up = nn.Linear(d, recon_hidden, bias=True)
+        self.recon_head = nn.Linear(recon_hidden, p_dim * 4, bias=True)
 
     def encode_patch_stem(self, patches: torch.Tensor) -> torch.Tensor:
         h = F.silu(self.patch_proj(patches))
@@ -622,6 +624,16 @@ class ConsiderVisionEncoder(nn.Module):
         mg = g // 2
         grouped = patches.view(b, mg, 2, mg, 2, d).transpose(2, 3).contiguous().view(b, mg * mg, 4 * d)
         return F.silu(self.merge_proj(grouped))
+
+    def _decode_patches(self, stream_tokens: torch.Tensor, b: int, mg: int, g: int) -> torch.Tensor:
+        h = F.silu(self.recon_up(stream_tokens))
+        return (
+            torch.tanh(self.recon_head(h))
+            .view(b, mg, mg, 2, 2, self.cfg.patch_raw_dim)
+            .transpose(2, 3)
+            .contiguous()
+            .view(b, g * g, self.cfg.patch_raw_dim)
+        )
 
     def forward(
         self,
@@ -645,13 +657,9 @@ class ConsiderVisionEncoder(nn.Module):
         normed = self.final_norm(x)
 
         g_out = normed[:, :m_tok, :]
-        recon_global = (
-            self.recon_head(g_out)
-            .view(b, mg, mg, 2, 2, self.cfg.patch_raw_dim)
-            .transpose(2, 3)
-            .contiguous()
-            .view(b, g * g, self.cfg.patch_raw_dim)
-        )
+        f_out = normed[:, m_tok : 2 * m_tok, :]
+        recon_global = self._decode_patches(g_out, b, mg, g)
+        recon_fovea = self._decode_patches(f_out, b, mg, g)
 
         visual_tokens = self.out_proj(normed)
         pooled_embed = visual_tokens.mean(dim=1)
@@ -659,12 +667,11 @@ class ConsiderVisionEncoder(nn.Module):
 
         loss = None
         if target_salience is not None:
-            diff = recon_global - global_patches
-            loss = (
-                diff.abs().mean()
-                + 2.0 * diff.pow(2).mean()
-                + 0.5 * (salience_prob - target_salience).pow(2).mean()
-            )
+            g_diff = recon_global - global_patches
+            f_diff = recon_fovea - fovea_patches
+            recon_l1 = 0.5 * (g_diff.abs().mean() + f_diff.abs().mean())
+            recon_mse = 0.5 * (g_diff.pow(2).mean() + f_diff.pow(2).mean())
+            loss = recon_l1 + 2.0 * recon_mse + 0.5 * (salience_prob - target_salience).pow(2).mean()
 
         return {
             "loss": loss,
@@ -672,6 +679,7 @@ class ConsiderVisionEncoder(nn.Module):
             "visual_tokens": visual_tokens,
             "salience_prob": salience_prob,
             "recon_global": recon_global,
+            "recon_fovea": recon_fovea,
         }
 
 
@@ -696,6 +704,7 @@ def save_consider_vision_safetensors(model: ConsiderVisionEncoder, out_dir: str 
     tensors["final_norm.gamma"] = model.final_norm.gamma.detach().float().cpu().contiguous()
     _put_linear(tensors, "out_proj", model.out_proj)
     _put_linear(tensors, "salience_head", model.salience_head)
+    _put_linear(tensors, "recon_up", model.recon_up)
     _put_linear(tensors, "recon_head", model.recon_head)
 
     st_path = out / "vision.safetensors"
@@ -732,5 +741,6 @@ def load_consider_vision_safetensors(in_dir: str | Path) -> ConsiderVisionEncode
         model.final_norm.gamma.copy_(tensors["final_norm.gamma"])
         _get_linear(tensors, "out_proj", model.out_proj)
         _get_linear(tensors, "salience_head", model.salience_head)
+        _get_linear(tensors, "recon_up", model.recon_up)
         _get_linear(tensors, "recon_head", model.recon_head)
     return model

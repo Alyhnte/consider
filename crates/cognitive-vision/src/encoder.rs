@@ -18,7 +18,7 @@
 use burn::module::{Module, Param};
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
-use burn::tensor::activation::{sigmoid, silu, softmax};
+use burn::tensor::activation::{sigmoid, silu, softmax, tanh};
 use cognitive_core::CoreError;
 use serde::{Deserialize, Serialize};
 
@@ -325,8 +325,11 @@ pub struct VisionForwardOutput<B: Backend> {
     pub visual_tokens: Tensor<B, 3>,
     /// Proactive visual salience / hazard probability `[B, 1]` in `(0, 1)`.
     pub salience_prob: Tensor<B, 2>,
-    /// Self-supervised global patch reconstruction `[B, N, 3*P*P]` for vision pretraining.
+    /// Self-supervised global patch reconstruction `[B, N, 3*P*P]` in `(-1, 1)`.
     pub recon_global: Tensor<B, 3>,
+    /// Self-supervised 1:1 Fovea patch reconstruction `[B, N, 3*P*P]` in `(-1, 1)` ensuring
+    /// fine text/code details in the Fovea stream receive direct reconstruction gradients.
+    pub recon_fovea: Tensor<B, 3>,
 }
 
 /// Static-shape Foveated Dual-Stream Vision Patch Encoder (`ConsiderVisionEncoder`).
@@ -347,7 +350,8 @@ pub struct ConsiderVisionEncoder<B: Backend> {
     pub out_proj: Linear<B>,
     /// Proactive visual salience / urgency head (`out_dim -> 1`).
     pub salience_head: Linear<B>,
-    /// Lightweight self-supervised patch reconstruction decoder (`embed_dim -> 4 * 3*P*P`).
+    /// Training-only 2-layer non-linear patch reconstruction decoder (stripped at ONNX/inference!).
+    pub recon_up: Linear<B>,
     pub recon_head: Linear<B>,
     pub grid_side: usize,
     pub patch_raw_dim: usize,
@@ -367,7 +371,9 @@ impl<B: Backend> ConsiderVisionEncoder<B> {
         let final_norm = VisionRmsNorm::new(d, device);
         let out_proj = LinearConfig::new(d, cfg.out_dim).init(device);
         let salience_head = LinearConfig::new(cfg.out_dim, 1).init(device);
-        let recon_head = LinearConfig::new(d, p_dim * 4).init(device);
+        let recon_hidden = (d * 2).max(128);
+        let recon_up = LinearConfig::new(d, recon_hidden).init(device);
+        let recon_head = LinearConfig::new(recon_hidden, p_dim * 4).init(device);
 
         Self {
             patch_proj,
@@ -378,6 +384,7 @@ impl<B: Backend> ConsiderVisionEncoder<B> {
             final_norm,
             out_proj,
             salience_head,
+            recon_up,
             recon_head,
             grid_side: cfg.grid_side(),
             patch_raw_dim: p_dim,
@@ -430,15 +437,12 @@ impl<B: Backend> ConsiderVisionEncoder<B> {
         }
         let normed = self.final_norm.forward(x); // [B, 2 * m_tok, D]
 
-        // Self-supervised global patch reconstruction from the first `m_tok` (Global) merged tokens:
-        // [B, m_tok, D] -> [B, m_tok, 4 * P_dim] -> [B, mg, mg, 2, 2, P_dim] -> [B, G*G, P_dim]
+        // Self-supervised 2-layer non-linear patch reconstruction for BOTH Global and 1:1 Fovea:
+        // [B, m_tok, D] -> silu(recon_up) -> tanh(recon_head) -> [B, G*G, P_dim] in (-1, 1).
         let g_out = normed.clone().slice([0..b, 0..m_tok, 0..d]);
-        let recon_blocks = self
-            .recon_head
-            .forward(g_out)
-            .reshape([b, mg, mg, 2, 2, self.patch_raw_dim])
-            .swap_dims(2, 3)
-            .reshape([b, g * g, self.patch_raw_dim]);
+        let f_out = normed.clone().slice([0..b, m_tok..(2 * m_tok), 0..d]);
+        let recon_global = self.decode_patches(g_out, b, mg, g);
+        let recon_fovea = self.decode_patches(f_out, b, mg, g);
 
         let visual_tokens = self.out_proj.forward(normed); // [B, 2*m_tok, out_dim]
         let out_dim = visual_tokens.dims()[2];
@@ -449,8 +453,23 @@ impl<B: Backend> ConsiderVisionEncoder<B> {
             pooled_embed,
             visual_tokens,
             salience_prob,
-            recon_global: recon_blocks,
+            recon_global,
+            recon_fovea,
         }
+    }
+
+    fn decode_patches(
+        &self,
+        stream_tokens: Tensor<B, 3>,
+        b: usize,
+        mg: usize,
+        g: usize,
+    ) -> Tensor<B, 3> {
+        let h = silu(self.recon_up.forward(stream_tokens));
+        tanh(self.recon_head.forward(h))
+            .reshape([b, mg, mg, 2, 2, self.patch_raw_dim])
+            .swap_dims(2, 3)
+            .reshape([b, g * g, self.patch_raw_dim])
     }
 
     fn pixel_unshuffle_merge(&self, patches: Tensor<B, 3>, g: usize) -> Tensor<B, 3> {
@@ -464,16 +483,18 @@ impl<B: Backend> ConsiderVisionEncoder<B> {
     }
 }
 
-/// Joint self-supervised visual pretraining loss:
-/// patch reconstruction (L1 + MSE) + salience supervision (MSE) + variance anti-collapse guard.
+/// Joint self-supervised dual-stream visual pretraining loss:
+/// Global + 1:1 Fovea patch reconstruction (L1 + MSE) + salience supervision (MSE).
 pub fn vision_training_loss<B: Backend>(
     out: &VisionForwardOutput<B>,
     target_global_patches: Tensor<B, 3>,
+    target_fovea_patches: Tensor<B, 3>,
     target_salience: Tensor<B, 2>,
 ) -> Tensor<B, 1> {
-    let diff = out.recon_global.clone() - target_global_patches;
-    let recon_l1 = diff.clone().abs().mean();
-    let recon_mse = diff.powf_scalar(2.0).mean();
+    let g_diff = out.recon_global.clone() - target_global_patches;
+    let f_diff = out.recon_fovea.clone() - target_fovea_patches;
+    let recon_l1 = (g_diff.clone().abs().mean() + f_diff.clone().abs().mean()) * 0.5;
+    let recon_mse = (g_diff.powf_scalar(2.0).mean() + f_diff.powf_scalar(2.0).mean()) * 0.5;
     let sal_mse = (out.salience_prob.clone() - target_salience)
         .powf_scalar(2.0)
         .mean();

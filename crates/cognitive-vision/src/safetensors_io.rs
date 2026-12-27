@@ -51,6 +51,7 @@ pub fn save_vision_safetensors<B: Backend>(
     insert_1d(&mut owned, "final_norm.gamma", model.final_norm.gamma.val());
     insert_linear(&mut owned, "out_proj", &model.out_proj);
     insert_linear(&mut owned, "salience_head", &model.salience_head);
+    insert_linear(&mut owned, "recon_up", &model.recon_up);
     insert_linear(&mut owned, "recon_head", &model.recon_head);
 
     let views: Vec<(String, TensorView<'_>)> = owned
@@ -133,6 +134,7 @@ pub fn load_vision_safetensors<B: Backend>(
     model.final_norm.gamma = Param::from_tensor(read_1d(&st, "final_norm.gamma", device)?);
     load_linear(&st, "out_proj", &mut model.out_proj, device)?;
     load_linear(&st, "salience_head", &mut model.salience_head, device)?;
+    load_linear(&st, "recon_up", &mut model.recon_up, device)?;
     load_linear(&st, "recon_head", &mut model.recon_head, device)?;
 
     Ok((model, cfg))

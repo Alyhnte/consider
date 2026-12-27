@@ -131,7 +131,7 @@ fn vision_encoder_trains_converges_and_roundtrips_safetensors_on_cpu() {
     let mut last_loss = 0.0_f32;
     for step in 0..30 {
         let out = model.forward(g_t.clone(), f_t.clone());
-        let loss = vision_training_loss(&out, g_t.clone(), sal_t.clone());
+        let loss = vision_training_loss(&out, g_t.clone(), f_t.clone(), sal_t.clone());
         let val: f32 = loss.clone().into_scalar();
         if step == 0 {
             first_loss = val;
@@ -433,7 +433,7 @@ fn vision_encoder_trains_on_wgpu_gpu() {
     let mut last_loss = 0.0_f32;
     for step in 0..25 {
         let out = model.forward(g_t.clone(), f_t.clone());
-        let loss = vision_training_loss(&out, g_t.clone(), sal_t.clone());
+        let loss = vision_training_loss(&out, g_t.clone(), f_t.clone(), sal_t.clone());
         let val: f32 = loss.clone().into_scalar();
         assert!(val.is_finite(), "non-finite GPU vision loss at step {step}");
         if step == 0 {

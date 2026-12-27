@@ -68,11 +68,11 @@ pub fn export_vision_to_onnx(
         dims: vec![DimSpec::Fixed(1), DimSpec::Fixed(n_patches), DimSpec::Fixed(p_dim)],
     });
 
-    // Exclude training-only `recon_head` initializers so ONNX Runtime loads with 0 warnings!
+    // Exclude training-only `recon_*` initializers so ONNX Runtime loads with 0 warnings!
     let mut tensor_names = HashSet::new();
     for (name, view) in st.tensors() {
         tensor_names.insert(name.clone());
-        if name.starts_with("recon_head.") || name == "stream_embed" {
+        if name.starts_with("recon_") || name == "stream_embed" {
             continue;
         }
         let dims: Vec<i64> = view.shape().iter().map(|&x| x as i64).collect();
