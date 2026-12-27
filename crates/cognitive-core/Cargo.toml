@@ -8,6 +8,7 @@ description = "Hybrid cognitive memory and full-duplex agent core with compile-t
 
 [dependencies]
 blake3.workspace = true
+memmap2.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -17,3 +18,4 @@ tokio-util.workspace = true
 proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
+tempfile.workspace = true

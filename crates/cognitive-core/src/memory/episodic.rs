@@ -187,6 +187,18 @@ impl EpisodicMemory {
         Ok(())
     }
 
+    /// Clears a single episodic slot back to unoccupied zero state.
+    pub fn clear_slot(&mut self, index: usize) {
+        if index < self.config.capacity {
+            self.keys[index].fill(0.0);
+            self.values[index].fill(0.0);
+            self.utilities[index] = 0.0;
+            self.durabilities[index] = 0.0;
+            self.last_access[index] = 0;
+            self.occupied[index] = false;
+        }
+    }
+
     /// Uncertainty-aware `k-WTA` read over `[ConstitutionalCore; EpisodicMemory]`.
     pub fn read(
         &self,

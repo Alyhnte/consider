@@ -335,6 +335,45 @@ impl CsrSparseGraph {
         Ok(())
     }
 
+    /// Replaces the raw CSR buffers after validating structural invariants (`w in [0, 1]`, zero diagonal).
+    pub(crate) fn replace_raw_csr(
+        &mut self,
+        row_ptr: Vec<usize>,
+        col_idx: Vec<usize>,
+        values: Vec<f32>,
+    ) -> Result<(), CoreError> {
+        if row_ptr.len() != self.num_nodes + 1 || col_idx.len() != values.len() {
+            return Err(CoreError::InvalidData(
+                "CSR buffer length mismatch during restore".to_string(),
+            ));
+        }
+        if row_ptr.last().copied().unwrap_or(0) != values.len() {
+            return Err(CoreError::InvalidData(
+                "CSR row_ptr tail does not match nnz".to_string(),
+            ));
+        }
+        for (row, win) in row_ptr.windows(2).enumerate() {
+            if win[0] > win[1] || win[1] > values.len() {
+                return Err(CoreError::InvalidData(
+                    "CSR row_ptr is not monotonic".to_string(),
+                ));
+            }
+            for idx in win[0]..win[1] {
+                let col = col_idx[idx];
+                let w = values[idx];
+                if col >= self.num_nodes || col == row || !(0.0..=1.0).contains(&w) {
+                    return Err(CoreError::InvalidData(
+                        "CSR entry violates zero-diagonal [0, 1] invariant".to_string(),
+                    ));
+                }
+            }
+        }
+        self.row_ptr = row_ptr;
+        self.col_idx = col_idx;
+        self.values = values;
+        Ok(())
+    }
+
     fn set_directed_edge(&mut self, row: usize, col: usize, weight: f32) {
         let mut new_row_ptr = Vec::with_capacity(self.num_nodes + 1);
         let mut new_col_idx = Vec::with_capacity(self.col_idx.len() + 1);

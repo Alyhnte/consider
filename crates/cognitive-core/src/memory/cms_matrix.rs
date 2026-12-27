@@ -168,6 +168,10 @@ impl CmsIntuitionMatrix {
         &self.matrices[timescale][head]
     }
 
+    pub(crate) fn matrix_mut(&mut self, timescale: usize, head: usize) -> &mut DenseMatrix {
+        &mut self.matrices[timescale][head]
+    }
+
     /// Reads `r_2^{(h)} = sum_{c=1..K_cms} omega_c(q_hat) * S_t^{(c, h)} q_hat^{(h)}`.
     pub fn read(&self, q_hat: &[f32]) -> Result<Vec<f32>, CoreError> {
         if q_hat.len() != self.dim {

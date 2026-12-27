@@ -67,6 +67,10 @@ impl FamiliarityTracker {
         &self.matrices[head]
     }
 
+    pub(crate) fn matrix_mut(&mut self, head: usize) -> &mut DenseMatrix {
+        &mut self.matrices[head]
+    }
+
     /// Evaluates current familiarity `nu_t in [0, 1]` without mutating `C_t`.
     pub fn score(&self, x_hat: &[f32]) -> Result<f32, CoreError> {
         if x_hat.len() != self.dim {

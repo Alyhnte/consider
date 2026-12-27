@@ -1,0 +1,418 @@
+use bytemuck::{Pod, Zeroable};
+use wgpu::util::DeviceExt;
+
+use cognitive_core::{CoreError, EPS};
+
+use crate::{CmsBatchParams, ComputeBackend, CpuBackend};
+
+/// Metadata describing the selected WGPU hardware adapter.
+#[derive(Debug, Clone)]
+pub struct GpuAdapterInfo {
+    pub name: String,
+    pub backend: String,
+    pub device_type: String,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EpisodicParamsUniform {
+    num_slots: u32,
+    dim: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CmsParamsUniform {
+    num_heads: u32,
+    head_dim: u32,
+    huber_delta: f32,
+    eps: f32,
+}
+
+/// Portable WGPU/WGSL compute backend executing fused kernels across Vulkan, DX12, and Metal.
+pub struct WgpuBackend {
+    label: String,
+    adapter_info: GpuAdapterInfo,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    episodic_pipeline: wgpu::ComputePipeline,
+    cms_huber_pipeline: wgpu::ComputePipeline,
+    cpu_fallback: CpuBackend,
+}
+
+impl WgpuBackend {
+    /// Initializes a high-performance GPU adapter via `wgpu` (Vulkan / DX12 / Metal).
+    pub fn try_new() -> Result<Self, CoreError> {
+        pollster::block_on(Self::try_new_async())
+    }
+
+    pub async fn try_new_async() -> Result<Self, CoreError> {
+        let instance = wgpu::Instance::default();
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            })
+            .await
+            .ok_or_else(|| CoreError::InvalidConfig("no compatible WGPU adapter found".into()))?;
+
+        let raw_info = adapter.get_info();
+        let adapter_info = GpuAdapterInfo {
+            name: raw_info.name.clone(),
+            backend: format!("{:?}", raw_info.backend),
+            device_type: format!("{:?}", raw_info.device_type),
+        };
+        let label = format!("wgpu:{}:{}", adapter_info.backend, adapter_info.name);
+
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("cognitive-compute-device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::default(),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                },
+                None,
+            )
+            .await
+            .map_err(|e| CoreError::Io(format!("failed to create WGPU device: {e}")))?;
+
+        let episodic_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("episodic_sim_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/episodic_sim.wgsl").into()),
+        });
+        let episodic_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("episodic_sim_pipeline"),
+            layout: None,
+            module: &episodic_shader,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
+        let cms_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cms_huber_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/cms_huber.wgsl").into()),
+        });
+        let cms_huber_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cms_huber_pipeline"),
+            layout: None,
+            module: &cms_shader,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
+        Ok(Self {
+            label,
+            adapter_info,
+            device,
+            queue,
+            episodic_pipeline,
+            cms_huber_pipeline,
+            cpu_fallback: CpuBackend,
+        })
+    }
+
+    #[must_use]
+    pub fn adapter_info(&self) -> &GpuAdapterInfo {
+        &self.adapter_info
+    }
+
+    fn readback_f32(&self, src: &wgpu::Buffer, count: usize) -> Result<Vec<f32>, CoreError> {
+        let byte_size = (count * std::mem::size_of::<f32>()) as u64;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback_staging"),
+            size: byte_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback_encoder"),
+            });
+        encoder.copy_buffer_to_buffer(src, 0, &staging, 0, byte_size);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| CoreError::Io(format!("GPU map channel failed: {e}")))?
+            .map_err(|e| CoreError::Io(format!("GPU buffer map failed: {e}")))?;
+
+        let view = slice.get_mapped_range();
+        let floats: Vec<f32> = bytemuck::cast_slice(&view).to_vec();
+        drop(view);
+        staging.unmap();
+        Ok(floats)
+    }
+}
+
+impl ComputeBackend for WgpuBackend {
+    fn name(&self) -> &str {
+        &self.label
+    }
+
+    fn episodic_cosine_similarities(
+        &self,
+        keys_flat: &[f32],
+        query: &[f32],
+        num_slots: usize,
+        dim: usize,
+    ) -> Result<Vec<f32>, CoreError> {
+        if query.len() != dim || keys_flat.len() != num_slots * dim {
+            return Err(CoreError::DimensionMismatch {
+                expected: num_slots * dim,
+                actual: keys_flat.len(),
+                context: "WgpuBackend::episodic_cosine_similarities",
+            });
+        }
+        if num_slots == 0 {
+            return Ok(Vec::new());
+        }
+
+        let uniform = EpisodicParamsUniform {
+            num_slots: num_slots as u32,
+            dim: dim as u32,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let params_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("episodic_params"),
+                contents: bytemuck::bytes_of(&uniform),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let keys_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("episodic_keys"),
+                contents: bytemuck::cast_slice(keys_flat),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let query_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("episodic_query"),
+                contents: bytemuck::cast_slice(query),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("episodic_out"),
+            size: (num_slots * std::mem::size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let bind_group_layout = self.episodic_pipeline.get_bind_group_layout(0);
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("episodic_bind_group"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: keys_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: query_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: out_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("episodic_encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("episodic_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.episodic_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            let groups = (num_slots as u32).div_ceil(64);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+
+        self.readback_f32(&out_buf, num_slots)
+    }
+
+    fn cms_huber_update_batch(
+        &self,
+        matrices_flat: &mut [f32],
+        alphas: &[f32],
+        betas: &[f32],
+        k_erase: &[f32],
+        k_write: &[f32],
+        target_y: &[f32],
+        params: CmsBatchParams,
+    ) -> Result<(), CoreError> {
+        let h_count = params.num_heads;
+        let d_h = params.head_dim;
+        let vec_len = h_count * d_h;
+        let mat_len = h_count * d_h * d_h;
+
+        if matrices_flat.len() != mat_len
+            || alphas.len() != vec_len
+            || betas.len() != vec_len
+            || k_erase.len() != vec_len
+            || k_write.len() != vec_len
+            || target_y.len() != vec_len
+        {
+            return Err(CoreError::DimensionMismatch {
+                expected: mat_len,
+                actual: matrices_flat.len(),
+                context: "WgpuBackend::cms_huber_update_batch",
+            });
+        }
+        if h_count == 0 || d_h == 0 {
+            return Ok(());
+        }
+
+        let uniform = CmsParamsUniform {
+            num_heads: h_count as u32,
+            head_dim: d_h as u32,
+            huber_delta: params.huber_delta,
+            eps: EPS,
+        };
+        let params_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cms_params"),
+                contents: bytemuck::bytes_of(&uniform),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let mat_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cms_matrices"),
+                contents: bytemuck::cast_slice(matrices_flat),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            });
+        let alpha_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cms_alphas"),
+                contents: bytemuck::cast_slice(alphas),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let beta_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cms_betas"),
+                contents: bytemuck::cast_slice(betas),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let ke_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cms_k_erase"),
+                contents: bytemuck::cast_slice(k_erase),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let kw_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cms_k_write"),
+                contents: bytemuck::cast_slice(k_write),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let y_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cms_target_y"),
+                contents: bytemuck::cast_slice(target_y),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+
+        let bind_group_layout = self.cms_huber_pipeline.get_bind_group_layout(0);
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cms_bind_group"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: mat_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: alpha_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: beta_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: ke_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: kw_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: y_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("cms_encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("cms_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.cms_huber_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            let groups = (h_count as u32).div_ceil(64);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+
+        let updated = self.readback_f32(&mat_buf, mat_len)?;
+        matrices_flat.copy_from_slice(&updated);
+        Ok(())
+    }
+
+    fn hebbian_csr_spmv(
+        &self,
+        row_ptr: &[u32],
+        col_idx: &[u32],
+        values: &[f32],
+        inv_sqrt_d: &[f32],
+        a_ep: &[f32],
+    ) -> Result<Vec<f32>, CoreError> {
+        self.cpu_fallback
+            .hebbian_csr_spmv(row_ptr, col_idx, values, inv_sqrt_d, a_ep)
+    }
+}

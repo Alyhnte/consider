@@ -10,7 +10,7 @@ use crate::constitution::ConstitutionalCore;
 use crate::error::CoreError;
 use crate::math::{DenseMatrix, EPS, l1_norm, l2_distance, rms_norm, softmax};
 use crate::memory::cms_matrix::CmsIntuitionMatrix;
-use crate::memory::engram::StaticEngramStore;
+use crate::memory::engram::StaticBaseMemory;
 use crate::memory::episodic::{EpisodicMemory, EpisodicReadOutput};
 use crate::memory::familiarity::FamiliarityTracker;
 use crate::memory::hebbian::CsrSparseGraph;
@@ -40,7 +40,7 @@ pub struct MemoryReadOutput {
 #[derive(Debug, Clone)]
 pub struct LiveMemoryState {
     dim: usize,
-    pub engram: Arc<StaticEngramStore>,
+    pub engram: Arc<dyn StaticBaseMemory>,
     pub episodic: EpisodicMemory,
     pub cms: CmsIntuitionMatrix,
     pub hebbian: CsrSparseGraph,
@@ -53,7 +53,7 @@ pub struct LiveMemoryState {
 
 impl LiveMemoryState {
     pub fn new(
-        engram: Arc<StaticEngramStore>,
+        engram: Arc<dyn StaticBaseMemory>,
         episodic: EpisodicMemory,
         cms: CmsIntuitionMatrix,
         hebbian: CsrSparseGraph,

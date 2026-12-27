@@ -21,4 +21,13 @@ pub enum CoreError {
 
     #[error("rule loop cancelled at step {step}")]
     Cancelled { step: usize },
+
+    #[error("I/O error: {0}")]
+    Io(String),
+
+    #[error("invalid binary data: {0}")]
+    InvalidData(String),
+
+    #[error("checksum mismatch: {0}")]
+    ChecksumMismatch(String),
 }

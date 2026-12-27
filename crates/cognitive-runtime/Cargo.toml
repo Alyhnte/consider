@@ -1,0 +1,15 @@
+[package]
+name = "cognitive-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Lock-free 80 ms full-duplex media ring buffers and non-blocking async cognitive clock runtime"
+
+[dependencies]
+cognitive-core = { path = "../cognitive-core" }
+crossbeam-channel.workspace = true
+rtrb.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

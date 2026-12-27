@@ -16,7 +16,7 @@ use crate::math::{
     DenseMatrix, l2_distance, normalize_with_eps, rms_norm,
 };
 use crate::memory::cms_matrix::{CmsConfig, CmsIntuitionMatrix};
-use crate::memory::engram::{StaticEngramBuilder, StaticEngramStore};
+use crate::memory::engram::{StaticBaseMemory, StaticEngramBuilder};
 use crate::memory::episodic::{EpisodicConfig, EpisodicMemory};
 use crate::memory::familiarity::FamiliarityTracker;
 use crate::memory::hebbian::CsrSparseGraph;
@@ -234,13 +234,37 @@ pub struct CognitiveCell {
     tick: u64,
 }
 
+/// Lightweight observation result from running Stages 1–3 + KAIST arbitrator + Stage 5
+/// without blocking on iterative `Phi_theta` deliberation.
+#[derive(Debug, Clone)]
+pub struct ObservationFrame {
+    pub input: SensoryInput,
+    pub x_hat: Vec<f32>,
+    pub anokhin_surprise: f32,
+    pub read_0: MemoryReadOutput,
+    pub cb_0: CircuitBreakerOutput,
+    pub fast_confidence: f32,
+    pub mode: ComputeMode,
+    pub duplex: DuplexDecision,
+}
+
+/// Completed result of a detached asynchronous `Phi_theta` rule loop.
+#[derive(Debug, Clone)]
+pub struct DetachedDeliberationResult {
+    pub observation: ObservationFrame,
+    pub y_star: Vec<f32>,
+    pub a_bar_ep: Vec<f32>,
+    pub final_streams: DenseMatrix,
+    pub rule_steps_executed: usize,
+}
+
 impl CognitiveCell {
     /// Constructs a new `CognitiveCell` from validated configuration, immutable constitution,
     /// and frozen static engram store.
     pub fn new(
         config: CognitiveConfig,
         constitution: Arc<ConstitutionalCore>,
-        engram: Option<Arc<StaticEngramStore>>,
+        engram: Option<Arc<dyn StaticBaseMemory>>,
         interlock: Option<ApprovalInterlock>,
     ) -> Result<Self, CoreError> {
         let dim = config.dim;
@@ -252,7 +276,7 @@ impl CognitiveCell {
             });
         }
 
-        let engram = match engram {
+        let engram: Arc<dyn StaticBaseMemory> = match engram {
             Some(store) => store,
             None => StaticEngramBuilder::new(dim, 4, 6, 42)?.build(),
         };
@@ -359,6 +383,172 @@ impl CognitiveCell {
     ) -> Result<ApprovedAction, InterlockError> {
         self.interlock
             .approve_with_digest(proposal, nonce, user_digest, &self.constitution)
+    }
+
+    /// Runs live perception (Stages 1–3 + KAIST arbitrator + Stage 5 DuplexGate) immediately
+    /// without blocking on iterative `Phi_theta` deliberation.
+    ///
+    /// Used by the 80 ms full-duplex runtime so live observation and emergency interrupts
+    /// never stall while background deliberation is in flight.
+    pub fn observe_live(&self, input: &SensoryInput) -> Result<ObservationFrame, CoreError> {
+        let x_hat = self.fusion.fuse(input, &self.prev_self_trace)?;
+        let anokhin_surprise = l2_distance(&x_hat, &self.prev_expectation).clamp(0.0, 2.0);
+        let read_0 = self
+            .memory
+            .read_four_channels(&x_hat, &self.constitution, anokhin_surprise)?;
+        let cb_0 = self.circuit_breaker.apply(
+            &read_0.r_raw,
+            &read_0.episodic.a_all,
+            read_0.episodic.entropy_norm,
+            &self.constitution,
+            &self.memory.episodic,
+        )?;
+        let (fast_confidence, mode) = self.arbitrator.decide(
+            read_0.episodic.max_similarity,
+            read_0.gates[0],
+            read_0.episodic.entropy_norm,
+            cb_0.veto_intensity,
+        );
+        let novelty_delta = l2_distance(&cb_0.output, &read_0.r_2);
+        let duplex = self.duplex_gate.decide(&DuplexSignals {
+            veto_intensity: cb_0.veto_intensity,
+            anokhin_surprise,
+            novelty_delta,
+            user_speaking: input.user_speaking,
+            clause_completion: input.clause_completion,
+            backchannel_cue: input.backchannel_cue,
+        });
+        Ok(ObservationFrame {
+            input: input.clone(),
+            x_hat,
+            anokhin_surprise,
+            read_0,
+            cb_0,
+            fast_confidence,
+            mode,
+            duplex,
+        })
+    }
+
+    /// Commits a FastPath observation (or emergency reflex tick) directly through Stage 6.
+    pub fn commit_fast_observation(
+        &mut self,
+        obs: ObservationFrame,
+        reward: f32,
+    ) -> Result<StepOutput, CoreError> {
+        let y_star = obs.cb_0.output.clone();
+        self.working_memory.apply_fast_update(&y_star)?;
+        let a_bar_ep = obs.read_0.episodic.a_ep.clone();
+        self.finish_stages_5_and_6(
+            &obs.input,
+            reward,
+            obs.x_hat,
+            obs.anokhin_surprise,
+            obs.fast_confidence,
+            ComputeMode::FastPath,
+            0,
+            y_star,
+            a_bar_ep,
+            obs.read_0,
+            obs.cb_0,
+        )
+    }
+
+    /// Spawns a detached, cancellable background `Phi_theta` rule loop operating on a read-only
+    /// snapshot of memory so the 80 ms live observation loop never blocks.
+    #[must_use]
+    pub fn spawn_detached_rule_loop(
+        &self,
+        obs: ObservationFrame,
+        rule_op: Arc<dyn RuleOperator>,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<Result<DetachedDeliberationResult, CoreError>> {
+        let memory_snap = self.memory.clone();
+        let constitution = Arc::clone(&self.constitution);
+        let cb = self.circuit_breaker.clone();
+        let wm = self.working_memory.clone();
+
+        tokio::spawn(async move {
+            let h_res = wm.rule_h_res()?;
+            let mut x_streams = wm.seed_loop_state(&obs.x_hat);
+            let mut a_ep_sum = vec![0.0_f64; memory_snap.episodic.capacity()];
+            let mut steps_run = 0_usize;
+
+            for step in 1..=wm.l_max() {
+                if cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled { step });
+                }
+                let q_s = wm.project_query(&x_streams)?;
+                let read_s = memory_snap.read_four_channels(
+                    &q_s,
+                    &constitution,
+                    obs.anokhin_surprise,
+                )?;
+                let cb_s = cb.apply(
+                    &read_s.r_raw,
+                    &read_s.episodic.a_all,
+                    read_s.episodic.entropy_norm,
+                    &constitution,
+                    &memory_snap.episodic,
+                )?;
+                let delta = rule_op.apply(&q_s, &cb_s.output, step)?;
+                if cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled { step });
+                }
+                x_streams = wm.step_streams(&h_res, &x_streams, &delta)?;
+
+                for (acc, &a_val) in a_ep_sum.iter_mut().zip(read_s.episodic.a_ep.iter()) {
+                    *acc += f64::from(a_val);
+                }
+                steps_run = step;
+
+                let x_bar = wm.mean_stream(&x_streams);
+                let (_z, halt) = wm.should_halt(&x_bar);
+                if halt || step == wm.l_max() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+
+            let mut wm_final = wm;
+            let y_star = wm_final.finalize_rule_loop(x_streams.clone())?;
+            let inv_s = 1.0_f64 / (steps_run.max(1) as f64);
+            let a_bar_ep: Vec<f32> = a_ep_sum.into_iter().map(|v| (v * inv_s) as f32).collect();
+
+            Ok(DetachedDeliberationResult {
+                observation: obs,
+                y_star,
+                a_bar_ep,
+                final_streams: x_streams,
+                rule_steps_executed: steps_run,
+            })
+        })
+    }
+
+    /// Commits a completed background `Phi_theta` deliberation through Stage 6 (online learning,
+    /// repetition familiarity, and HeLa-Mem consolidation/promotion).
+    pub fn commit_detached_deliberation(
+        &mut self,
+        result: DetachedDeliberationResult,
+        reward: f32,
+    ) -> Result<StepOutput, CoreError> {
+        let _ = self
+            .working_memory
+            .finalize_rule_loop(result.final_streams)?;
+        let obs = result.observation;
+        self.finish_stages_5_and_6(
+            &obs.input,
+            reward,
+            obs.x_hat,
+            obs.anokhin_surprise,
+            obs.fast_confidence,
+            ComputeMode::RuleLoop,
+            result.rule_steps_executed,
+            result.y_star,
+            result.a_bar_ep,
+            obs.read_0,
+            obs.cb_0,
+        )
     }
 
     /// Executes Stages 1–6 synchronously for one 80 ms cognitive tick.
@@ -589,6 +779,8 @@ impl CognitiveCell {
         // Stage 4 tail: Anokhin next expectation template y_hat_t^exp = normalize(W_exp y_t^*)
         let next_exp_raw = self.w_expect.matvec(&y_star)?;
         let next_expectation = normalize_with_eps(&next_exp_raw);
+        // Predictive prefetch hint (InfLLM/InfiniGen style) for the next tick's expected region.
+        let _ = self.memory.engram.prefetch_hint(&next_expectation);
 
         // Stage 5: Full-duplex communication gate pi_t
         let novelty_delta = l2_distance(&y_star, &read_0.r_2);

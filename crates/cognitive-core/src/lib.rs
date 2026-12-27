@@ -14,14 +14,15 @@ pub mod error;
 pub mod interlock;
 pub mod math;
 pub mod memory;
+pub mod persistence;
 
 pub use arbitrator::{
     ComputeMode, DefaultRuleOperator, MhcConfig, MhcWorkingMemory, ReliabilityArbitrator,
     RuleOperator,
 };
 pub use cell::{
-    CognitiveCell, CognitiveConfig, MultimodalFusion, PromotionConfig, PromotionEvent,
-    SensoryInput, StepOutput,
+    CognitiveCell, CognitiveConfig, DetachedDeliberationResult, MultimodalFusion,
+    ObservationFrame, PromotionConfig, PromotionEvent, SensoryInput, StepOutput,
 };
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerOutput};
 pub use constitution::{ConstitutionalCore, ConstitutionalSlotSpec};
@@ -33,7 +34,9 @@ pub use interlock::{
 };
 pub use math::{DenseMatrix, EPS, SinkhornKnopp};
 pub use memory::cms_matrix::{CmsConfig, CmsIntuitionMatrix, HuberUpdateMetrics};
-pub use memory::engram::{StaticEngramBuilder, StaticEngramStore};
+pub use memory::engram::{
+    MmapEngramStore, StaticBaseMemory, StaticEngramBuilder, StaticEngramStore,
+};
 pub use memory::episodic::{EpisodicConfig, EpisodicMemory, EpisodicReadOutput, VictimSlot};
 pub use memory::familiarity::FamiliarityTracker;
 pub use memory::hebbian::CsrSparseGraph;
