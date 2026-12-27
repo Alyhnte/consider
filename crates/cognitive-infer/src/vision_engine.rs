@@ -191,6 +191,125 @@ impl StreamingVisionEngine {
         })
     }
 
+    /// Constructs a deterministic randomly-initialized `StreamingVisionEngine` directly from
+    /// a `VisionEncoderConfig` (without requiring a pre-saved disk checkpoint) for live video,
+    /// camera, and latency benchmarking across `nano` / `hd` / `uhd` presets.
+    pub fn new_deterministic(
+        cfg: VisionEncoderConfig,
+        quant_mode: QuantMode,
+    ) -> Result<Self, CoreError> {
+        cfg.validate()?;
+        let d = cfg.embed_dim;
+        let head_dim = d / cfg.num_heads;
+        let p_dim = cfg.patch_raw_dim();
+        let mut stats = QuantStats::default();
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+
+        let make_lin = |in_d: usize,
+                        out_d: usize,
+                        with_bias: bool,
+                        seed_ref: &mut u64,
+                        st: &mut QuantStats|
+         -> LinearLayer {
+            let scale = 1.0_f32 / (in_d.max(1) as f32).sqrt();
+            let mut row_major = Vec::with_capacity(out_d * in_d);
+            for _ in 0..(out_d * in_d) {
+                *seed_ref = seed_ref
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((*seed_ref >> 40) as f32) / ((1_u32 << 24) as f32);
+                row_major.push((u * 2.0 - 1.0) * scale);
+            }
+            let weight = WeightMatrix::from_row_major(row_major, out_d, in_d, quant_mode);
+            st.fp32_bytes += weight.fp32_bytes();
+            st.active_bytes += weight.active_bytes();
+            st.num_matrices += 1;
+            let bias = if with_bias {
+                Some(vec![0.0_f32; out_d])
+            } else {
+                None
+            };
+            LinearLayer { weight, bias }
+        };
+
+        let patch_proj = make_lin(p_dim, d, true, &mut seed, &mut stats);
+        let patch_refine = make_lin(d, d, true, &mut seed, &mut stats);
+        let stream_embed = vec![0.0_f32; 2 * d];
+        let merge_proj = make_lin(4 * d, d, true, &mut seed, &mut stats);
+
+        let mut blocks = Vec::with_capacity(cfg.num_layers);
+        for _ in 0..cfg.num_layers {
+            blocks.push(InferVisionBlock {
+                norm1_gamma: vec![1.0_f32; d],
+                w_q: make_lin(d, d, false, &mut seed, &mut stats),
+                w_k: make_lin(d, d, false, &mut seed, &mut stats),
+                w_v: make_lin(d, d, false, &mut seed, &mut stats),
+                w_o: make_lin(d, d, false, &mut seed, &mut stats),
+                norm2_gamma: vec![1.0_f32; d],
+                ffn_gate: make_lin(d, cfg.ffn_dim, false, &mut seed, &mut stats),
+                ffn_up: make_lin(d, cfg.ffn_dim, false, &mut seed, &mut stats),
+                ffn_down: make_lin(cfg.ffn_dim, d, false, &mut seed, &mut stats),
+            });
+        }
+
+        let final_norm_gamma = vec![1.0_f32; d];
+        let out_proj = make_lin(d, cfg.out_dim, true, &mut seed, &mut stats);
+        let salience_head = make_lin(cfg.out_dim, 1, true, &mut seed, &mut stats);
+
+        let mg = cfg.merged_grid_side();
+        let n_tok = 2 * mg * mg;
+        let half = head_dim / 2;
+        let quarter = head_dim / 4;
+        let mut rope_cos = Vec::with_capacity(n_tok * half);
+        let mut rope_sin = Vec::with_capacity(n_tok * half);
+        let m_per = mg * mg;
+        for idx in 0..n_tok {
+            let local = idx % m_per.max(1);
+            let gy = (local / mg.max(1)) as f32;
+            let gx = (local % mg.max(1)) as f32;
+            for i in 0..quarter {
+                let freq = 1.0_f32 / 1000.0_f32.powf((2 * i) as f32 / (half.max(1) as f32));
+                let th = gy * freq;
+                rope_cos.push(th.cos());
+                rope_sin.push(th.sin());
+            }
+            for i in 0..(half - quarter) {
+                let freq = 1.0_f32 / 1000.0_f32.powf((2 * i) as f32 / (half.max(1) as f32));
+                let th = gx * freq;
+                rope_cos.push(th.cos());
+                rope_sin.push(th.sin());
+            }
+        }
+
+        let preprocessor = FoveatedDualStreamPreprocessor::new(FoveaConfig {
+            stream_size: cfg.stream_size,
+            ..FoveaConfig::default()
+        })?;
+        let n_patches = cfg.num_patches_per_stream();
+        let global_cache = TemporalDeltaPatchCache::new(n_patches, p_dim, d, 0.025)?;
+        let fovea_cache = TemporalDeltaPatchCache::new(n_patches, p_dim, d, 0.025)?;
+
+        Ok(Self {
+            cfg,
+            quant_mode,
+            quant_stats: stats,
+            patch_proj,
+            patch_refine,
+            stream_embed,
+            merge_proj,
+            blocks,
+            final_norm_gamma,
+            out_proj,
+            salience_head,
+            rope_cos,
+            rope_sin,
+            head_dim,
+            preprocessor,
+            global_cache,
+            fovea_cache,
+        })
+    }
+
     #[must_use]
     pub fn config(&self) -> &VisionEncoderConfig {
         &self.cfg

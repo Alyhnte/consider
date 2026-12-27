@@ -6,6 +6,7 @@ pub mod codecs;
 pub mod playback;
 pub mod resampler;
 pub mod screen;
+pub mod video;
 
 pub use capture::{AudioDeviceInfo, LiveMicCapture, list_input_devices};
 pub use codecs::{
@@ -20,3 +21,4 @@ pub use screen::{
     LiveScreenCapture, MonitorInfo, RawVideoFrame, SyntheticCameraSource,
     capture_primary_screen_once, list_monitors,
 };
+pub use video::{DecodedVideoFrame, VideoFileStream, VideoProbeInfo, probe_video};

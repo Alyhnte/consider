@@ -15,15 +15,15 @@ use cognitive_core::{
     CognitiveCell, CognitiveConfig, ComputeMode, ConstitutionalCore, ConstitutionalSlotSpec,
     CoreError, DuplexPolicy, StaticEngramBuilder,
 };
-use cognitive_infer::{FullDuplexVoiceSession, QuantMode, SamplingConfig};
+use cognitive_infer::{FullDuplexVoiceSession, QuantMode, SamplingConfig, StreamingVisionEngine};
 use cognitive_media::{
     DefaultAudioCodec, LiveMicCapture, LiveScreenCapture, LiveSpeakerPlayback,
-    SyntheticCameraSource, capture_primary_screen_once, list_input_devices, list_monitors,
-    list_output_devices,
+    SyntheticCameraSource, VideoFileStream, capture_primary_screen_once, list_input_devices,
+    list_monitors, list_output_devices,
 };
 use cognitive_vision::{
-    FoveaConfig, FoveatedDualStreamPreprocessor, compute_laplacian_sharpness, compute_psnr_db,
-    extract_native_crop_chw, resample_chw_to_wh,
+    FoveaConfig, FoveatedDualStreamPreprocessor, VisionEncoderConfig, compute_laplacian_sharpness,
+    compute_psnr_db, extract_native_crop_chw, resample_chw_to_wh,
 };
 use cognitive_perception::{
     AudioFrameEncoder, EchoTracker, SyntacticEstimator, TextHashEncoder, TrainableRuleOperator,
@@ -40,6 +40,12 @@ struct CliOptions {
     list_devices: bool,
     list_monitors: bool,
     bench_vision: bool,
+    bench_video: Option<PathBuf>,
+    bench_live_screen: bool,
+    fps: f32,
+    max_frames: usize,
+    seconds: u64,
+    preset: String,
     live_mic: bool,
     live_chat: bool,
     sim_chat: bool,
@@ -62,6 +68,12 @@ fn parse_args() -> CliOptions {
         list_devices: false,
         list_monitors: false,
         bench_vision: false,
+        bench_video: None,
+        bench_live_screen: false,
+        fps: 4.0,
+        max_frames: 100,
+        seconds: 3,
+        preset: "nano".to_string(),
         live_mic: false,
         live_chat: false,
         sim_chat: false,
@@ -84,6 +96,38 @@ fn parse_args() -> CliOptions {
             "--list-devices" => opts.list_devices = true,
             "--list-monitors" => opts.list_monitors = true,
             "--bench-vision" => opts.bench_vision = true,
+            "--bench-video" => {
+                if let Some(v) = args.next() {
+                    opts.bench_video = Some(PathBuf::from(v));
+                }
+            }
+            "--bench-live-screen" => opts.bench_live_screen = true,
+            "--fps" => {
+                if let Some(v) = args.next()
+                    && let Ok(f) = v.parse::<f32>()
+                {
+                    opts.fps = f.clamp(0.5, 60.0);
+                }
+            }
+            "--max-frames" => {
+                if let Some(v) = args.next()
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    opts.max_frames = n.max(1);
+                }
+            }
+            "--seconds" => {
+                if let Some(v) = args.next()
+                    && let Ok(s) = v.parse::<u64>()
+                {
+                    opts.seconds = s.max(1);
+                }
+            }
+            "--preset" => {
+                if let Some(v) = args.next() {
+                    opts.preset = v;
+                }
+            }
             "--live-mic" => opts.live_mic = true,
             "--live-chat" => opts.live_chat = true,
             "--sim-chat" => opts.sim_chat = true,
@@ -127,7 +171,9 @@ fn parse_args() -> CliOptions {
                        cognitive-inspector --sim-chat --model-dir DIR [--int8] [--ticks N] [--prompt TEXT]\n  \
                        cognitive-inspector --live-omni --model-dir DIR [--screen] [--int8] [--ticks N] [--no-speaker]\n  \
                        cognitive-inspector --sim-omni --model-dir DIR [--int8] [--ticks N]\n  \
-                       cognitive-inspector --live-mic [--ticks N] | --list-devices | --list-monitors | --bench-vision"
+                       cognitive-inspector --live-mic [--ticks N] | --list-devices | --list-monitors | --bench-vision\n  \
+                       cognitive-inspector --bench-video FILE.mp4 [--fps 4] [--max-frames 100] [--preset nano|hd|uhd] [--int8]\n  \
+                       cognitive-inspector --bench-live-screen [--seconds 3] [--preset nano|hd] [--int8]"
                 );
                 std::process::exit(0);
             }
@@ -204,6 +250,12 @@ async fn main() -> Result<(), CoreError> {
     }
     if opts.bench_vision {
         return run_bench_vision();
+    }
+    if let Some(video_path) = opts.bench_video.clone() {
+        return run_bench_video(&video_path, &opts);
+    }
+    if opts.bench_live_screen {
+        return run_bench_live_screen(&opts).await;
     }
     if opts.web {
         let bind = format!("127.0.0.1:{}", opts.port);
@@ -955,5 +1007,230 @@ fn run_bench_vision() -> Result<(), CoreError> {
             cw, ch, psnr_str, fov_lap, glob_lap, prep_ms
         );
     }
+    Ok(())
+}
+
+fn build_vision_engine_for_bench(opts: &CliOptions) -> Result<StreamingVisionEngine, CoreError> {
+    let qmode = if opts.int8 {
+        QuantMode::Int8
+    } else {
+        QuantMode::Fp32
+    };
+    if let Some(ref dir) = opts.model_dir {
+        let vis_dir = if dir.join("vision.safetensors").exists() {
+            dir.clone()
+        } else {
+            dir.join("vision")
+        };
+        return StreamingVisionEngine::load(vis_dir, qmode);
+    }
+    let cfg = match opts.preset.as_str() {
+        "tiny" => VisionEncoderConfig::tiny_test(64),
+        "small" => VisionEncoderConfig::consider_vision_small(384),
+        "hd" => VisionEncoderConfig::consider_vision_hd(384),
+        "uhd" => VisionEncoderConfig::consider_vision_uhd(384),
+        _ => VisionEncoderConfig::consider_vision_nano(384),
+    };
+    StreamingVisionEngine::new_deterministic(cfg, qmode)
+}
+
+/// Streams real moving video frames from any `.mp4`/`.mkv`/`.webm` file through
+/// `StreamingVisionEngine` (`1:1` Fovea + Area-Box Global + `TemporalDeltaPatchCache`)
+/// and reports real dynamic latency, STC-Cacher hit rate, Fovea motion tracking, and scene cuts.
+fn run_bench_video(video_path: &PathBuf, opts: &CliOptions) -> Result<(), CoreError> {
+    let mut engine = build_vision_engine_for_bench(opts)?;
+    let mut stream = VideoFileStream::open(video_path, opts.fps)?;
+    let info = stream.info().clone();
+
+    println!(
+        "Real Video Stream Benchmark :: `{}` ({}x{}, {:.1}s @ {:.1} FPS, max_frames={})",
+        video_path.display(),
+        info.width,
+        info.height,
+        info.duration_secs,
+        opts.fps,
+        opts.max_frames
+    );
+    println!(
+        "Engine :: preset={} | stream={}x{} patch={} | mode={:?} ({:.2}x, {:.2} MB) | 1:1 Fovea={} AreaBox={}",
+        opts.preset,
+        engine.config().stream_size,
+        engine.config().stream_size,
+        engine.config().patch_size,
+        engine.quant_mode(),
+        engine.quant_stats().compression_ratio(),
+        engine.quant_stats().active_bytes as f64 / (1024.0 * 1024.0),
+        engine.fovea_config().native_1to1,
+        engine.fovea_config().area_downsample_global,
+    );
+
+    let mut latencies_ms: Vec<f64> = Vec::new();
+    let mut hit_rates: Vec<f32> = Vec::new();
+    let mut motions: Vec<(usize, f32, f32, [f32; 2], f32)> = Vec::new();
+    let mut min_fx = 1.0_f32;
+    let mut max_fx = 0.0_f32;
+    let mut min_fy = 1.0_f32;
+    let mut max_fy = 0.0_f32;
+
+    while latencies_ms.len() < opts.max_frames {
+        let Some(frame) = stream.next_frame()? else {
+            break;
+        };
+        let out = engine.encode_rgb_frame(frame.width, frame.height, &frame.rgb, None)?;
+        let lat_ms = out.latency_us as f64 / 1000.0;
+        latencies_ms.push(lat_ms);
+        if frame.frame_index > 0 {
+            hit_rates.push(out.cache_hit_rate);
+            motions.push((
+                frame.frame_index,
+                frame.timestamp_secs,
+                out.motion_delta,
+                out.fovea_center,
+                out.cache_hit_rate,
+            ));
+        }
+        min_fx = min_fx.min(out.fovea_center[0]);
+        max_fx = max_fx.max(out.fovea_center[0]);
+        min_fy = min_fy.min(out.fovea_center[1]);
+        max_fy = max_fy.max(out.fovea_center[1]);
+    }
+
+    if latencies_ms.is_empty() {
+        return Err(CoreError::InvalidData(
+            "video stream yielded zero frames".into(),
+        ));
+    }
+
+    let n = latencies_ms.len();
+    let avg_ms = latencies_ms.iter().sum::<f64>() / (n as f64);
+    let mut sorted = latencies_ms.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let p50 = sorted[n / 2];
+    let p95 = sorted[((n - 1) * 95) / 100];
+    let p99 = sorted[((n - 1) * 99) / 100];
+
+    let avg_hit = if hit_rates.is_empty() {
+        0.0
+    } else {
+        hit_rates.iter().sum::<f32>() / (hit_rates.len() as f32) * 100.0
+    };
+    let min_hit = hit_rates.iter().copied().fold(1.0_f32, f32::min) * 100.0;
+    let max_hit = hit_rates.iter().copied().fold(0.0_f32, f32::max) * 100.0;
+    let avg_motion = if motions.is_empty() {
+        0.0
+    } else {
+        motions.iter().map(|m| m.2).sum::<f32>() / (motions.len() as f32)
+    };
+
+    println!("\n--- Real Video Aggregate Metrics ({n} decoded frames) ---");
+    println!(
+        "  Latency (ms)   : avg={avg_ms:.2} | p50={p50:.2} | p95={p95:.2} | p99={p99:.2}  (80ms budget: {:.1}% | 320ms 3.1Hz budget: {:.1}%)",
+        (avg_ms / 80.0) * 100.0,
+        (avg_ms / 320.0) * 100.0
+    );
+    println!(
+        "  STC-Cacher Hit : avg={avg_hit:.1}% | min(active cut)={min_hit:.1}% | max(calm)={max_hit:.1}%"
+    );
+    println!(
+        "  Fovea Tracking : X=[{min_fx:.3}..{max_fx:.3}] (span={:.3}) | Y=[{min_fy:.3}..{max_fy:.3}] (span={:.3})",
+        max_fx - min_fx,
+        max_fy - min_fy
+    );
+    println!("  Anokhin Motion : mean_delta={avg_motion:.4}");
+
+    motions.sort_by(|a, b| b.2.total_cmp(&a.2));
+    println!("\n--- Top 5 Scene Transitions / High-Motion Peaks (Anokhin Visual Surprise) ---");
+    for &(idx, ts, delta, center, hit) in motions.iter().take(5) {
+        println!(
+            "  frame {:>3} (t={:>5.2}s) | motion_delta={delta:.4} | fovea=({:.2}, {:.2}) | cache_hit={:>5.1}%",
+            idx,
+            ts,
+            center[0],
+            center[1],
+            hit * 100.0
+        );
+    }
+    Ok(())
+}
+
+/// Runs a live multi-second `LiveScreenCapture` (`xcap` -> lock-free `rtrb` ring) benchmark
+/// on the primary OS monitor alongside a real 80 ms cognitive tick loop to prove zero-stall
+/// continuous capture, real FPS, and live STC-Cacher reuse.
+async fn run_bench_live_screen(opts: &CliOptions) -> Result<(), CoreError> {
+    use std::time::Instant;
+
+    let mut engine = build_vision_engine_for_bench(opts)?;
+    let target_fps = (opts.fps.round() as u32).clamp(1, 15);
+    let mut cap = LiveScreenCapture::start_primary(target_fps)?;
+    let (mw, mh) = cap.dimensions();
+    let total_ticks = ((opts.seconds * 1000) / 80).max(5);
+
+    println!(
+        "Live Continuous OS Screen Stream Benchmark :: {} ({}x{}, target {} FPS, {}s / {} cognitive 80ms ticks)",
+        cap.monitor_name(),
+        mw,
+        mh,
+        target_fps,
+        opts.seconds,
+        total_ticks
+    );
+    println!(
+        "Engine :: preset={} | stream={}x{} | mode={:?} | 1:1 Fovea={}",
+        opts.preset,
+        engine.config().stream_size,
+        engine.config().stream_size,
+        engine.quant_mode(),
+        engine.fovea_config().native_1to1
+    );
+
+    let mut frames_encoded = 0_usize;
+    let mut encode_ms_list = Vec::new();
+    let mut tick_ms_list = Vec::new();
+    let mut hit_rates = Vec::new();
+    let start = Instant::now();
+
+    for _ in 0..total_ticks {
+        let t_tick = Instant::now();
+        if let Some(frame) = cap.drain_latest() {
+            let out = engine.encode_rgba_frame(
+                frame.width as usize,
+                frame.height as usize,
+                &frame.rgba,
+                None,
+            )?;
+            let ems = out.latency_us as f64 / 1000.0;
+            encode_ms_list.push(ems);
+            if frames_encoded > 0 {
+                hit_rates.push(out.cache_hit_rate);
+            }
+            frames_encoded += 1;
+        }
+        let elapsed_ms = t_tick.elapsed().as_secs_f64() * 1000.0;
+        tick_ms_list.push(elapsed_ms);
+        if elapsed_ms < 80.0 {
+            tokio::time::sleep(Duration::from_millis((80.0 - elapsed_ms) as u64)).await;
+        }
+    }
+
+    let wall_s = start.elapsed().as_secs_f64().max(1e-3);
+    let avg_enc = if encode_ms_list.is_empty() {
+        0.0
+    } else {
+        encode_ms_list.iter().sum::<f64>() / (encode_ms_list.len() as f64)
+    };
+    let max_tick = tick_ms_list.iter().copied().fold(0.0_f64, f64::max);
+    let avg_hit = if hit_rates.is_empty() {
+        0.0
+    } else {
+        hit_rates.iter().sum::<f32>() / (hit_rates.len() as f32) * 100.0
+    };
+
+    println!("\n--- Live Screen Stream Results ({wall_s:.2}s) ---");
+    println!(
+        "  OS Capture     : encoded={frames_encoded} frames ({:.2} effective FPS) via lock-free rtrb ring",
+        frames_encoded as f64 / wall_s
+    );
+    println!("  Vision Encode  : avg={avg_enc:.2} ms | max_tick_work={max_tick:.2} ms (80 ms tick loop)");
+    println!("  STC-Cacher Hit : avg={avg_hit:.1}% across live desktop frames");
     Ok(())
 }

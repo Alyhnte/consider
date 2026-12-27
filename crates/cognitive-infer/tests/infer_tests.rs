@@ -716,3 +716,103 @@ fn omni_lm_vision_conditioning_matches_burn_exact() {
         "vision embedding must meaningfully shift LM logits (got {max_effect})"
     );
 }
+
+/// Deterministic 30-frame multi-scene moving video regression test verifying:
+/// 1. Scene 1 (frames 0..10): Fovea tracks a bright moving object smoothly from left to right
+/// 2. Scene Cut (frame 10): Anokhin visual surprise (`motion_delta`) spikes sharply on abrupt cut
+/// 3. Scene 2 (frames 11..20): STC-Cacher recovers rapidly to >95% patch reuse on static hold
+/// 4. Scene 3 (frames 21..29): Fovea locks onto a localized alert pulsing in the bottom-right
+#[test]
+fn multi_frame_moving_video_tracking_scene_cut_and_cacher_behavior() {
+    let cfg = VisionEncoderConfig::consider_vision_nano(64);
+    let mut eng = StreamingVisionEngine::new_deterministic(cfg, QuantMode::Int8).unwrap();
+    let (w, h) = (320_usize, 180_usize);
+
+    let render_frame = |bg: [u8; 3], box_rect: Option<(usize, usize, usize, usize, [u8; 3])>| {
+        let mut rgb = vec![0_u8; w * h * 3];
+        for px in rgb.as_chunks_mut::<3>().0 {
+            px[0] = bg[0];
+            px[1] = bg[1];
+            px[2] = bg[2];
+        }
+        if let Some((x0, y0, bw, bh, col)) = box_rect {
+            for y in y0..(y0 + bh).min(h) {
+                for x in x0..(x0 + bw).min(w) {
+                    let p = (y * w + x) * 3;
+                    rgb[p] = col[0];
+                    rgb[p + 1] = col[1];
+                    rgb[p + 2] = col[2];
+                }
+            }
+        }
+        rgb
+    };
+
+    // Scene 1: object moves left (x=20) -> right (x=240) across frames 0..10
+    let mut scene1_centers_x = Vec::new();
+    let mut scene1_calm_motion = 0.0_f32;
+    for t in 0..10 {
+        let x0 = 20 + t * 24;
+        let rgb = render_frame([18, 22, 30], Some((x0, 70, 48, 40, [245, 220, 60])));
+        let out = eng.encode_rgb_frame(w, h, &rgb, None).unwrap();
+        scene1_centers_x.push(out.fovea_center[0]);
+        if t > 0 {
+            scene1_calm_motion += out.motion_delta / 9.0;
+        }
+    }
+    assert!(
+        scene1_centers_x[2] < 0.45 && scene1_centers_x[9] > 0.65,
+        "Fovea should track moving object left->right across frames, got {:?}",
+        scene1_centers_x
+    );
+
+    // Frame 10: Abrupt scene cut to a bright sky scene -> Anokhin surprise spike!
+    let scene2_rgb = render_frame([210, 225, 240], Some((130, 50, 60, 60, [40, 120, 200])));
+    let cut_out = eng.encode_rgb_frame(w, h, &scene2_rgb, None).unwrap();
+    assert!(
+        cut_out.motion_delta > scene1_calm_motion * 5.0 && cut_out.motion_delta > 0.35,
+        "Scene cut must trigger strong Anokhin visual surprise spike: cut={:.4} vs calm={:.4}",
+        cut_out.motion_delta,
+        scene1_calm_motion
+    );
+
+    // Scene 2 hold (frames 11..20): static scene -> STC-Cacher hits ~100%, motion drops to 0
+    let mut hold_hit = 0.0_f32;
+    let mut hold_motion = 1.0_f32;
+    for _ in 11..20 {
+        let out = eng.encode_rgb_frame(w, h, &scene2_rgb, None).unwrap();
+        hold_hit = out.cache_hit_rate;
+        hold_motion = out.motion_delta;
+    }
+    assert!(
+        hold_hit > 0.95 && hold_motion < 1e-4,
+        "Static hold after scene cut must recover STC-Cacher reuse: hit={:.2}, motion={:.4}",
+        hold_hit,
+        hold_motion
+    );
+
+    // Scene 3 (frames 21..29): localized red alert pulsing in bottom-right corner
+    let mut last_alert = None;
+    for t in 0..9 {
+        let col = if t % 2 == 0 {
+            [245, 25, 25]
+        } else {
+            [90, 20, 20]
+        };
+        let rgb = render_frame([210, 225, 240], Some((240, 125, 64, 48, col)));
+        last_alert = Some(eng.encode_rgb_frame(w, h, &rgb, None).unwrap());
+    }
+    let alert_out = last_alert.unwrap();
+    assert!(
+        alert_out.fovea_center[0] > 0.65 && alert_out.fovea_center[1] > 0.65,
+        "Fovea should lock onto pulsing bottom-right alert, got {:?}",
+        alert_out.fovea_center
+    );
+    // On Global (320x180), ~94% of patches are static; on 1:1 Fovea (64x64) locked directly
+    // onto the 64x48 pulsing alert, most Fovea patches change -> combined reuse ~50%+.
+    assert!(
+        alert_out.cache_hit_rate > 0.45,
+        "Localized pulsing corner should reuse static Global background (~50%+ combined), got {:.2}",
+        alert_out.cache_hit_rate
+    );
+}
