@@ -176,7 +176,7 @@ def main() -> None:
         state_json_path = args.resume / "train_state.json"
         if state_json_path.is_file():
             try:
-                state_meta = json.loads(state_json_path.read_text(encoding="utf-8"))
+                state_meta = json.loads(state_json_path.read_text(encoding="utf-8-sig"))
                 start_step = int(state_meta.get("step", 0))
             except Exception as exc:
                 print(f"[train_1b_rocm] Warning: failed to read {state_json_path}: {exc}", flush=True)
