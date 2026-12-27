@@ -7,8 +7,12 @@ authors.workspace = true
 description = "Live 80 ms full-duplex cognitive telemetry inspector CLI for cognitive-core"
 
 [dependencies]
+cognitive-actions = { path = "../cognitive-actions" }
 cognitive-core = { path = "../cognitive-core" }
 cognitive-media = { path = "../cognitive-media" }
 cognitive-perception = { path = "../cognitive-perception" }
 cognitive-runtime = { path = "../cognitive-runtime" }
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true

@@ -5,6 +5,7 @@ members = [
     "crates/cognitive-runtime",
     "crates/cognitive-perception",
     "crates/cognitive-media",
+    "crates/cognitive-actions",
     "crates/cognitive-inspector",
 ]
 resolver = "2"
@@ -24,8 +25,9 @@ memmap2 = "0.9"
 pollster = "0.4"
 rtrb = "0.4"
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1.43", features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
+tokio = { version = "1.43", features = ["rt", "rt-multi-thread", "sync", "macros", "time", "net", "io-util", "signal"] }
 tokio-util = "0.7"
 wgpu = "24"
 rand = "0.8"

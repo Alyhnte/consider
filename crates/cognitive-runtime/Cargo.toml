@@ -8,8 +8,13 @@ description = "Lock-free 80 ms full-duplex media ring buffers and non-blocking a
 
 [dependencies]
 cognitive-core = { path = "../cognitive-core" }
+cognitive-perception = { path = "../cognitive-perception" }
 crossbeam-channel.workspace = true
 rtrb.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

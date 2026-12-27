@@ -3,10 +3,15 @@
 
 pub mod capture;
 pub mod codecs;
+pub mod playback;
 pub mod resampler;
 
 pub use capture::{AudioDeviceInfo, LiveMicCapture, list_input_devices};
 pub use codecs::{
     AudioCodec, DefaultAudioCodec, DefaultVisionCodec, LinearNeuralAdapter, VisionCodec,
+};
+pub use playback::{
+    AudioOutputDeviceInfo, CueKind, LiveSpeakerPlayback, list_output_devices, synthesize_cue_16k,
+    upsample_mono_from_16k,
 };
 pub use resampler::LinearMonoResampler;

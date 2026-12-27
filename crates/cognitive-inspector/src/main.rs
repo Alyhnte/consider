@@ -13,7 +13,9 @@ use cognitive_core::{
     CognitiveCell, CognitiveConfig, ComputeMode, ConstitutionalCore, ConstitutionalSlotSpec,
     CoreError, DuplexPolicy, StaticEngramBuilder,
 };
-use cognitive_media::{DefaultAudioCodec, LiveMicCapture, list_input_devices};
+use cognitive_media::{
+    DefaultAudioCodec, LiveMicCapture, list_input_devices, list_output_devices,
+};
 use cognitive_perception::{
     AudioFrameEncoder, EchoTracker, SyntacticEstimator, TextHashEncoder, TrainableRuleOperator,
     VisionFrameEncoder,
@@ -28,6 +30,8 @@ struct CliOptions {
     color: bool,
     list_devices: bool,
     live_mic: bool,
+    web: bool,
+    port: u16,
 }
 
 fn parse_args() -> CliOptions {
@@ -37,6 +41,8 @@ fn parse_args() -> CliOptions {
         color: true,
         list_devices: false,
         live_mic: false,
+        web: false,
+        port: 7878,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -46,6 +52,14 @@ fn parse_args() -> CliOptions {
             "--no-color" => opts.color = false,
             "--list-devices" => opts.list_devices = true,
             "--live-mic" => opts.live_mic = true,
+            "--web" => opts.web = true,
+            "--port" => {
+                if let Some(v) = args.next()
+                    && let Ok(p) = v.parse::<u16>()
+                {
+                    opts.port = p;
+                }
+            }
             "--ticks" => {
                 if let Some(v) = args.next()
                     && let Ok(n) = v.parse::<usize>()
@@ -56,7 +70,7 @@ fn parse_args() -> CliOptions {
             "--help" | "-h" => {
                 println!(
                     "cognitive-inspector — Live 80 ms full-duplex cognitive telemetry dashboard\n\
-                     USAGE:\n  cognitive-inspector [--demo] [--live-mic] [--list-devices] [--ticks N] [--fast] [--no-color]"
+                     USAGE:\n  cognitive-inspector [--demo] [--web --port 7878] [--live-mic] [--list-devices] [--ticks N] [--fast] [--no-color]"
                 );
                 std::process::exit(0);
             }
@@ -102,14 +116,32 @@ fn format_mode(mode: ComputeMode, color: bool) -> String {
 async fn main() -> Result<(), CoreError> {
     let opts = parse_args();
     if opts.list_devices {
-        let devices = list_input_devices()?;
-        println!("OS Audio Input Devices ({}):", devices.len());
-        for (i, d) in devices.iter().enumerate() {
+        let inputs = list_input_devices()?;
+        println!("OS Audio Input Devices ({}):", inputs.len());
+        for (i, d) in inputs.iter().enumerate() {
             println!(
                 "  [{i}] {} ({} Hz, {} ch)",
                 d.name, d.default_sample_rate, d.channels
             );
         }
+        let outputs = list_output_devices()?;
+        println!("OS Audio Output Devices ({}):", outputs.len());
+        for (i, d) in outputs.iter().enumerate() {
+            println!(
+                "  [{i}] {} ({} Hz, {} ch)",
+                d.name, d.default_sample_rate, d.channels
+            );
+        }
+        return Ok(());
+    }
+    if opts.web {
+        let bind = format!("127.0.0.1:{}", opts.port);
+        let server = cognitive_inspector::web::start_dashboard(&bind).await?;
+        println!("consider :: Live Browser Telemetry & BLAKE3 Approval Dashboard running at:");
+        println!("  http://{}", server.addr);
+        println!("Press Ctrl+C to stop.");
+        let _ = tokio::signal::ctrl_c().await;
+        server.shutdown();
         return Ok(());
     }
     if opts.live_mic {

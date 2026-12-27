@@ -1,0 +1,14 @@
+[package]
+name = "cognitive-actions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Cryptographically gated external action executor requiring single-use BLAKE3 ApprovedAction capability tokens"
+
+[dependencies]
+blake3.workspace = true
+cognitive-core = { path = "../cognitive-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
