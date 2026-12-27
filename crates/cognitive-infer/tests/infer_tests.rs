@@ -643,3 +643,76 @@ fn hd_256_and_uhd_384_streaming_vision_int8_1080p_latency_benchmark() {
         );
     }
 }
+
+/// Proves 3-modality visual fusion inside `OmniLmEngine::step_tick_with_vision` matches
+/// Burn `CognitiveLm::forward_train_with_vision` to `< 1e-4` and genuinely conditions LM logits.
+#[test]
+fn omni_lm_vision_conditioning_matches_burn_exact() {
+    let device = Default::default();
+    let cfg = CognitiveLmConfig::tiny_test(64);
+    let burn_lm = CognitiveLm::<CpuBackend>::new(&cfg, &device);
+    let tmp = TempDir::new().unwrap();
+    save_lm_safetensors(&burn_lm, &cfg, tmp.path()).unwrap();
+
+    let seq_len = 3;
+    let text_ids_i32 = [1_i32, 7, 15];
+    let u_ids_i32 = [3_i32, 11, 21];
+    let a_ids_i32 = [2_i32, 5, 9];
+    let vis_vals: Vec<f32> = (0..(seq_len * cfg.d_model))
+        .map(|i| ((i % 17) as f32 / 17.0) * 1.4 - 0.7)
+        .collect();
+
+    let t_t = Tensor::<CpuBackend, 1, Int>::from_ints(text_ids_i32, &device).reshape([1, seq_len]);
+    let u_t: Vec<_> = (0..cfg.num_audio_codebooks)
+        .map(|_| Tensor::<CpuBackend, 1, Int>::from_ints(u_ids_i32, &device).reshape([1, seq_len]))
+        .collect();
+    let a_t: Vec<_> = (0..cfg.num_audio_codebooks)
+        .map(|_| Tensor::<CpuBackend, 1, Int>::from_ints(a_ids_i32, &device).reshape([1, seq_len]))
+        .collect();
+    let v_t = Tensor::<CpuBackend, 1>::from_floats(vis_vals.as_slice(), &device)
+        .reshape([1, seq_len, cfg.d_model]);
+
+    let burn_vis_out = burn_lm.forward_train_with_vision(t_t.clone(), &u_t, &a_t, &a_t, Some(v_t), 0, 0);
+    let burn_novis_out = burn_lm.forward_train(t_t, &u_t, &a_t, &a_t, 0, 0);
+    let burn_vis_logits: Vec<f32> = burn_vis_out
+        .text_logits
+        .into_data()
+        .convert::<f32>()
+        .into_vec()
+        .unwrap();
+    let burn_novis_logits: Vec<f32> = burn_novis_out
+        .text_logits
+        .into_data()
+        .convert::<f32>()
+        .into_vec()
+        .unwrap();
+
+    let mut eng = OmniLmEngine::load(tmp.path(), QuantMode::Fp32).unwrap();
+    let mut cache = eng.create_cache();
+    let greedy = SamplingConfig::default();
+
+    let mut max_diff = 0.0_f32;
+    let mut max_effect = 0.0_f32;
+    for t in 0..seq_len {
+        let u_step = vec![u_ids_i32[t] as u32; cfg.num_audio_codebooks];
+        let a_step = vec![a_ids_i32[t] as u32; cfg.num_audio_codebooks];
+        let v_slice = &vis_vals[t * cfg.d_model..(t + 1) * cfg.d_model];
+        let out = eng
+            .step_tick_with_vision(&mut cache, text_ids_i32[t] as u32, &u_step, &a_step, Some(v_slice), 0, &greedy)
+            .unwrap();
+        let ref_slice = &burn_vis_logits[t * cfg.vocab_size..(t + 1) * cfg.vocab_size];
+        let novis_slice = &burn_novis_logits[t * cfg.vocab_size..(t + 1) * cfg.vocab_size];
+        for ((&a, &b), &nv) in out.text_logits.iter().zip(ref_slice.iter()).zip(novis_slice.iter()) {
+            max_diff = max_diff.max((a - b).abs());
+            max_effect = max_effect.max((a - nv).abs());
+        }
+    }
+    assert!(
+        max_diff < 1e-4,
+        "OmniLmEngine vision fusion drift vs Burn: {max_diff}"
+    );
+    assert!(
+        max_effect > 1e-2,
+        "vision embedding must meaningfully shift LM logits (got {max_effect})"
+    );
+}

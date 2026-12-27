@@ -4,10 +4,185 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use image::{ImageFormat, RgbImage};
 use serde::Deserialize;
 
 use cognitive_core::CoreError;
 use cognitive_media::LinearMonoResampler;
+
+/// One synchronized vision training sample from a `.jsonl` manifest (`vision_manifest.jsonl`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct VisionManifestEntry {
+    /// Path to a PNG/JPEG/BMP/WebP image file (relative to the manifest file's directory or absolute).
+    pub image: String,
+    /// Optional caption / OCR / UI description aligned with the image for 3-modality LM training.
+    #[serde(default)]
+    pub caption: Option<String>,
+    /// Optional target visual salience/urgency score in `[0, 1]` (default `0.25`).
+    #[serde(default)]
+    pub salience: Option<f32>,
+    /// Optional explicit Fovea focus center `[cx, cy]` in `[0, 1] x [0, 1]`.
+    #[serde(default)]
+    pub focus: Option<[f32; 2]>,
+}
+
+/// Decoded RGB24 image sample ready for `FoveatedDualStreamPreprocessor` + `ConsiderVisionEncoder`.
+#[derive(Debug, Clone)]
+pub struct LoadedVisionSample {
+    pub width: usize,
+    pub height: usize,
+    pub rgb: Vec<u8>,
+    pub caption: Option<String>,
+    pub salience: f32,
+    pub focus: Option<[f32; 2]>,
+}
+
+/// Loads real PNG/JPEG/BMP/WebP images from:
+/// 1. A `.jsonl` manifest (`VisionManifestEntry` lines),
+/// 2. A directory of images (recursively scanned and sorted), or
+/// 3. A single image file.
+pub fn load_vision_dataset(
+    path: impl AsRef<Path>,
+    max_samples: usize,
+) -> Result<Vec<LoadedVisionSample>, CoreError> {
+    let path = path.as_ref();
+    let mut out = Vec::new();
+
+    if path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+    {
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let content = fs::read_to_string(path)
+            .map_err(|e| CoreError::Io(format!("read vision manifest failed: {e}")))?;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let entry: VisionManifestEntry = serde_json::from_str(trimmed)
+                .map_err(|e| CoreError::InvalidData(format!("invalid vision manifest line: {e}")))?;
+            let img_path = {
+                let p = PathBuf::from(&entry.image);
+                if p.is_absolute() { p } else { base_dir.join(p) }
+            };
+            let (width, height, rgb) = decode_rgb24_image(&img_path)?;
+            let salience = entry
+                .salience
+                .unwrap_or_else(|| estimate_red_alert_salience(&rgb))
+                .clamp(0.0, 1.0);
+            out.push(LoadedVisionSample {
+                width,
+                height,
+                rgb,
+                caption: entry.caption.filter(|c| !c.trim().is_empty()),
+                salience,
+                focus: entry.focus,
+            });
+            if max_samples > 0 && out.len() >= max_samples {
+                break;
+            }
+        }
+    } else {
+        let mut img_paths = Vec::new();
+        if path.is_dir() {
+            collect_image_paths(path, &mut img_paths)?;
+            img_paths.sort();
+        } else {
+            img_paths.push(path.to_path_buf());
+        }
+        for p in img_paths {
+            let (width, height, rgb) = decode_rgb24_image(&p)?;
+            let salience = estimate_red_alert_salience(&rgb);
+            out.push(LoadedVisionSample {
+                width,
+                height,
+                rgb,
+                caption: None,
+                salience,
+                focus: None,
+            });
+            if max_samples > 0 && out.len() >= max_samples {
+                break;
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return Err(CoreError::InvalidData(
+            "vision dataset contained zero readable images".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Writes an RGB24 buffer to a real PNG file (used by fixtures, tests, and `demo-pipeline`).
+pub fn write_png_rgb(
+    path: impl AsRef<Path>,
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+) -> Result<(), CoreError> {
+    let img = RgbImage::from_raw(width, height, rgb.to_vec()).ok_or_else(|| {
+        CoreError::DimensionMismatch {
+            expected: (width as usize) * (height as usize) * 3,
+            actual: rgb.len(),
+            context: "write_png_rgb",
+        }
+    })?;
+    img.save_with_format(path.as_ref(), ImageFormat::Png)
+        .map_err(|e| CoreError::Io(format!("failed writing PNG {}: {e}", path.as_ref().display())))
+}
+
+fn decode_rgb24_image(path: &Path) -> Result<(usize, usize, Vec<u8>), CoreError> {
+    let img = image::open(path)
+        .map_err(|e| CoreError::Io(format!("failed decoding image {}: {e}", path.display())))?;
+    let rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    Ok((w as usize, h as usize, rgb.into_raw()))
+}
+
+fn collect_image_paths(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CoreError> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| CoreError::Io(format!("read image dir failed: {e}")))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_image_paths(&p, out)?;
+        } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            let e = ext.to_ascii_lowercase();
+            if matches!(e.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp") {
+                out.push(p);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Heuristic default salience prior when a raw image directory has no explicit labels.
+fn estimate_red_alert_salience(rgb: &[u8]) -> f32 {
+    if rgb.len() < 3 {
+        return 0.2;
+    }
+    let mut alert_px = 0_usize;
+    let total = rgb.len() / 3;
+    let step = (total / 4096).max(1);
+    let mut sampled = 0_usize;
+    for idx in (0..total).step_by(step) {
+        let off = idx * 3;
+        let r = rgb[off];
+        let g = rgb[off + 1];
+        let b = rgb[off + 2];
+        if r > 180 && g < 80 && b < 80 {
+            alert_px += 1;
+        }
+        sampled += 1;
+    }
+    let ratio = (alert_px as f32) / (sampled.max(1) as f32);
+    (0.15 + ratio * 3.0).clamp(0.1, 0.95)
+}
 
 /// One synchronized full-duplex 80 ms training sample from `duplex_manifest.jsonl`.
 #[derive(Debug, Clone, Deserialize)]

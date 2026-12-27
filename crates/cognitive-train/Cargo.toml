@@ -20,6 +20,7 @@ cognitive-lm = { path = "../cognitive-lm" }
 cognitive-media = { path = "../cognitive-media" }
 cognitive-tokenizer = { path = "../cognitive-tokenizer" }
 cognitive-vision = { path = "../cognitive-vision" }
+image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

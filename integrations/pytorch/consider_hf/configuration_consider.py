@@ -97,3 +97,54 @@ class ConsiderAudioCodecConfig:
     def from_json(cls, path: str | Path) -> "ConsiderAudioCodecConfig":
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         return cls(**data)
+
+
+@dataclass
+class ConsiderVisionConfig:
+    """Exact 1:1 mirror of Rust `cognitive_vision::VisionEncoderConfig`."""
+
+    stream_size: int = 256
+    patch_size: int = 16
+    embed_dim: int = 256
+    num_layers: int = 4
+    num_heads: int = 8
+    ffn_dim: int = 640
+    out_dim: int = 384
+
+    @property
+    def grid_side(self) -> int:
+        return self.stream_size // self.patch_size
+
+    @property
+    def num_patches_per_stream(self) -> int:
+        g = self.grid_side
+        return g * g
+
+    @property
+    def merged_grid_side(self) -> int:
+        return self.grid_side // 2
+
+    @property
+    def patch_raw_dim(self) -> int:
+        return 3 * self.patch_size * self.patch_size
+
+    def to_dict(self) -> dict[str, int]:
+        return asdict(self)
+
+    @classmethod
+    def from_json(cls, path: str | Path) -> "ConsiderVisionConfig":
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls(**data)
+
+    @classmethod
+    def preset(cls, name: str, out_dim: int = 384) -> "ConsiderVisionConfig":
+        presets: dict[str, dict[str, int]] = {
+            "tiny": dict(stream_size=32, patch_size=8, embed_dim=48, num_layers=2, num_heads=4, ffn_dim=96),
+            "nano": dict(stream_size=64, patch_size=8, embed_dim=192, num_layers=4, num_heads=6, ffn_dim=512),
+            "small": dict(stream_size=128, patch_size=8, embed_dim=384, num_layers=6, num_heads=8, ffn_dim=1024),
+            "hd": dict(stream_size=256, patch_size=16, embed_dim=256, num_layers=4, num_heads=8, ffn_dim=640),
+            "uhd": dict(stream_size=384, patch_size=16, embed_dim=384, num_layers=6, num_heads=8, ffn_dim=1024),
+        }
+        if name not in presets:
+            raise ValueError(f"Unknown vision preset `{name}`. Choose from {list(presets.keys())}")
+        return cls(out_dim=out_dim, **presets[name])

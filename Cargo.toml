@@ -29,6 +29,7 @@ burn = { version = "0.20.1", default-features = false, features = ["std", "ndarr
 bytemuck = { version = "1.21", features = ["derive"] }
 cpal = "0.15"
 crossbeam-channel = "0.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
 memmap2 = "0.9"
 pollster = "0.4"
 rtrb = "0.4"

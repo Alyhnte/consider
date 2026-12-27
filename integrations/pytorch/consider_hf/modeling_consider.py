@@ -22,7 +22,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 
-from .configuration_consider import ConsiderAudioCodecConfig, ConsiderConfig
+from .configuration_consider import (
+    ConsiderAudioCodecConfig,
+    ConsiderConfig,
+    ConsiderVisionConfig,
+)
 
 try:
     import blake3 as _blake3_mod  # optional python blake3 package
@@ -221,6 +225,7 @@ class ConsiderForOmniLM(_BaseModel):
         input_ids: torch.Tensor,
         user_audio_ids: list[torch.Tensor] | None = None,
         agent_audio_ids: list[torch.Tensor] | None = None,
+        vision_embeds: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
         audio_labels: list[torch.Tensor] | None = None,
         duplex_labels: torch.Tensor | None = None,
@@ -236,6 +241,8 @@ class ConsiderForOmniLM(_BaseModel):
         if agent_audio_ids is not None:
             for emb, ids in zip(self.agent_audio_embeds, agent_audio_ids):
                 fused = fused + emb(ids)
+        if vision_embeds is not None:
+            fused = fused + vision_embeds
 
         x_streams = fused.unsqueeze(1).expand(-1, self.config.mhc_streams, -1, -1).contiguous()
         for blk in self.blocks:
@@ -511,3 +518,219 @@ def load_consider_codec_safetensors(in_dir: str | Path) -> ConsiderAudioCodec:
             _get_linear(tensors, f"rfsq.s{k}.out_proj", st.out_proj)
             st.scale.copy_(tensors[f"rfsq.s{k}.scale"])
     return codec
+
+
+# ---------------------------------------------------------------------------
+# Foveated Dual-Stream 2D-RoPE Vision Patch Encoder (`ConsiderVisionEncoder`)
+# ---------------------------------------------------------------------------
+
+def apply_2d_rope(x: torch.Tensor, mg: int) -> torch.Tensor:
+    """Exact 1:1 PyTorch mirror of Rust `cognitive_vision::apply_2d_rope` on `[B, H, 2*M, hd]`."""
+    _, _, n_tok, head_dim = x.shape
+    half = head_dim // 2
+    quarter = head_dim // 4
+    m_per = max(mg * mg, 1)
+    device = x.device
+    dtype = x.dtype
+
+    cos_vals: list[float] = []
+    sin_vals: list[float] = []
+    for idx in range(n_tok):
+        local = idx % m_per
+        gy = float(local // max(mg, 1))
+        gx = float(local % max(mg, 1))
+        for i in range(quarter):
+            freq = 1.0 / (1000.0 ** ((2.0 * i) / float(max(half, 1))))
+            th = gy * freq
+            cos_vals.append(math.cos(th))
+            sin_vals.append(math.sin(th))
+        for i in range(half - quarter):
+            freq = 1.0 / (1000.0 ** ((2.0 * i) / float(max(half, 1))))
+            th = gx * freq
+            cos_vals.append(math.cos(th))
+            sin_vals.append(math.sin(th))
+
+    cos = torch.tensor(cos_vals, device=device, dtype=dtype).view(1, 1, n_tok, half)
+    sin = torch.tensor(sin_vals, device=device, dtype=dtype).view(1, 1, n_tok, half)
+    x_even = x[..., :half]
+    x_odd = x[..., half:]
+    return torch.cat([x_even * cos - x_odd * sin, x_even * sin + x_odd * cos], dim=-1)
+
+
+class VisionBlock(nn.Module):
+    """Exact 1:1 PyTorch mirror of Rust `cognitive_vision::VisionBlock`."""
+
+    def __init__(self, cfg: ConsiderVisionConfig) -> None:
+        super().__init__()
+        d = cfg.embed_dim
+        self.num_heads = cfg.num_heads
+        self.head_dim = d // cfg.num_heads
+        self.norm1 = RmsNorm(d)
+        self.w_q = nn.Linear(d, d, bias=False)
+        self.w_k = nn.Linear(d, d, bias=False)
+        self.w_v = nn.Linear(d, d, bias=False)
+        self.w_o = nn.Linear(d, d, bias=False)
+        self.norm2 = RmsNorm(d)
+        self.ffn_gate = nn.Linear(d, cfg.ffn_dim, bias=False)
+        self.ffn_up = nn.Linear(d, cfg.ffn_dim, bias=False)
+        self.ffn_down = nn.Linear(cfg.ffn_dim, d, bias=False)
+
+    def forward(self, x: torch.Tensor, mg: int) -> torch.Tensor:
+        b, n_tok, d = x.shape
+        h = self.norm1(x)
+        q = apply_2d_rope(
+            self.w_q(h).view(b, n_tok, self.num_heads, self.head_dim).transpose(1, 2), mg
+        )
+        k = apply_2d_rope(
+            self.w_k(h).view(b, n_tok, self.num_heads, self.head_dim).transpose(1, 2), mg
+        )
+        v = self.w_v(h).view(b, n_tok, self.num_heads, self.head_dim).transpose(1, 2)
+
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        attn = F.softmax(scores, dim=-1)
+        ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(b, n_tok, d)
+        x_mid = x + self.w_o(ctx)
+
+        f_in = self.norm2(x_mid)
+        return x_mid + self.ffn_down(F.silu(self.ffn_gate(f_in)) * self.ffn_up(f_in))
+
+
+class ConsiderVisionEncoder(nn.Module):
+    """Exact 1:1 PyTorch / HF mirror of Rust `cognitive_vision::ConsiderVisionEncoder`."""
+
+    def __init__(self, cfg: ConsiderVisionConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        p_dim = cfg.patch_raw_dim
+        d = cfg.embed_dim
+        self.patch_proj = nn.Linear(p_dim, d, bias=True)
+        self.patch_refine = nn.Linear(d, d, bias=True)
+        self.stream_embed = nn.Parameter(torch.zeros(2, d))
+        self.merge_proj = nn.Linear(d * 4, d, bias=True)
+        self.blocks = nn.ModuleList([VisionBlock(cfg) for _ in range(cfg.num_layers)])
+        self.final_norm = RmsNorm(d)
+        self.out_proj = nn.Linear(d, cfg.out_dim, bias=True)
+        self.salience_head = nn.Linear(cfg.out_dim, 1, bias=True)
+        self.recon_head = nn.Linear(d, p_dim * 4, bias=True)
+
+    def encode_patch_stem(self, patches: torch.Tensor) -> torch.Tensor:
+        h = F.silu(self.patch_proj(patches))
+        return h + F.silu(self.patch_refine(h))
+
+    def _pixel_unshuffle_merge(self, patches: torch.Tensor, g: int) -> torch.Tensor:
+        b, _, d = patches.shape
+        mg = g // 2
+        grouped = patches.view(b, mg, 2, mg, 2, d).transpose(2, 3).contiguous().view(b, mg * mg, 4 * d)
+        return F.silu(self.merge_proj(grouped))
+
+    def forward(
+        self,
+        global_patches: torch.Tensor,
+        fovea_patches: torch.Tensor,
+        target_salience: torch.Tensor | None = None,
+    ) -> dict[str, Any]:
+        b = global_patches.shape[0]
+        g = self.cfg.grid_side
+        mg = g // 2
+        m_tok = mg * mg
+
+        g_emb = self.encode_patch_stem(global_patches)
+        f_emb = self.encode_patch_stem(fovea_patches)
+        g_merged = self._pixel_unshuffle_merge(g_emb, g) + self.stream_embed[0].view(1, 1, -1)
+        f_merged = self._pixel_unshuffle_merge(f_emb, g) + self.stream_embed[1].view(1, 1, -1)
+
+        x = torch.cat([g_merged, f_merged], dim=1)
+        for blk in self.blocks:
+            x = blk(x, mg)
+        normed = self.final_norm(x)
+
+        g_out = normed[:, :m_tok, :]
+        recon_global = (
+            self.recon_head(g_out)
+            .view(b, mg, mg, 2, 2, self.cfg.patch_raw_dim)
+            .transpose(2, 3)
+            .contiguous()
+            .view(b, g * g, self.cfg.patch_raw_dim)
+        )
+
+        visual_tokens = self.out_proj(normed)
+        pooled_embed = visual_tokens.mean(dim=1)
+        salience_prob = torch.sigmoid(self.salience_head(pooled_embed))
+
+        loss = None
+        if target_salience is not None:
+            diff = recon_global - global_patches
+            loss = (
+                diff.abs().mean()
+                + 2.0 * diff.pow(2).mean()
+                + 0.5 * (salience_prob - target_salience).pow(2).mean()
+            )
+
+        return {
+            "loss": loss,
+            "pooled_embed": pooled_embed,
+            "visual_tokens": visual_tokens,
+            "salience_prob": salience_prob,
+            "recon_global": recon_global,
+        }
+
+
+def save_consider_vision_safetensors(model: ConsiderVisionEncoder, out_dir: str | Path) -> Path:
+    """Exports a PyTorch-trained `ConsiderVisionEncoder` into Rust-compatible `vision.safetensors`."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    tensors: dict[str, torch.Tensor] = {}
+
+    _put_linear(tensors, "patch_proj", model.patch_proj)
+    _put_linear(tensors, "patch_refine", model.patch_refine)
+    tensors["stream_embed"] = model.stream_embed.detach().float().cpu().contiguous()
+    _put_linear(tensors, "merge_proj", model.merge_proj)
+    for l, blk in enumerate(model.blocks):
+        p = f"blocks.{l}"
+        tensors[f"{p}.norm1.gamma"] = blk.norm1.gamma.detach().float().cpu().contiguous()
+        for nm in ("w_q", "w_k", "w_v", "w_o"):
+            _put_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
+        tensors[f"{p}.norm2.gamma"] = blk.norm2.gamma.detach().float().cpu().contiguous()
+        for nm in ("ffn_gate", "ffn_up", "ffn_down"):
+            _put_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
+    tensors["final_norm.gamma"] = model.final_norm.gamma.detach().float().cpu().contiguous()
+    _put_linear(tensors, "out_proj", model.out_proj)
+    _put_linear(tensors, "salience_head", model.salience_head)
+    _put_linear(tensors, "recon_head", model.recon_head)
+
+    st_path = out / "vision.safetensors"
+    save_file(tensors, str(st_path))
+    cfg_json = json.dumps(model.cfg.to_dict(), indent=2)
+    (out / "vision_config.json").write_text(cfg_json, encoding="utf-8")
+    if _blake3_mod is not None:
+        digest = _compute_digest(
+            b"consider::vision-safetensors-v1", cfg_json.encode("utf-8"), st_path.read_bytes()
+        )
+        (out / "vision.blake3").write_text(digest, encoding="utf-8")
+    return st_path
+
+
+def load_consider_vision_safetensors(in_dir: str | Path) -> ConsiderVisionEncoder:
+    """Loads a Rust- or PyTorch-saved `vision.safetensors` + `vision_config.json`."""
+    d = Path(in_dir)
+    cfg = ConsiderVisionConfig.from_json(d / "vision_config.json")
+    model = ConsiderVisionEncoder(cfg)
+    tensors = load_file(str(d / "vision.safetensors"))
+    with torch.no_grad():
+        _get_linear(tensors, "patch_proj", model.patch_proj)
+        _get_linear(tensors, "patch_refine", model.patch_refine)
+        model.stream_embed.copy_(tensors["stream_embed"])
+        _get_linear(tensors, "merge_proj", model.merge_proj)
+        for l, blk in enumerate(model.blocks):
+            p = f"blocks.{l}"
+            blk.norm1.gamma.copy_(tensors[f"{p}.norm1.gamma"])
+            for nm in ("w_q", "w_k", "w_v", "w_o"):
+                _get_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
+            blk.norm2.gamma.copy_(tensors[f"{p}.norm2.gamma"])
+            for nm in ("ffn_gate", "ffn_up", "ffn_down"):
+                _get_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
+        model.final_norm.gamma.copy_(tensors["final_norm.gamma"])
+        _get_linear(tensors, "out_proj", model.out_proj)
+        _get_linear(tensors, "salience_head", model.salience_head)
+        _get_linear(tensors, "recon_head", model.recon_head)
+    return model

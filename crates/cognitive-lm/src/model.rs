@@ -189,6 +189,27 @@ impl<B: Backend> CognitiveLm<B> {
         tick_offset: usize,
         extra_rule_steps: usize,
     ) -> (Tensor<B, 3>, Tensor<B, 3>) {
+        self.forward_thinker_with_vision(
+            text_ids,
+            user_audio_ids,
+            agent_audio_ids,
+            None,
+            tick_offset,
+            extra_rule_steps,
+        )
+    }
+
+    /// Runs the unified 80 ms 3-modality Thinker backbone over fused text + user RFSQ +
+    /// agent RFSQ + optional `ConsiderVisionEncoder` pooled visual embeddings `[B, T, d_model]`.
+    pub fn forward_thinker_with_vision(
+        &self,
+        text_ids: Tensor<B, 2, Int>,
+        user_audio_ids: &[Tensor<B, 2, Int>],
+        agent_audio_ids: &[Tensor<B, 2, Int>],
+        vision_embeds: Option<Tensor<B, 3>>,
+        tick_offset: usize,
+        extra_rule_steps: usize,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>) {
         let text_e = self.text_embed.forward(text_ids);
         let mut fused = text_e.clone();
 
@@ -197,6 +218,9 @@ impl<B: Backend> CognitiveLm<B> {
         }
         for (emb, ids) in self.agent_audio_embeds.iter().zip(agent_audio_ids.iter()) {
             fused = fused + emb.forward(ids.clone());
+        }
+        if let Some(v_emb) = vision_embeds {
+            fused = fused + v_emb;
         }
 
         let [b, t, d] = fused.dims();
@@ -230,10 +254,35 @@ impl<B: Backend> CognitiveLm<B> {
         tick_offset: usize,
         extra_rule_steps: usize,
     ) -> OmniForwardOutput<B> {
-        let (hidden, text_e) = self.forward_thinker(
+        self.forward_train_with_vision(
             text_ids,
             user_audio_ids,
             agent_audio_ids,
+            target_audio_ids,
+            None,
+            tick_offset,
+            extra_rule_steps,
+        )
+    }
+
+    /// Full 3-modality (See + Hear + Speak) teacher-forced forward pass fusing optional
+    /// `[B, T, d_model]` visual embeddings from `ConsiderVisionEncoder` directly into the Thinker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_train_with_vision(
+        &self,
+        text_ids: Tensor<B, 2, Int>,
+        user_audio_ids: &[Tensor<B, 2, Int>],
+        agent_audio_ids: &[Tensor<B, 2, Int>],
+        target_audio_ids: &[Tensor<B, 2, Int>],
+        vision_embeds: Option<Tensor<B, 3>>,
+        tick_offset: usize,
+        extra_rule_steps: usize,
+    ) -> OmniForwardOutput<B> {
+        let (hidden, text_e) = self.forward_thinker_with_vision(
+            text_ids,
+            user_audio_ids,
+            agent_audio_ids,
+            vision_embeds,
             tick_offset,
             extra_rule_steps,
         );

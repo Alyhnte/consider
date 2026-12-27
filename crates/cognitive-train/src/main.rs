@@ -36,8 +36,8 @@ use cognitive_lm::{
 };
 use cognitive_tokenizer::{MorphBpeConfig, MorphBpeTokenizer, SpecialTokens, Tokenizer};
 use cognitive_vision::{
-    ConsiderVisionEncoder, VisionEncoderConfig, load_vision_safetensors, save_vision_safetensors,
-    vision_training_loss,
+    ConsiderVisionEncoder, FoveaConfig, FoveatedDualStreamPreprocessor, VisionEncoderConfig,
+    extract_chw_patches, load_vision_safetensors, save_vision_safetensors, vision_training_loss,
 };
 
 #[cfg(feature = "gpu")]
@@ -84,8 +84,8 @@ fn print_usage() {
          SUBCOMMANDS:\n\
          \x20 train-tokenizer --data <path> --out <tokenizer.json> [--vocab-size 32768] [--min-freq 2]\n\
          \x20 train-codec     --wav <file_or_dir> --out-dir <dir> [--steps 200] [--batch-size 4] [--frames-per-clip 4] [--lr 0.003] [--base-channels 32] [--latent-dim 64] [--rfsq-stages 8] [--save-every 50] [--resume <dir>]\n\
-         \x20 train-vision    --out-dir <dir> [--preset tiny|nano|small|hd|uhd] [--stream-size N] [--patch-size N] [--embed-dim N] [--num-layers N] [--num-heads N] [--ffn-dim N] [--out-dim 64] [--steps 40] [--lr 0.003] [--resume <dir>]\n\
-         \x20 train-lm        --data <path> --tokenizer <tok.json> --out-dir <dir> [--preset tiny|nano|small|medium|base] [--d-model N] [--num-layers N] [--num-heads N] [--ffn-dim N] [--max-seq-len N] [--batch-size 4] [--seq-len 64] [--steps 500] [--lr 0.001] [--warmup-steps 20] [--codec-dir <dir>] [--duplex-manifest <jsonl>] [--save-every 100] [--resume <dir>]\n\
+         \x20 train-vision    --out-dir <dir> [--images <file_or_dir_or_jsonl>] [--preset tiny|nano|small|hd|uhd] [--stream-size N] [--patch-size N] [--embed-dim N] [--num-layers N] [--num-heads N] [--ffn-dim N] [--out-dim 64] [--batch-size 2] [--max-images 512] [--steps 40] [--lr 0.003] [--save-every 0] [--resume <dir>]\n\
+         \x20 train-lm        --data <path> --tokenizer <tok.json> --out-dir <dir> [--preset tiny|nano|small|medium|base] [--d-model N] [--num-layers N] [--num-heads N] [--ffn-dim N] [--max-seq-len N] [--batch-size 4] [--seq-len 64] [--steps 500] [--lr 0.001] [--warmup-steps 20] [--codec-dir <dir>] [--duplex-manifest <jsonl>] [--vision-dir <dir>] [--vision-manifest <path>] [--save-every 100] [--resume <dir>]\n\
          \x20 export-onnx     [--lm-dir <dir>] [--codec-dir <dir>] [--vision-dir <dir>] --out-dir <dir> [--seq-len 8]\n\
          \x20 demo-pipeline   --out-dir <dir> [--steps 25]",
         active_backend_name()
@@ -344,6 +344,65 @@ fn prepare_audio_streams_from_manifest(
     })
 }
 
+struct PreparedVisionStream {
+    /// Visual embeddings `[num_samples][d_model]` encoded by `ConsiderVisionEncoder`.
+    embeddings: Vec<Vec<f32>>,
+    /// Optional captions aligned 1:1 with each visual sample.
+    captions: Vec<Option<String>>,
+}
+
+fn prepare_vision_stream_from_dataset(
+    vision_dir: &str,
+    dataset_path: &str,
+    expected_d_model: usize,
+) -> Result<PreparedVisionStream, CoreError> {
+    let samples = data::load_vision_dataset(dataset_path, 256)?;
+    let cpu_dev: <burn::backend::NdArray<f32> as Backend>::Device = Default::default();
+    let (vis_model, vis_cfg) =
+        load_vision_safetensors::<burn::backend::NdArray<f32>>(vision_dir, &cpu_dev)?;
+    if vis_cfg.out_dim != expected_d_model {
+        return Err(CoreError::DimensionMismatch {
+            expected: expected_d_model,
+            actual: vis_cfg.out_dim,
+            context: "train-lm --vision-dir out_dim must match CognitiveLmConfig::d_model",
+        });
+    }
+
+    let mut pre = FoveatedDualStreamPreprocessor::new(FoveaConfig {
+        stream_size: vis_cfg.stream_size,
+        ..FoveaConfig::default()
+    })?;
+    let n = vis_cfg.num_patches_per_stream();
+    let p_dim = vis_cfg.patch_raw_dim();
+    let mut embeddings = Vec::with_capacity(samples.len());
+    let mut captions = Vec::with_capacity(samples.len());
+
+    for s in samples {
+        pre.reset();
+        let fov = pre.process_rgb(s.width, s.height, &s.rgb, s.focus)?;
+        let g_p = extract_chw_patches(&fov.global_chw, vis_cfg.stream_size, vis_cfg.patch_size)?;
+        let f_p = extract_chw_patches(&fov.fovea_chw, vis_cfg.stream_size, vis_cfg.patch_size)?;
+        let g_t = Tensor::<burn::backend::NdArray<f32>, 1>::from_floats(g_p.as_slice(), &cpu_dev)
+            .reshape([1, n, p_dim]);
+        let f_t = Tensor::<burn::backend::NdArray<f32>, 1>::from_floats(f_p.as_slice(), &cpu_dev)
+            .reshape([1, n, p_dim]);
+        let out = vis_model.forward(g_t, f_t);
+        let pooled: Vec<f32> = out
+            .pooled_embed
+            .into_data()
+            .convert::<f32>()
+            .into_vec()
+            .unwrap_or_default();
+        embeddings.push(pooled);
+        captions.push(s.caption);
+    }
+
+    Ok(PreparedVisionStream {
+        embeddings,
+        captions,
+    })
+}
+
 fn cmd_train_lm(args: &[String]) -> Result<(), CoreError> {
     let data_path = flag_val(args, "--data")
         .ok_or_else(|| CoreError::InvalidConfig("missing --data <path>".into()))?;
@@ -450,6 +509,34 @@ fn cmd_train_lm(args: &[String]) -> Result<(), CoreError> {
         _ => None,
     };
 
+    let vision_stream = match (
+        flag_val(args, "--vision-dir"),
+        flag_val(args, "--vision-manifest"),
+    ) {
+        (Some(vdir), Some(vpath)) => {
+            let vs = prepare_vision_stream_from_dataset(&vdir, &vpath, cfg.d_model)?;
+            println!(
+                "[cognitive-train::lm] Loaded {} real visual embeddings (d_model={}) from `{vpath}`",
+                vs.embeddings.len(),
+                cfg.d_model
+            );
+            Some(vs)
+        }
+        _ => None,
+    };
+
+    // Also include any visual captions directly in the text token stream so visual embeddings
+    // align with their grounded descriptions during 3-modality joint training.
+    if let Some(ref vs) = vision_stream {
+        for cap in vs.captions.iter().flatten() {
+            token_stream.push(SpecialTokens::BOS as i32);
+            for id in tok.encode(cap) {
+                token_stream.push(id as i32);
+            }
+            token_stream.push(SpecialTokens::EOS as i32);
+        }
+    }
+
     println!(
         "[cognitive-train::lm] backend={} | preset={preset} | ~{:.2}M params (d={}, L={}, H={}, ffn={}, V={}, K={}) | docs={} tokens={} | batch={}x{}",
         active_backend_name(),
@@ -545,8 +632,21 @@ fn cmd_train_lm(args: &[String]) -> Result<(), CoreError> {
         let tgt_dup = Tensor::<TrainBackend, 1>::from_floats(dup_vals.as_slice(), &device)
             .reshape([batch_size, seq_len, 3]);
 
+        let vis_tensor = vision_stream.as_ref().map(|vs| {
+            let mut v_flat = Vec::with_capacity(batch_size * seq_len * cfg.d_model);
+            for bi in 0..batch_size {
+                let sample_idx = (step * batch_size + bi) % vs.embeddings.len().max(1);
+                let emb = &vs.embeddings[sample_idx];
+                for _t in 0..seq_len {
+                    v_flat.extend_from_slice(emb);
+                }
+            }
+            Tensor::<TrainBackend, 1>::from_floats(v_flat.as_slice(), &device)
+                .reshape([batch_size, seq_len, cfg.d_model])
+        });
+
         let cur_lr = cosine_lr(step, steps, warmup_steps, lr, min_lr);
-        let out = model.forward_train(in_txt_t, &u_aud, &a_aud, &t_aud, 0, 0);
+        let out = model.forward_train_with_vision(in_txt_t, &u_aud, &a_aud, &t_aud, vis_tensor, 0, 0);
         let losses = omni_training_loss(&out, tgt_txt_t, &t_aud, tgt_dup);
         last_loss = losses.total.clone().into_scalar();
 
@@ -589,6 +689,16 @@ fn cmd_train_vision(args: &[String]) -> Result<(), CoreError> {
     let steps: usize = flag_val(args, "--steps")
         .and_then(|s| s.parse().ok())
         .unwrap_or(30);
+    let batch_size: usize = flag_val(args, "--batch-size")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2)
+        .max(1);
+    let max_images: usize = flag_val(args, "--max-images")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(512);
+    let save_every: usize = flag_val(args, "--save-every")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let lr: f64 = flag_val(args, "--lr")
         .and_then(|s| s.parse().ok())
         .unwrap_or(4e-3);
@@ -642,31 +752,62 @@ fn cmd_train_vision(args: &[String]) -> Result<(), CoreError> {
 
     let n = cfg.num_patches_per_stream();
     let p_dim = cfg.patch_raw_dim();
-    // Balanced calm-desktop (salience=0.1) vs high-contrast alert (salience=0.95) training batch
-    let mut g_vals = Vec::with_capacity(2 * n * p_dim);
-    let mut f_vals = Vec::with_capacity(2 * n * p_dim);
-    for sample in 0..2 {
-        for i in 0..(n * p_dim) {
-            let phase = (i as f32) * 0.03 + (sample as f32) * 1.7;
-            g_vals.push(if sample == 0 {
-                0.35 * phase.sin() - 0.2
-            } else {
-                0.85 * phase.cos() + 0.15
-            });
-            f_vals.push(if sample == 0 {
-                0.25 * phase.cos()
-            } else {
-                0.9 * phase.sin()
-            });
+
+    // Prepare real image dataset (1:1 Fovea + Area-Box Global) if `--images` is passed;
+    // otherwise use a balanced synthetic calm/alert batch for quick smoke runs.
+    let mut dataset_global: Vec<Vec<f32>> = Vec::new();
+    let mut dataset_fovea: Vec<Vec<f32>> = Vec::new();
+    let mut dataset_salience: Vec<f32> = Vec::new();
+
+    if let Some(images_path) = flag_val(args, "--images") {
+        let samples = data::load_vision_dataset(&images_path, max_images)?;
+        let mut pre = FoveatedDualStreamPreprocessor::new(FoveaConfig {
+            stream_size: cfg.stream_size,
+            ..FoveaConfig::default()
+        })?;
+        for s in &samples {
+            pre.reset();
+            let fov = pre.process_rgb(s.width, s.height, &s.rgb, s.focus)?;
+            dataset_global.push(extract_chw_patches(
+                &fov.global_chw,
+                cfg.stream_size,
+                cfg.patch_size,
+            )?);
+            dataset_fovea.push(extract_chw_patches(
+                &fov.fovea_chw,
+                cfg.stream_size,
+                cfg.patch_size,
+            )?);
+            dataset_salience.push(s.salience);
+        }
+        println!(
+            "[cognitive-train::vision] Loaded {} real images from `{images_path}` (1:1 Fovea + Area-Box Global)",
+            dataset_global.len()
+        );
+    } else {
+        for sample in 0..2 {
+            let mut g_v = Vec::with_capacity(n * p_dim);
+            let mut f_v = Vec::with_capacity(n * p_dim);
+            for i in 0..(n * p_dim) {
+                let phase = (i as f32) * 0.03 + (sample as f32) * 1.7;
+                g_v.push(if sample == 0 {
+                    0.35 * phase.sin() - 0.2
+                } else {
+                    0.85 * phase.cos() + 0.15
+                });
+                f_v.push(if sample == 0 {
+                    0.25 * phase.cos()
+                } else {
+                    0.9 * phase.sin()
+                });
+            }
+            dataset_global.push(g_v);
+            dataset_fovea.push(f_v);
+            dataset_salience.push(if sample == 0 { 0.1 } else { 0.95 });
         }
     }
-    let g_t = Tensor::<TrainBackend, 1>::from_floats(g_vals.as_slice(), &device)
-        .reshape([2, n, p_dim]);
-    let f_t = Tensor::<TrainBackend, 1>::from_floats(f_vals.as_slice(), &device)
-        .reshape([2, n, p_dim]);
-    let sal_t = Tensor::<TrainBackend, 1>::from_floats([0.1_f32, 0.95_f32], &device)
-        .reshape([2, 1]);
 
+    let eff_batch = batch_size.min(dataset_global.len()).max(1);
     let mut optim = AdamWConfig::new()
         .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
         .init();
@@ -675,9 +816,25 @@ fn cmd_train_vision(args: &[String]) -> Result<(), CoreError> {
     let log_every = (steps / 5).max(1);
 
     for step in 0..steps {
+        let mut g_batch = Vec::with_capacity(eff_batch * n * p_dim);
+        let mut f_batch = Vec::with_capacity(eff_batch * n * p_dim);
+        let mut s_batch = Vec::with_capacity(eff_batch);
+        for bi in 0..eff_batch {
+            let idx = (step * eff_batch + bi) % dataset_global.len();
+            g_batch.extend_from_slice(&dataset_global[idx]);
+            f_batch.extend_from_slice(&dataset_fovea[idx]);
+            s_batch.push(dataset_salience[idx]);
+        }
+        let g_t = Tensor::<TrainBackend, 1>::from_floats(g_batch.as_slice(), &device)
+            .reshape([eff_batch, n, p_dim]);
+        let f_t = Tensor::<TrainBackend, 1>::from_floats(f_batch.as_slice(), &device)
+            .reshape([eff_batch, n, p_dim]);
+        let sal_t = Tensor::<TrainBackend, 1>::from_floats(s_batch.as_slice(), &device)
+            .reshape([eff_batch, 1]);
+
         let cur_lr = cosine_lr(step, steps, warmup_steps, lr, min_lr);
         let out = model.forward(g_t.clone(), f_t.clone());
-        let loss = vision_training_loss(&out, g_t.clone(), sal_t.clone());
+        let loss = vision_training_loss(&out, g_t, sal_t);
         last_loss = loss.clone().into_scalar();
         if step == 0 || (step + 1) % log_every == 0 || (step + 1) == steps {
             println!(
@@ -688,6 +845,10 @@ fn cmd_train_vision(args: &[String]) -> Result<(), CoreError> {
         let grads = loss.backward();
         let grads = GradientsParams::from_grads(grads, &model);
         model = optim.step(cur_lr, model, grads);
+
+        if save_every > 0 && (step + 1) % save_every == 0 && (step + 1) < steps {
+            save_vision_safetensors(&model.valid(), &cfg, &out_dir)?;
+        }
     }
 
     save_vision_safetensors(&model.valid(), &cfg, &out_dir)?;
@@ -767,6 +928,37 @@ fn cmd_demo_pipeline(args: &[String]) -> Result<(), CoreError> {
         .collect();
     data::write_wav_pcm16_16k(&wav_path, &pcm)?;
 
+    // Synthesize 2 real PNG desktop fixtures (calm IDE + red critical alert) + vision_manifest.jsonl
+    let calm_png = out_dir.join("desktop_calm.png");
+    let alert_png = out_dir.join("desktop_alert.png");
+    let mut calm_rgb = vec![24_u8; 128 * 96 * 3];
+    for y in 20..76 {
+        for x in 20..108 {
+            let p = (y * 128 + x) * 3;
+            calm_rgb[p] = 48;
+            calm_rgb[p + 1] = 110;
+            calm_rgb[p + 2] = 175;
+        }
+    }
+    let mut alert_rgb = vec![24_u8; 128 * 96 * 3];
+    for y in 24..72 {
+        for x in 32..96 {
+            let p = (y * 128 + x) * 3;
+            alert_rgb[p] = 240;
+            alert_rgb[p + 1] = 28;
+            alert_rgb[p + 2] = 28;
+        }
+    }
+    data::write_png_rgb(&calm_png, 128, 96, &calm_rgb)?;
+    data::write_png_rgb(&alert_png, 128, 96, &alert_rgb)?;
+    let vision_manifest = out_dir.join("vision_manifest.jsonl");
+    let v_jsonl = concat!(
+        "{\"image\":\"desktop_calm.png\",\"caption\":\"Dark IDE window calm code editor\",\"salience\":0.10,\"focus\":[0.5,0.5]}\n",
+        "{\"image\":\"desktop_alert.png\",\"caption\":\"Critical red warning popup alert stop\",\"salience\":0.95,\"focus\":[0.5,0.5]}\n"
+    );
+    fs::write(&vision_manifest, v_jsonl)
+        .map_err(|e| CoreError::Io(format!("write vision_manifest.jsonl failed: {e}")))?;
+
     let tok_path = out_dir.join("tokenizer.json");
     let codec_dir = out_dir.join("codec");
     let vision_dir = out_dir.join("vision");
@@ -790,6 +982,8 @@ fn cmd_demo_pipeline(args: &[String]) -> Result<(), CoreError> {
         steps.to_string(),
     ])?;
     cmd_train_vision(&[
+        "--images".into(),
+        vision_manifest.to_string_lossy().into(),
         "--out-dir".into(),
         vision_dir.to_string_lossy().into(),
         "--preset".into(),
@@ -804,6 +998,10 @@ fn cmd_demo_pipeline(args: &[String]) -> Result<(), CoreError> {
         corpus_path.to_string_lossy().into(),
         "--tokenizer".into(),
         tok_path.to_string_lossy().into(),
+        "--vision-dir".into(),
+        vision_dir.to_string_lossy().into(),
+        "--vision-manifest".into(),
+        vision_manifest.to_string_lossy().into(),
         "--out-dir".into(),
         lm_dir.to_string_lossy().into(),
         "--preset".into(),

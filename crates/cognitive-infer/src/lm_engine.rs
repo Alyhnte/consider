@@ -375,6 +375,30 @@ impl OmniLmEngine {
         extra_rule_steps: usize,
         sampling: &SamplingConfig,
     ) -> Result<LmTickOutput, CoreError> {
+        self.step_tick_with_vision(
+            cache,
+            text_id,
+            user_audio_codes,
+            agent_audio_codes,
+            None,
+            extra_rule_steps,
+            sampling,
+        )
+    }
+
+    /// Runs a single 80 ms stateful KV-cache streaming step with optional 3-modality
+    /// `ConsiderVisionEncoder` pooled visual embedding `[d_model]` fused directly into the Thinker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_tick_with_vision(
+        &mut self,
+        cache: &mut OmniKvCache,
+        text_id: u32,
+        user_audio_codes: &[u32],
+        agent_audio_codes: &[u32],
+        vision_embed: Option<&[f32]>,
+        extra_rule_steps: usize,
+        sampling: &SamplingConfig,
+    ) -> Result<LmTickOutput, CoreError> {
         let t0 = Instant::now();
         let d = self.cfg.d_model;
         let m = self.cfg.mhc_streams;
@@ -383,13 +407,25 @@ impl OmniLmEngine {
             cache.ensure_rule_layers(extra_rule_steps);
         }
 
-        // 1. Fuse parallel Text + User RFSQ (native STT) + Agent RFSQ (z_{t-1}^{self}) embeddings.
+        // 1. Fuse parallel Text + User RFSQ (native STT) + Agent RFSQ (z_{t-1}^{self}) + Vision embeddings.
         let mut fused = self.text_embed.lookup(text_id).to_vec();
         for (emb, &code) in self.user_audio_embeds.iter().zip(user_audio_codes.iter()) {
             emb.add_into(code, &mut fused);
         }
         for (emb, &code) in self.agent_audio_embeds.iter().zip(agent_audio_codes.iter()) {
             emb.add_into(code, &mut fused);
+        }
+        if let Some(vis) = vision_embed {
+            if vis.len() != d {
+                return Err(CoreError::DimensionMismatch {
+                    expected: d,
+                    actual: vis.len(),
+                    context: "OmniLmEngine::step_tick_with_vision",
+                });
+            }
+            for (dst, &v) in fused.iter_mut().zip(vis.iter()) {
+                *dst += v;
+            }
         }
 
         // Initialize M parallel mHC residual streams.

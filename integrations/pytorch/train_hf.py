@@ -18,9 +18,13 @@ import torch
 from consider_hf import (
     ConsiderConfig,
     ConsiderForOmniLM,
+    ConsiderVisionConfig,
+    ConsiderVisionEncoder,
     load_consider_codec_safetensors,
     load_consider_lm_safetensors,
+    load_consider_vision_safetensors,
     save_consider_lm_safetensors,
+    save_consider_vision_safetensors,
 )
 
 
@@ -81,6 +85,30 @@ def verify_rust_safetensors_and_onnx(demo_dir: Path) -> None:
     assert dup_diff < 1e-4, f"Duplex mismatch: {dup_diff}"
     assert aud_diff < 1e-4, f"Audio Depth Head mismatch: {aud_diff}"
 
+    # 3. VisionEncoder parity: PyTorch (from Rust SafeTensors) vs ONNX Runtime (from Rust vision.onnx)
+    vis_dir = demo_dir / "vision"
+    vis_onnx = demo_dir / "onnx" / "vision.onnx"
+    if vis_dir.exists() and vis_onnx.exists():
+        vis = load_consider_vision_safetensors(vis_dir).eval()
+        sess_vis = ort.InferenceSession(str(vis_onnx))
+        n_p = vis.cfg.num_patches_per_stream
+        p_dim = vis.cfg.patch_raw_dim
+        g_np = rng.uniform(-1.0, 1.0, size=(1, n_p, p_dim)).astype(np.float32)
+        f_np = rng.uniform(-1.0, 1.0, size=(1, n_p, p_dim)).astype(np.float32)
+        with torch.no_grad():
+            pt_vis = vis(torch.from_numpy(g_np), torch.from_numpy(f_np))
+        ort_pooled, ort_sal = sess_vis.run(
+            None, {"global_patches": g_np, "fovea_patches": f_np}
+        )
+        pool_diff = float(np.max(np.abs(pt_vis["pooled_embed"].numpy() - ort_pooled)))
+        sal_diff = float(np.max(np.abs(pt_vis["salience_prob"].numpy() - ort_sal)))
+        print(
+            f"[INTEROP VERIFY] VisionEncoder PyTorch <-> Rust ONNX Runtime: "
+            f"pooled_diff={pool_diff:.2e}, salience_diff={sal_diff:.2e}"
+        )
+        assert pool_diff < 1e-4, f"Vision pooled_embed mismatch: {pool_diff}"
+        assert sal_diff < 1e-4, f"Vision salience mismatch: {sal_diff}"
+
 
 def run_hf_compatible_training(out_dir: Path, steps: int = 20) -> None:
     """Demonstrates standard PyTorch / HuggingFace-compatible training exporting back to Rust."""
@@ -132,10 +160,40 @@ def run_hf_compatible_training(out_dir: Path, steps: int = 20) -> None:
     print(f"[PYTORCH/HF TRAIN] {steps} steps: loss {init_loss:.4f} -> {final_loss:.4f}, saved to {out_dir}")
 
 
+def run_hf_compatible_vision_training(out_dir: Path, steps: int = 20) -> None:
+    """Trains `ConsiderVisionEncoder` in PyTorch and exports Rust-compatible `vision.safetensors`."""
+    cfg = ConsiderVisionConfig.preset("tiny", out_dim=64)
+    model = ConsiderVisionEncoder(cfg)
+    optim = torch.optim.AdamW(model.parameters(), lr=5e-3)
+
+    torch.manual_seed(11)
+    g = torch.randn(2, cfg.num_patches_per_stream, cfg.patch_raw_dim).clamp(-1.0, 1.0)
+    f = torch.randn(2, cfg.num_patches_per_stream, cfg.patch_raw_dim).clamp(-1.0, 1.0)
+    sal = torch.tensor([[0.1], [0.95]], dtype=torch.float32)
+
+    init_loss = None
+    final_loss = 0.0
+    for _ in range(steps):
+        optim.zero_grad()
+        out = model(g, f, target_salience=sal)
+        loss = out["loss"]
+        if init_loss is None:
+            init_loss = float(loss.item())
+        final_loss = float(loss.item())
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optim.step()
+
+    assert init_loss is not None and final_loss < init_loss * 0.55
+    save_consider_vision_safetensors(model, out_dir)
+    print(f"[PYTORCH/HF VISION TRAIN] {steps} steps: loss {init_loss:.4f} -> {final_loss:.4f}, saved to {out_dir}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--verify-dir", type=Path, default=None)
     parser.add_argument("--train-out", type=Path, default=None)
+    parser.add_argument("--train-vision-out", type=Path, default=None)
     parser.add_argument("--steps", type=int, default=20)
     args = parser.parse_args()
 
@@ -143,6 +201,8 @@ def main() -> None:
         verify_rust_safetensors_and_onnx(args.verify_dir)
     if args.train_out is not None:
         run_hf_compatible_training(args.train_out, steps=args.steps)
+    if args.train_vision_out is not None:
+        run_hf_compatible_vision_training(args.train_vision_out, steps=args.steps)
 
 
 if __name__ == "__main__":

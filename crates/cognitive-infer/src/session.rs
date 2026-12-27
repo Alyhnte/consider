@@ -358,11 +358,13 @@ impl FullDuplexVoiceSession {
             .pop_front()
             .unwrap_or(self.last_text_id);
 
-        let lm_out = self.lm.step_tick(
+        let lm_vision_embed = vision_signal.filter(|v| v.len() == self.lm.config().d_model);
+        let lm_out = self.lm.step_tick_with_vision(
             &mut self.cache,
             in_text_id,
             &user_audio_codes,
             &self.prev_agent_audio_codes,
+            lm_vision_embed,
             self.extra_rule_steps,
             &self.sampling,
         )?;
