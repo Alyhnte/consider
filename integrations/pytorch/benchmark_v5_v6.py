@@ -27,14 +27,75 @@ from eval_bilgem import PyMorphBpeTokenizer  # noqa: E402
 
 
 @torch.no_grad()
-def _truncate_kv_cache(pkv: list[tuple[torch.Tensor, torch.Tensor] | None], keep_len: int) -> list[tuple[torch.Tensor, torch.Tensor] | None]:
-    out = []
-    for item in pkv:
-        if item is None:
+def _rollback_rejected_draft(
+    prev_pkv: list[tuple[torch.Tensor, torch.Tensor] | None],
+    v_pkv: list[tuple[torch.Tensor, torch.Tensor] | None],
+    model: torch.nn.Module,
+    runtime_loops: int | None = None,
+) -> list[tuple[torch.Tensor, torch.Tensor] | None]:
+    """Exact KV rollback after rejecting draft token d2 in a 2-token `[t1, d2]` verify pass.
+    Works bit-exact for BOTH global layers and sliding-window layers (even when past_len > window).
+    """
+    cfg = model.config
+    eff_loops = max(1, int(runtime_loops if runtime_loops is not None else getattr(cfg, "core_loops", 1)))
+    c_start = min(getattr(cfg, "core_start", 0), len(model.blocks))
+    c_end = min(max(getattr(cfg, "core_end", 0), c_start), len(model.blocks))
+    if eff_loops > 1 and c_end > c_start:
+        blk_indices = list(range(0, c_start)) + list(range(c_start, c_end)) * eff_loops + list(range(c_end, len(model.blocks)))
+    else:
+        blk_indices = list(range(len(model.blocks)))
+
+    out: list[tuple[torch.Tensor, torch.Tensor] | None] = []
+    for idx, (p_item, v_item) in enumerate(zip(prev_pkv, v_pkv)):
+        if p_item is None or v_item is None:
             out.append(None)
-        else:
-            out.append((item[0][:, :, :keep_len, :].contiguous(), item[1][:, :, :keep_len, :].contiguous()))
+            continue
+        # Last entry can be Engram [B, 2] token history if present
+        if idx >= len(blk_indices):
+            out.append(p_item)
+            continue
+        blk = model.blocks[blk_indices[idx]]
+        w = int(getattr(blk, "sliding_window", 0))
+        k_t1 = v_item[0][:, :, -2:-1, :]
+        v_t1 = v_item[1][:, :, -2:-1, :]
+        k_new = torch.cat([p_item[0], k_t1], dim=2)
+        v_new = torch.cat([p_item[1], v_t1], dim=2)
+        if w > 0 and k_new.shape[2] > w:
+            k_new = k_new[:, :, -w:, :]
+            v_new = v_new[:, :, -w:, :]
+        out.append((k_new.contiguous(), v_new.contiguous()))
     return out
+
+
+def _top_p_probs(logits: torch.Tensor, temperature: float = 0.8, top_p: float = 0.9) -> torch.Tensor:
+    """Computes exact target sampling distribution `p = softmax(logits / T)` after top-p nucleus filtering."""
+    scaled = logits.float() / max(float(temperature), 1e-5)
+    probs = F.softmax(scaled, dim=-1)
+    if 0.0 < top_p < 1.0:
+        sorted_p, sorted_idx = torch.sort(probs, descending=True)
+        cdf = torch.cumsum(sorted_p, dim=-1)
+        remove = (cdf - sorted_p) >= top_p
+        remove[..., 0] = False
+        sorted_p = sorted_p.masked_fill(remove, 0.0)
+        sorted_p = sorted_p / sorted_p.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        probs = torch.zeros_like(probs).scatter_(-1, sorted_idx, sorted_p)
+    return probs
+
+
+def _draft_mtp_token(model: torch.nn.Module, last_h: torch.Tensor, t1_id: int, device: torch.device) -> int:
+    t1_t = torch.tensor([[t1_id]], dtype=torch.long, device=device)
+    with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+        next_e = model.text_embed(t1_t)
+        if getattr(model, "mtp_h_norm", None) is not None:
+            f_m = model.mtp_proj(torch.cat([model.mtp_h_norm(last_h), model.mtp_e_norm(next_e)], dim=-1))
+            mtp_h = model.mtp_norm(f_m + model.mtp_down(F.silu(model.mtp_gate(f_m)) * model.mtp_up(f_m)))
+        else:
+            mtp_h = model.mtp_norm(model.mtp_proj(torch.cat([last_h, next_e], dim=-1)))
+        mtp_logits = model.lm_head(mtp_h)
+        if model.config.logit_softcap > 0.0:
+            cap = model.config.logit_softcap
+            mtp_logits = cap * torch.tanh(mtp_logits / cap)
+    return int(torch.argmax(mtp_logits[0, -1]).item())
 
 
 @torch.no_grad()
@@ -43,6 +104,7 @@ def eval_mtp_speculative_greedy(
     tok: PyMorphBpeTokenizer,
     device: torch.device,
     max_new: int = 80,
+    runtime_loops: int | None = None,
 ) -> dict[str, Any]:
     """Benchmarks exact 100%-lossless greedy decoding: Standard KV-Cache vs Native MTP Self-Speculative."""
     prompts = [
@@ -59,14 +121,14 @@ def eval_mtp_speculative_greedy(
         inp = torch.tensor([p_ids], dtype=torch.long, device=device)
         t0 = time.perf_counter()
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            out = model(input_ids=inp, use_cache=True, compute_audio=False)
+            out = model(input_ids=inp, use_cache=True, compute_audio=False, num_core_loops=runtime_loops)
         pkv = out["past_key_values"]
         nxt = int(torch.argmax(out["logits"][0, -1]).item())
         gen = [nxt]
         while len(gen) < max_new and nxt != tok.EOS:
             nxt_t = torch.tensor([[nxt]], dtype=torch.long, device=device)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                out = model(input_ids=nxt_t, past_key_values=pkv, use_cache=True, compute_audio=False)
+                out = model(input_ids=nxt_t, past_key_values=pkv, use_cache=True, compute_audio=False, num_core_loops=runtime_loops)
             pkv = out["past_key_values"]
             nxt = int(torch.argmax(out["logits"][0, -1]).item())
             gen.append(nxt)
@@ -82,41 +144,24 @@ def eval_mtp_speculative_greedy(
     for idx, pr in enumerate(prompts):
         p_ids = [tok.BOS] + tok.encode(pr)
         inp = torch.tensor([p_ids], dtype=torch.long, device=device)
-        cur_kv_len = len(p_ids)
         t0 = time.perf_counter()
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            out = model(input_ids=inp, use_cache=True, compute_audio=False)
+            out = model(input_ids=inp, use_cache=True, compute_audio=False, num_core_loops=runtime_loops)
         pkv = out["past_key_values"]
         last_h = out["hidden_states"][:, -1:, :]
         t1 = int(torch.argmax(out["logits"][0, -1]).item())
         gen = [t1]
         while len(gen) < max_new and t1 != tok.EOS:
-            # Draft t2 using MTP head from (last_h, embed(t1)) — zero backbone forward!
-            t1_t = torch.tensor([[t1]], dtype=torch.long, device=device)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                next_e = model.text_embed(t1_t)
-                if getattr(model, "mtp_h_norm", None) is not None:
-                    f_m = model.mtp_proj(torch.cat([model.mtp_h_norm(last_h), model.mtp_e_norm(next_e)], dim=-1))
-                    mtp_h = model.mtp_norm(f_m + model.mtp_down(F.silu(model.mtp_gate(f_m)) * model.mtp_up(f_m)))
-                else:
-                    mtp_h = model.mtp_norm(model.mtp_proj(torch.cat([last_h, next_e], dim=-1)))
-                mtp_logits = model.lm_head(mtp_h)
-                if model.config.logit_softcap > 0.0:
-                    cap = model.config.logit_softcap
-                    mtp_logits = cap * torch.tanh(mtp_logits / cap)
-            d2 = int(torch.argmax(mtp_logits[0, -1]).item())
+            d2 = _draft_mtp_token(model, last_h, t1, device)
             total_drafts += 1
 
-            # Verify [t1, d2] in a SINGLE 2-token backbone forward!
             pair_t = torch.tensor([[t1, d2]], dtype=torch.long, device=device)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                v_out = model(input_ids=pair_t, past_key_values=pkv, use_cache=True, compute_audio=False)
+                v_out = model(input_ids=pair_t, past_key_values=pkv, use_cache=True, compute_audio=False, num_core_loops=runtime_loops)
             v_t2 = int(torch.argmax(v_out["logits"][0, 0]).item())
             if v_t2 == d2:
-                # ACCEPTED! Both d2 and bonus token v_t3 are valid!
                 accepted_drafts += 1
                 gen.append(d2)
-                cur_kv_len += 2
                 pkv = v_out["past_key_values"]
                 if d2 == tok.EOS or len(gen) >= max_new:
                     break
@@ -125,10 +170,8 @@ def eval_mtp_speculative_greedy(
                 last_h = v_out["hidden_states"][:, 1:2, :]
                 t1 = v_t3
             else:
-                # REJECTED: keep exact v_t2, roll back KV cache by 1 token
                 gen.append(v_t2)
-                cur_kv_len += 1
-                pkv = _truncate_kv_cache(v_out["past_key_values"], cur_kv_len)
+                pkv = _rollback_rejected_draft(pkv, v_out["past_key_values"], model, runtime_loops=runtime_loops)
                 last_h = v_out["hidden_states"][:, 0:1, :]
                 t1 = v_t2
         torch.cuda.synchronize()
@@ -144,6 +187,168 @@ def eval_mtp_speculative_greedy(
         "mtp_accept_pct": round(100.0 * accepted_drafts / max(1, total_drafts), 1),
         "lossless_exact_match": f"{exact_matches}/{len(prompts)}",
     }
+
+
+@torch.no_grad()
+def eval_mtp_speculative_sampling(
+    model: torch.nn.Module,
+    tok: PyMorphBpeTokenizer,
+    device: torch.device,
+    temperature: float = 0.8,
+    top_p: float = 0.9,
+    max_new: int = 80,
+    runtime_loops: int | None = None,
+    seed: int = 123,
+) -> dict[str, Any]:
+    """Benchmarks EXACT lossless speculative sampling (temperature + top-p):
+      p = softmax(z^(1)_{t+1} / T) after top-p
+      Accept draft u_hat with probability p(u_hat);
+      on rejection, sample y != u_hat from p(y) / (1 - p(u_hat)).
+    """
+    prompts = [
+        "Explain photosynthesis in simple terms:\n",
+        "def is_prime(n: int) -> bool:\n    \"\"\"Return True if n is prime.\"\"\"\n",
+        "Solve for x: 3x + 7 = 22.\nStep 1:",
+    ]
+
+    g_rng = torch.Generator(device=device)
+    g_rng.manual_seed(seed)
+
+    # 1. Standard KV-cached sampling
+    base_toks, base_sec = 0, 0.0
+    for pr in prompts:
+        p_ids = [tok.BOS] + tok.encode(pr)
+        inp = torch.tensor([p_ids], dtype=torch.long, device=device)
+        t0 = time.perf_counter()
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out = model(input_ids=inp, use_cache=True, compute_audio=False, num_core_loops=runtime_loops)
+        pkv = out["past_key_values"]
+        p0 = _top_p_probs(out["logits"][0, -1], temperature, top_p)
+        nxt = int(torch.multinomial(p0, 1, generator=g_rng).item())
+        gen = [nxt]
+        while len(gen) < max_new and nxt != tok.EOS:
+            nxt_t = torch.tensor([[nxt]], dtype=torch.long, device=device)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                out = model(input_ids=nxt_t, past_key_values=pkv, use_cache=True, compute_audio=False, num_core_loops=runtime_loops)
+            pkv = out["past_key_values"]
+            p_cur = _top_p_probs(out["logits"][0, -1], temperature, top_p)
+            nxt = int(torch.multinomial(p_cur, 1, generator=g_rng).item())
+            gen.append(nxt)
+        torch.cuda.synchronize()
+        base_toks += len(gen)
+        base_sec += time.perf_counter() - t0
+
+    # 2. Lossless MTP Speculative Sampling (exact rejection sampling for 1-hot draft u_hat)
+    g_rng.manual_seed(seed)
+    spec_toks, spec_sec = 0, 0.0
+    accepted_drafts, total_drafts = 0, 0
+    for pr in prompts:
+        p_ids = [tok.BOS] + tok.encode(pr)
+        inp = torch.tensor([p_ids], dtype=torch.long, device=device)
+        t0 = time.perf_counter()
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out = model(input_ids=inp, use_cache=True, compute_audio=False, num_core_loops=runtime_loops)
+        pkv = out["past_key_values"]
+        last_h = out["hidden_states"][:, -1:, :]
+        p0 = _top_p_probs(out["logits"][0, -1], temperature, top_p)
+        t1 = int(torch.multinomial(p0, 1, generator=g_rng).item())
+        gen = [t1]
+        while len(gen) < max_new and t1 != tok.EOS:
+            u_hat = _draft_mtp_token(model, last_h, t1, device)
+            total_drafts += 1
+
+            pair_t = torch.tensor([[t1, u_hat]], dtype=torch.long, device=device)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                v_out = model(input_ids=pair_t, past_key_values=pkv, use_cache=True, compute_audio=False, num_core_loops=runtime_loops)
+            p_t2 = _top_p_probs(v_out["logits"][0, 0], temperature, top_p)
+            accept_prob = float(p_t2[u_hat].item())
+            u_rand = float(torch.rand((), device=device, generator=g_rng).item())
+            if u_rand < accept_prob:
+                accepted_drafts += 1
+                gen.append(u_hat)
+                pkv = v_out["past_key_values"]
+                if u_hat == tok.EOS or len(gen) >= max_new:
+                    break
+                p_t3 = _top_p_probs(v_out["logits"][0, 1], temperature, top_p)
+                t3 = int(torch.multinomial(p_t3, 1, generator=g_rng).item())
+                gen.append(t3)
+                last_h = v_out["hidden_states"][:, 1:2, :]
+                t1 = t3
+            else:
+                # Residual distribution: p(y) / (1 - p(u_hat)) for y != u_hat
+                p_res = p_t2.clone()
+                p_res[u_hat] = 0.0
+                denom = float(p_res.sum().item())
+                if denom <= 1e-12:
+                    t2 = u_hat
+                else:
+                    p_res = p_res / denom
+                    t2 = int(torch.multinomial(p_res, 1, generator=g_rng).item())
+                gen.append(t2)
+                pkv = _rollback_rejected_draft(pkv, v_out["past_key_values"], model, runtime_loops=runtime_loops)
+                last_h = v_out["hidden_states"][:, 0:1, :]
+                t1 = t2
+        torch.cuda.synchronize()
+        spec_toks += len(gen)
+        spec_sec += time.perf_counter() - t0
+
+    acc_rate = accepted_drafts / max(1, total_drafts)
+    return {
+        "temp": temperature,
+        "top_p": top_p,
+        "sample_base_tok_s": round(base_toks / max(base_sec, 1e-4), 1),
+        "sample_mtp_spec_tok_s": round(spec_toks / max(spec_sec, 1e-4), 1),
+        "sample_spec_speedup": round((spec_toks / max(spec_sec, 1e-4)) / max(1e-4, base_toks / max(base_sec, 1e-4)), 2),
+        "sample_accept_pct": round(100.0 * acc_rate, 1),
+        "theoretical_ceiling_x": round(1.0 + acc_rate, 2),
+    }
+
+
+@torch.no_grad()
+def eval_long_context_ppl(
+    model: torch.nn.Module,
+    tok: PyMorphBpeTokenizer,
+    val_jsonl: Path,
+    device: torch.device,
+    seq_len: int = 1024,
+    max_seqs: int = 16,
+    runtime_loops: int | None = None,
+) -> float:
+    """Measures held-out PPL on packed long-context sequences (e.g. T=1024) to test SWA vs Global."""
+    buf: list[int] = []
+    seqs: list[list[int]] = []
+    with val_jsonl.open("r", encoding="utf-8-sig") as f:
+        for line in f:
+            if len(seqs) >= max_seqs:
+                break
+            text = json.loads(line).get("text", "")
+            if not text:
+                continue
+            buf.extend([tok.BOS] + tok.encode(text) + [tok.EOS])
+            while len(buf) >= seq_len + 1 and len(seqs) < max_seqs:
+                seqs.append(buf[: seq_len + 1])
+                buf = buf[seq_len + 1 :]
+    if not seqs:
+        return float("nan")
+    sw = int(getattr(model.config, "sliding_window", 0))
+    nll_sum, tok_cnt = 0.0, 0
+    for s in seqs:
+        inp = torch.tensor([s[:-1]], dtype=torch.long, device=device)
+        tgt = torch.tensor([s[1:]], dtype=torch.long, device=device)
+        g_m, w_m, is_flex = model.build_doc_masks(inp, bos_id=tok.BOS, sliding_window=sw)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out = model(
+                input_ids=inp,
+                attn_mask=g_m,
+                window_attn_mask=w_m,
+                is_flex_mask=is_flex,
+                compute_audio=False,
+                num_core_loops=runtime_loops,
+            )
+            loss = F.cross_entropy(out["logits"][0].float(), tgt[0], reduction="sum")
+        nll_sum += float(loss.item())
+        tok_cnt += inp.shape[1]
+    return round(math.exp(min(nll_sum / max(1, tok_cnt), 20.0)), 2)
 
 
 def main() -> None:
@@ -166,40 +371,52 @@ def main() -> None:
     val_jsonl = Path(r"B:\consider_data_1b\text\val.jsonl")
     abl_root = Path(r"B:\consider_runs_mini\ablation")
 
-    existing = json.loads(args.base_json.read_text(encoding="utf-8-sig"))
+    existing = json.loads(args.base_json.read_text(encoding="utf-8-sig")) if args.base_json.is_file() else []
     if args.target:
-        targets = []
+        targets: list[tuple[str, Path, int | None]] = []
         for spec_str in args.target:
-            n, d = spec_str.split("=", 1)
-            targets.append((n.strip(), Path(d.strip())))
+            n, rest = spec_str.split("=", 1)
+            loops_ov: int | None = None
+            if "::loops=" in rest:
+                d_str, lp_str = rest.split("::loops=", 1)
+                loops_ov = int(lp_str.strip())
+            else:
+                d_str = rest
+            targets.append((n.strip(), Path(d_str.strip()), loops_ov))
     else:
         targets = [
-            ("mini-v5-speed", abl_root / "run_H_v5_speed_attnres"),
-            ("mini-v6-math", abl_root / "run_I_v6_math_synergy"),
+            ("mini-v5-speed", abl_root / "run_H_v5_speed_attnres", None),
+            ("mini-v6-math", abl_root / "run_I_v6_math_synergy", None),
         ]
 
     new_results: list[dict[str, Any]] = []
-    for name, ckpt_dir in targets:
+    for name, ckpt_dir, loops_ov in targets:
         print(f"\n==================== EVALUATING {name} ====================", flush=True)
         run_meta = json.loads((ckpt_dir / "run_summary.json").read_text(encoding="utf-8-sig"))
         m = load_any_model(ckpt_dir, device)
+        if loops_ov is not None:
+            m.config.core_loops = loops_ov
+        eff_lp = int(getattr(m.config, "core_loops", 1))
         val_loss, val_ppl = eval_val_ppl(m, tok, val_jsonl, device, max_docs=100)
+        val1024_ppl = eval_long_context_ppl(m, tok, val_jsonl, device, seq_len=1024, max_seqs=16, runtime_loops=eff_lp)
         arc = eval_arc(m, tok, eval_root / "ai2_arc.jsonl", device, max_q=200)
         mmlu = eval_mmlu_pro(m, tok, eval_root / "mmlu-pro.jsonl", device, max_q=150)
         bbh = eval_conditional_ppl(m, tok, eval_root / "bbh.jsonl", "input", "target", device, max_q=150)
         gsm = eval_conditional_ppl(m, tok, eval_root / "gsm8k.jsonl", "question", "answer", device, max_q=150)
         he = eval_conditional_ppl(m, tok, eval_root / "openai_humaneval.jsonl", "prompt", "canonical_solution", device, max_q=164)
         gen = eval_live_generation(m, tok, device)
-        spec = eval_mtp_speculative_greedy(m, tok, device, max_new=80)
+        spec_g = eval_mtp_speculative_greedy(m, tok, device, max_new=80, runtime_loops=eff_lp)
+        spec_s = eval_mtp_speculative_sampling(m, tok, device, temperature=0.8, top_p=0.9, max_new=80, runtime_loops=eff_lp)
 
         res = {
             "name": name,
             "params_m": round(run_meta["params"] / 1e6, 2),
             "train_tok_s": run_meta["avg_tok_s"],
             "train_sec": run_meta["elapsed_sec"],
-            "runtime_loops": 1,
+            "runtime_loops": eff_lp,
             "val100_loss": val_loss,
             "val100_ppl": val_ppl,
+            "val1024_ppl": val1024_ppl,
             "arc_acc_pct": arc["acc_pct"],
             "mmlu_pro_acc_pct": mmlu["acc_pct"],
             "bbh_ppl": bbh["ppl"],
@@ -207,7 +424,8 @@ def main() -> None:
             "humaneval_ppl": he["ppl"],
             "infer_tok_s": gen["infer_tok_s"],
             "unique_3gram_pct": gen["unique_3gram_pct"],
-            "mtp_spec": spec,
+            "mtp_spec": spec_g,
+            "mtp_spec_sampling": spec_s,
             "samples": gen["samples"],
         }
         new_results.append(res)

@@ -121,21 +121,21 @@ class Muon(torch.optim.Optimizer):
 
 
 @torch.no_grad()
-def apply_qk_clip(model: nn.Module, tau: float = 100.0) -> None:
-    """Zero-CPU-sync tensor-side Kimi K2 MuonClip safeguard on Q/K projection weight norms."""
-    if tau <= 0.0:
+def clamp_qk_norm_gamma(model: nn.Module, max_gamma: float = 0.0) -> None:
+    """Bounds QK-Norm per-head scale gamma (the ONLY learnable logit-scale source under QK-Norm).
+    Note: Rescaling W_Q/W_K (QK-Clip) is a no-op before RMSNorm because RMSNorm(h*s*W) = RMSNorm(h*W).
+    """
+    if max_gamma <= 0.0:
         return
     for blk in getattr(model, "blocks", []):
-        wq = getattr(blk, "w_q", None)
-        wk = getattr(blk, "w_k", None)
-        if wq is None or wk is None:
-            continue
-        q_rms = wq.weight.detach().float().pow(2).mean().sqrt()
-        k_rms = wk.weight.detach().float().pow(2).mean().sqrt()
-        prod = q_rms * k_rms * float(wq.weight.shape[1])
-        scale = torch.clamp(torch.sqrt(tau / prod.clamp(min=1e-8)), max=1.0).to(wq.weight.dtype)
-        wq.weight.mul_(scale)
-        wk.weight.mul_(scale)
+        for norm_name in ("q_norm", "k_norm"):
+            nm = getattr(blk, norm_name, None)
+            if nm is None:
+                continue
+            if getattr(nm, "zero_centered", False):
+                nm.gamma.clamp_(min=-(max_gamma + 1.0), max=max_gamma - 1.0)
+            else:
+                nm.gamma.clamp_(min=-max_gamma, max=max_gamma)
 
 
 def build_optimizers(
@@ -146,8 +146,29 @@ def build_optimizers(
     weight_decay: float,
     cautious_wd: bool = False,
 ) -> list[tuple[torch.optim.Optimizer, float]]:
-    """Returns `[(optimizer, base_lr), ...]` supporting pure AdamW or Muon+AdamW hybrid."""
-    zc_norm = bool(getattr(model.config, "zero_centered_rmsnorm", False))
+    """Returns `[(optimizer, base_lr), ...]` supporting pure AdamW or Muon+AdamW hybrid.
+
+    Strict routing invariant:
+    - Embeddings, RMSNorm gammas, AttnRes queries (`q_b`), `slot_bias` (`beta`),
+      `loop_scales` (`s_{l,p}`), and all 1D/bias scalars ALWAYS go to AdamW with `weight_decay=0.0`.
+    - Only 2D hidden Transformer weight matrices in `blocks.*` go to Muon.
+    """
+    def _is_nodecay(name: str, p: nn.Parameter) -> bool:
+        if p.ndim < 2:
+            return True
+        if (
+            "embed" in name
+            or name.endswith(".gamma")
+            or name.endswith(".bias")
+            or "attn_res" in name
+            or "loop_scales" in name
+            or "loop_mix" in name
+            or "v_res_logit" in name
+            or "mhc" in name
+        ):
+            return True
+        return False
+
     if opt_kind == "adamw":
         decay_p: list[nn.Parameter] = []
         nodecay_p: list[nn.Parameter] = []
@@ -156,10 +177,10 @@ def build_optimizers(
             if not p.requires_grad or id(p) in seen:
                 continue
             seen.add(id(p))
-            if (p.ndim >= 2 and "embed" not in name) or (zc_norm and name.endswith(".gamma")):
-                decay_p.append(p)
-            else:
+            if _is_nodecay(name, p):
                 nodecay_p.append(p)
+            else:
+                decay_p.append(p)
         opt = torch.optim.AdamW(
             [
                 {"params": decay_p, "weight_decay": weight_decay},
@@ -169,9 +190,13 @@ def build_optimizers(
             betas=(0.9, 0.95),
             eps=1e-8,
         )
+        print(
+            f"[train_slm_v2] Param routing (adamw): decay={len(decay_p)} tensors, no_decay={len(nodecay_p)} tensors",
+            flush=True,
+        )
         return [(opt, lr)]
 
-    # Hybrid Muon (all 2D hidden block weights) + AdamW (embeddings, heads, norms, 1D/mHC scalars)
+    # Hybrid Muon (strictly 2D hidden Transformer weights) + AdamW (embeddings, heads, norms, queries, scales)
     muon_params: list[nn.Parameter] = []
     adam_decay: list[nn.Parameter] = []
     adam_nodecay: list[nn.Parameter] = []
@@ -180,19 +205,18 @@ def build_optimizers(
         if not p.requires_grad or id(p) in seen_ids:
             continue
         seen_ids.add(id(p))
-        is_hidden_2d = (
-            p.ndim == 2
-            and name.startswith("blocks.")
-            and "mhc" not in name
-            and "attn_gate" not in name
-        )
-        if is_hidden_2d:
-            muon_params.append(p)
-        elif (p.ndim >= 2 and "embed" not in name) or (zc_norm and name.endswith(".gamma")):
-            adam_decay.append(p)
-        else:
+        if _is_nodecay(name, p):
             adam_nodecay.append(p)
+        elif p.ndim == 2 and name.startswith("blocks.") and "attn_gate" not in name:
+            muon_params.append(p)
+        else:
+            adam_decay.append(p)
 
+    print(
+        f"[train_slm_v2] Param routing (muon+adamw): muon_2d={len(muon_params)}, "
+        f"adam_decay={len(adam_decay)}, adam_nodecay={len(adam_nodecay)}",
+        flush=True,
+    )
     muon_lr = lr * muon_lr_mult
     muon_opt = Muon(
         muon_params,
@@ -285,12 +309,22 @@ def evaluate_val_loss(
     model.eval()
     nll_sum = 0.0
     tok_cnt = 0
+    sw = int(getattr(model.config, "sliding_window", 0))
     for seq in val_seqs:
         inp = torch.tensor([seq[:-1]], dtype=torch.long, device=device)
         tgt = torch.tensor([seq[1:]], dtype=torch.long, device=device)
-        mask = ConsiderForOmniLM.build_doc_causal_mask(inp, bos_id=1) if doc_mask else None
+        if doc_mask:
+            g_mask, w_mask, is_flex = ConsiderForOmniLM.build_doc_masks(inp, bos_id=1, sliding_window=sw)
+        else:
+            g_mask, w_mask, is_flex = None, None, False
         with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
-            out = model(input_ids=inp, attn_mask=mask, compute_audio=False)
+            out = model(
+                input_ids=inp,
+                attn_mask=g_mask,
+                window_attn_mask=w_mask,
+                is_flex_mask=is_flex,
+                compute_audio=False,
+            )
             loss = F.cross_entropy(out["logits"][0].float(), tgt[0], reduction="sum")
         nll_sum += float(loss.item())
         tok_cnt += inp.shape[1]
@@ -404,9 +438,11 @@ def main() -> None:
     parser.add_argument("--warmup-steps", type=int, default=100)
     parser.add_argument("--decay-frac", type=float, default=0.20)
     parser.add_argument("--mtp-weight", type=float, default=0.25)
-    parser.add_argument("--z-loss", type=float, default=0.0, help="OLMo Z-loss weight (e.g. 1e-4)")
+    parser.add_argument("--mtp-kl-weight", type=float, default=0.0, help="MTP soft-KL weight kappa in (1-kappa)*CE + kappa*KL(sg(p1_{t+1})||p2_t)")
+    parser.add_argument("--z-loss", type=float, default=0.0, help="OLMo Z-loss weight (e.g. 0, 1e-5, 1e-4)")
     parser.add_argument("--cautious-wd", action="store_true", help="Enable Cautious Weight Decay in Muon")
-    parser.add_argument("--qk-clip-tau", type=float, default=0.0, help="Kimi K2 QK-Clip threshold (e.g. 100.0)")
+    parser.add_argument("--qk-gamma-cap", type=float, default=0.0, help="Optional cap on QK-Norm per-head gamma (only learnable logit-scale source under QK-Norm)")
+    parser.add_argument("--loop-aux-weight", type=float, default=0.3, help="Pass-1 auxiliary CE weight when training with core_loops >= 2")
     parser.add_argument("--ema-cooldown", action="store_true", help="Maintain EMA weight average during WSD cooldown")
     parser.add_argument("--ema-decay", type=float, default=0.96)
     parser.add_argument("--no-doc-mask", action="store_true")
@@ -578,6 +614,7 @@ def main() -> None:
 
         for micro in range(args.grad_accum):
             micro_idx = step * args.grad_accum + micro
+            full_doc_ids = None
             if sft_in is not None and sft_lb is not None:
                 n_blk = len(sft_in)
                 idxs = [(micro_idx * args.batch_size + bi) % n_blk for bi in range(args.batch_size)]
@@ -588,29 +625,37 @@ def main() -> None:
             else:
                 assert tokens is not None and chunk_perm is not None
                 n_ch = len(chunk_perm)
-                in_rows = np.empty((args.batch_size, args.seq_len), dtype=np.int64)
-                tgt_rows = np.empty((args.batch_size, args.seq_len), dtype=np.int64)
-                mtp_rows = np.empty((args.batch_size, args.seq_len), dtype=np.int64)
+                seq_rows = np.empty((args.batch_size, args.seq_len + 2), dtype=np.int64)
                 for bi in range(args.batch_size):
                     c_id = int(chunk_perm[(micro_idx * args.batch_size + bi) % n_ch])
                     off = c_id * args.seq_len
-                    in_rows[bi] = tokens[off : off + args.seq_len]
-                    tgt_rows[bi] = tokens[off + 1 : off + 1 + args.seq_len]
-                    mtp_rows[bi] = tokens[off + 2 : off + 2 + args.seq_len]
-                in_t = torch.from_numpy(in_rows).to(device, non_blocking=True)
-                tgt_t = torch.from_numpy(tgt_rows).to(device, non_blocking=True)
+                    seq_rows[bi] = tokens[off : off + args.seq_len + 2]
+                seq_t = torch.from_numpy(seq_rows).to(device, non_blocking=True)
+                in_t = seq_t[:, : args.seq_len]
+                tgt_t = seq_t[:, 1 : args.seq_len + 1]
                 mtp_next = tgt_t if cfg.use_mtp and args.mtp_weight > 0 else None
-                mtp_tgt = torch.from_numpy(mtp_rows).to(device, non_blocking=True) if mtp_next is not None else None
+                mtp_tgt = seq_t[:, 2 : args.seq_len + 2] if mtp_next is not None else None
+                full_doc_ids = torch.cumsum((seq_t == tok.BOS).long(), dim=1) if mtp_next is not None else None
 
-            mask = ConsiderForOmniLM.build_doc_causal_mask(in_t, bos_id=1) if doc_mask else None
+            if doc_mask:
+                g_mask, w_mask, is_flex = ConsiderForOmniLM.build_doc_masks(
+                    in_t, bos_id=tok.BOS, sliding_window=int(getattr(cfg, "sliding_window", 0))
+                )
+            else:
+                g_mask, w_mask, is_flex = None, None, False
             loop_override = (1 if (micro % 2 == 0) else 2) if args.dual_loop_train else None
+            eff_loops_step = loop_override if loop_override is not None else int(getattr(cfg, "core_loops", 1))
+            want_pass1 = (eff_loops_step >= 2) and (args.loop_aux_weight > 0.0) and (not args.dual_loop_train)
             with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 out = model(
                     input_ids=in_t,
-                    attn_mask=mask,
+                    attn_mask=g_mask,
+                    window_attn_mask=w_mask,
+                    is_flex_mask=is_flex,
                     compute_audio=False,
                     mtp_next_ids=mtp_next,
                     num_core_loops=loop_override,
+                    return_pass1_logits=want_pass1,
                 )
                 ce_loss = F.cross_entropy(
                     out["logits"].reshape(-1, cfg.vocab_size),
@@ -618,21 +663,49 @@ def main() -> None:
                     ignore_index=-100,
                 )
                 loss = ce_loss
+                if out.get("pass1_logits") is not None and args.loop_aux_weight > 0.0:
+                    p1_ce = F.cross_entropy(
+                        out["pass1_logits"].reshape(-1, cfg.vocab_size),
+                        tgt_t.reshape(-1),
+                        ignore_index=-100,
+                    )
+                    loss = loss + args.loop_aux_weight * p1_ce
                 if args.z_loss > 0.0:
                     lse = torch.logsumexp(out["logits"], dim=-1).float()
                     valid_m = (tgt_t != -100)
                     z_pen = (lse[valid_m].pow(2).mean()) if valid_m.any() else lse.pow(2).mean()
                     loss = loss + args.z_loss * z_pen
                 mtp_val = 0.0
-                if out["mtp_logits"] is not None and mtp_tgt is not None:
-                    # Mask MTP across EOS boundary so t+2 never predicts across documents
-                    mtp_labels = mtp_tgt.clone()
-                    mtp_labels[tgt_t == tok.EOS] = -100
-                    mtp_loss = F.cross_entropy(
+                if out["mtp_logits"] is not None and mtp_tgt is not None and full_doc_ids is not None:
+                    # Strictly enforce t <= T-2 (0-indexed t <= T-3 so t+2 stays in-window and p1_{t+1} exists)
+                    # AND same document D_t == D_{t+2} with no EOS crossing
+                    t_len = in_t.shape[1]
+                    mtp_valid = (full_doc_ids[:, :t_len] == full_doc_ids[:, 2 : t_len + 2]) & (in_t != tok.EOS) & (tgt_t != tok.EOS)
+                    if t_len >= 2:
+                        mtp_valid[:, -2:] = False
+                    else:
+                        mtp_valid.zero_()
+                    mtp_labels = mtp_tgt.masked_fill(~mtp_valid, -100)
+                    mtp_ce = F.cross_entropy(
                         out["mtp_logits"].reshape(-1, cfg.vocab_size),
                         mtp_labels.reshape(-1),
                         ignore_index=-100,
                     )
+                    kappa = float(args.mtp_kl_weight)
+                    if kappa > 0.0 and t_len >= 3:
+                        # Free KL(stopgrad(p^(1)_{t+1}) || p^(2)_t) — p^(1)_{t+1} is already in out["logits"][:, 1:]!
+                        z1_next = out["logits"][:, 1:, :].detach().float()
+                        z2_cur = out["mtp_logits"][:, :-1, :].float()
+                        v_kl = mtp_valid[:, :-1]
+                        if v_kl.any():
+                            log_p2 = F.log_softmax(z2_cur[v_kl], dim=-1)
+                            p1 = F.softmax(z1_next[v_kl], dim=-1)
+                            mtp_kl = F.kl_div(log_p2, p1, reduction="batchmean")
+                            mtp_loss = (1.0 - kappa) * mtp_ce + kappa * mtp_kl
+                        else:
+                            mtp_loss = mtp_ce
+                    else:
+                        mtp_loss = mtp_ce
                     loss = loss + args.mtp_weight * mtp_loss
                     mtp_val = float(mtp_loss.detach().item())
 
@@ -643,8 +716,8 @@ def main() -> None:
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         for opt, _ in opts:
             opt.step()
-        if args.qk_clip_tau > 0.0:
-            apply_qk_clip(model, tau=args.qk_clip_tau)
+        if args.qk_gamma_cap > 0.0:
+            clamp_qk_norm_gamma(model, max_gamma=args.qk_gamma_cap)
         if args.ema_cooldown and step >= ema_start_step:
             with torch.no_grad():
                 if ema_state is None:

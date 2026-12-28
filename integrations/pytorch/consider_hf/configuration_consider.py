@@ -50,9 +50,13 @@ class ConsiderConfig(_BaseConfig):
         rope_theta: float = 10_000.0,
         zero_centered_rmsnorm: bool = False,
         attn_res_blocks: int = 0,
+        attn_res_mode: str = "legacy",
         nope_every: int = 0,
+        sliding_window: int = 0,
         kv_reuse_layers: list[int] | tuple[int, ...] = (),
         mtp_swiglu: bool = False,
+        gated_attn_mode: str = "headwise",
+        learnable_loop_scales: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -83,9 +87,13 @@ class ConsiderConfig(_BaseConfig):
         self.rope_theta = float(rope_theta)
         self.zero_centered_rmsnorm = bool(zero_centered_rmsnorm)
         self.attn_res_blocks = int(attn_res_blocks)
+        self.attn_res_mode = str(attn_res_mode)
         self.nope_every = int(nope_every)
+        self.sliding_window = int(sliding_window)
         self.kv_reuse_layers = [int(x) for x in kv_reuse_layers]
         self.mtp_swiglu = bool(mtp_swiglu)
+        self.gated_attn_mode = str(gated_attn_mode)
+        self.learnable_loop_scales = bool(learnable_loop_scales)
 
     def to_rust_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -115,9 +123,13 @@ class ConsiderConfig(_BaseConfig):
             or abs(self.rope_theta - 10_000.0) > 1.0
             or self.zero_centered_rmsnorm
             or self.attn_res_blocks > 0
+            or self.attn_res_mode != "legacy"
             or self.nope_every > 0
+            or self.sliding_window > 0
             or len(self.kv_reuse_layers) > 0
             or self.mtp_swiglu
+            or self.gated_attn_mode != "headwise"
+            or self.learnable_loop_scales
         ):
             out.update(
                 {
@@ -138,9 +150,13 @@ class ConsiderConfig(_BaseConfig):
                 or abs(self.rope_theta - 10_000.0) > 1.0
                 or self.zero_centered_rmsnorm
                 or self.attn_res_blocks > 0
+                or self.attn_res_mode != "legacy"
                 or self.nope_every > 0
+                or self.sliding_window > 0
                 or len(self.kv_reuse_layers) > 0
                 or self.mtp_swiglu
+                or self.gated_attn_mode != "headwise"
+                or self.learnable_loop_scales
             ):
                 out.update(
                     {
@@ -154,9 +170,13 @@ class ConsiderConfig(_BaseConfig):
                         "rope_theta": self.rope_theta,
                         "zero_centered_rmsnorm": self.zero_centered_rmsnorm,
                         "attn_res_blocks": self.attn_res_blocks,
+                        "attn_res_mode": self.attn_res_mode,
                         "nope_every": self.nope_every,
+                        "sliding_window": self.sliding_window,
                         "kv_reuse_layers": self.kv_reuse_layers,
                         "mtp_swiglu": self.mtp_swiglu,
+                        "gated_attn_mode": self.gated_attn_mode,
+                        "learnable_loop_scales": self.learnable_loop_scales,
                     }
                 )
         return out
@@ -212,6 +232,50 @@ class ConsiderConfig(_BaseConfig):
                 use_value_residual=False, core_start=3, core_end=11, core_loops=1,
                 rope_theta=500_000.0, zero_centered_rmsnorm=False, attn_res_blocks=4,
                 nope_every=4, mtp_swiglu=True,
+            ),
+            "mini-v5-clean": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta",
+                nope_every=4, sliding_window=0, mtp_swiglu=True,
+            ),
+            "mini-v5-clean-swa": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta",
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+            ),
+            "mini-v5-clean-loop2": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=2, learnable_loop_scales=True,
+                rope_theta=500_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta",
+                nope_every=4, sliding_window=0, mtp_swiglu=True,
+            ),
+            "mini-v5-clean-28l": dict(
+                d_model=768, num_layers=28, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=8, core_end=20, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta",
+                nope_every=4, sliding_window=0, mtp_swiglu=True,
             ),
             "mini-v6-math": dict(
                 d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2528,
