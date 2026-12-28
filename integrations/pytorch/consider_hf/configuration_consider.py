@@ -47,6 +47,12 @@ class ConsiderConfig(_BaseConfig):
         core_start: int = 3,
         core_end: int = 11,
         core_loops: int = 1,
+        rope_theta: float = 10_000.0,
+        zero_centered_rmsnorm: bool = False,
+        attn_res_blocks: int = 0,
+        nope_every: int = 0,
+        kv_reuse_layers: list[int] | tuple[int, ...] = (),
+        mtp_swiglu: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -74,6 +80,12 @@ class ConsiderConfig(_BaseConfig):
         self.core_start = int(core_start)
         self.core_end = int(core_end)
         self.core_loops = int(core_loops)
+        self.rope_theta = float(rope_theta)
+        self.zero_centered_rmsnorm = bool(zero_centered_rmsnorm)
+        self.attn_res_blocks = int(attn_res_blocks)
+        self.nope_every = int(nope_every)
+        self.kv_reuse_layers = [int(x) for x in kv_reuse_layers]
+        self.mtp_swiglu = bool(mtp_swiglu)
 
     def to_rust_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -100,6 +112,12 @@ class ConsiderConfig(_BaseConfig):
             or self.use_value_residual
             or self.use_gated_attn
             or self.engram_buckets > 0
+            or abs(self.rope_theta - 10_000.0) > 1.0
+            or self.zero_centered_rmsnorm
+            or self.attn_res_blocks > 0
+            or self.nope_every > 0
+            or len(self.kv_reuse_layers) > 0
+            or self.mtp_swiglu
         ):
             out.update(
                 {
@@ -112,7 +130,18 @@ class ConsiderConfig(_BaseConfig):
                     "audio_embed_scale": self.audio_embed_scale,
                 }
             )
-            if self.use_value_residual or self.use_gated_attn or self.engram_buckets > 0 or self.core_loops > 1:
+            if (
+                self.use_value_residual
+                or self.use_gated_attn
+                or self.engram_buckets > 0
+                or self.core_loops > 1
+                or abs(self.rope_theta - 10_000.0) > 1.0
+                or self.zero_centered_rmsnorm
+                or self.attn_res_blocks > 0
+                or self.nope_every > 0
+                or len(self.kv_reuse_layers) > 0
+                or self.mtp_swiglu
+            ):
                 out.update(
                     {
                         "use_value_residual": self.use_value_residual,
@@ -122,6 +151,12 @@ class ConsiderConfig(_BaseConfig):
                         "core_start": self.core_start,
                         "core_end": self.core_end,
                         "core_loops": self.core_loops,
+                        "rope_theta": self.rope_theta,
+                        "zero_centered_rmsnorm": self.zero_centered_rmsnorm,
+                        "attn_res_blocks": self.attn_res_blocks,
+                        "nope_every": self.nope_every,
+                        "kv_reuse_layers": self.kv_reuse_layers,
+                        "mtp_swiglu": self.mtp_swiglu,
                     }
                 )
         return out
@@ -160,6 +195,23 @@ class ConsiderConfig(_BaseConfig):
                 use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
                 logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
                 use_value_residual=True, core_start=3, core_end=11, core_loops=1,
+            ),
+            "mini-v5-speed": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, core_start=3, core_end=11, core_loops=1,
+                rope_theta=500_000.0, zero_centered_rmsnorm=False, attn_res_blocks=4,
+            ),
+            "mini-v6-math": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2528,
+                mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=True, use_gated_attn=True, core_start=3, core_end=11, core_loops=1,
+                rope_theta=500_000.0, zero_centered_rmsnorm=True, attn_res_blocks=4,
+                nope_every=4, kv_reuse_layers=(10, 13), mtp_swiglu=True,
             ),
             "mini-v3": dict(
                 d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2432,

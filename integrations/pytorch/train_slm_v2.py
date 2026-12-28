@@ -73,6 +73,7 @@ class Muon(torch.optim.Optimizer):
         weight_decay: float = 0.01,
         ns_steps: int = 5,
         nesterov: bool = True,
+        cautious_wd: bool = False,
     ) -> None:
         defaults = dict(
             lr=lr,
@@ -80,6 +81,7 @@ class Muon(torch.optim.Optimizer):
             weight_decay=weight_decay,
             ns_steps=ns_steps,
             nesterov=nesterov,
+            cautious_wd=cautious_wd,
         )
         super().__init__(params, defaults)
 
@@ -92,6 +94,7 @@ class Muon(torch.optim.Optimizer):
             wd = group["weight_decay"]
             ns_steps = group["ns_steps"]
             nesterov = group["nesterov"]
+            cautious = group["cautious_wd"]
 
             for p in group["params"]:
                 if p.grad is None:
@@ -107,9 +110,36 @@ class Muon(torch.optim.Optimizer):
                 # Moonlight RMS scaling matches AdamW effective update scale across shapes
                 rms_scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
                 if wd > 0.0:
-                    p.mul_(1.0 - lr * wd)
+                    if cautious:
+                        # Cautious Weight Decay (2025/2026): decay only coordinates aligned with update
+                        mask = (orth.to(p.dtype) * p) >= 0
+                        p.sub_(p * mask.to(p.dtype), alpha=lr * wd)
+                    else:
+                        p.mul_(1.0 - lr * wd)
                 p.add_(orth.to(p.dtype), alpha=-lr * rms_scale)
         return loss
+
+
+@torch.no_grad()
+def apply_qk_clip(model: nn.Module, tau: float = 100.0) -> int:
+    """Kimi K2 MuonClip-style spectral safeguard on Q/K projection weight norms."""
+    clipped = 0
+    if tau <= 0.0:
+        return 0
+    for blk in getattr(model, "blocks", []):
+        wq = getattr(blk, "w_q", None)
+        wk = getattr(blk, "w_k", None)
+        if wq is None or wk is None:
+            continue
+        q_rms = float(wq.weight.float().pow(2).mean().sqrt().item())
+        k_rms = float(wk.weight.float().pow(2).mean().sqrt().item())
+        prod = q_rms * k_rms * float(wq.weight.shape[1])
+        if prod > tau:
+            scale = math.sqrt(tau / max(prod, 1e-8))
+            wq.weight.mul_(scale)
+            wk.weight.mul_(scale)
+            clipped += 1
+    return clipped
 
 
 def build_optimizers(
@@ -118,8 +148,10 @@ def build_optimizers(
     lr: float,
     muon_lr_mult: float,
     weight_decay: float,
+    cautious_wd: bool = False,
 ) -> list[tuple[torch.optim.Optimizer, float]]:
     """Returns `[(optimizer, base_lr), ...]` supporting pure AdamW or Muon+AdamW hybrid."""
+    zc_norm = bool(getattr(model.config, "zero_centered_rmsnorm", False))
     if opt_kind == "adamw":
         decay_p: list[nn.Parameter] = []
         nodecay_p: list[nn.Parameter] = []
@@ -128,7 +160,7 @@ def build_optimizers(
             if not p.requires_grad or id(p) in seen:
                 continue
             seen.add(id(p))
-            if p.ndim >= 2 and "embed" not in name:
+            if (p.ndim >= 2 and "embed" not in name) or (zc_norm and name.endswith(".gamma")):
                 decay_p.append(p)
             else:
                 nodecay_p.append(p)
@@ -156,16 +188,24 @@ def build_optimizers(
             p.ndim == 2
             and name.startswith("blocks.")
             and "mhc" not in name
+            and "attn_gate" not in name
         )
         if is_hidden_2d:
             muon_params.append(p)
-        elif p.ndim >= 2 and "embed" not in name:
+        elif (p.ndim >= 2 and "embed" not in name) or (zc_norm and name.endswith(".gamma")):
             adam_decay.append(p)
         else:
             adam_nodecay.append(p)
 
     muon_lr = lr * muon_lr_mult
-    muon_opt = Muon(muon_params, lr=muon_lr, momentum=0.95, weight_decay=0.01, ns_steps=5)
+    muon_opt = Muon(
+        muon_params,
+        lr=muon_lr,
+        momentum=0.95,
+        weight_decay=0.01,
+        ns_steps=5,
+        cautious_wd=cautious_wd,
+    )
     adam_opt = torch.optim.AdamW(
         [
             {"params": adam_decay, "weight_decay": weight_decay},
@@ -368,6 +408,11 @@ def main() -> None:
     parser.add_argument("--warmup-steps", type=int, default=100)
     parser.add_argument("--decay-frac", type=float, default=0.20)
     parser.add_argument("--mtp-weight", type=float, default=0.25)
+    parser.add_argument("--z-loss", type=float, default=0.0, help="OLMo Z-loss weight (e.g. 1e-4)")
+    parser.add_argument("--cautious-wd", action="store_true", help="Enable Cautious Weight Decay in Muon")
+    parser.add_argument("--qk-clip-tau", type=float, default=0.0, help="Kimi K2 QK-Clip threshold (e.g. 100.0)")
+    parser.add_argument("--ema-cooldown", action="store_true", help="Maintain EMA weight average during WSD cooldown")
+    parser.add_argument("--ema-decay", type=float, default=0.96)
     parser.add_argument("--no-doc-mask", action="store_true")
     parser.add_argument("--dual-loop-train", action="store_true", help="Alternate loops=1 and loops=2 across micro-batches so both runtime modes work natively")
     parser.add_argument("--grad-ckpt", action="store_true")
@@ -466,7 +511,16 @@ def main() -> None:
             flush=True,
         )
 
-    opts = build_optimizers(model, args.optimizer, args.lr, args.muon_lr_mult, args.weight_decay)
+    opts = build_optimizers(
+        model,
+        args.optimizer,
+        args.lr,
+        args.muon_lr_mult,
+        args.weight_decay,
+        cautious_wd=args.cautious_wd,
+    )
+    ema_state: dict[str, torch.Tensor] | None = None
+    ema_start_step = max(args.warmup_steps, int(args.steps * (1.0 - args.decay_frac)))
 
     same_stage_resume = args.resume is not None and args.resume.resolve() == args.out_dir.resolve()
     start_step = 0
@@ -568,6 +622,11 @@ def main() -> None:
                     ignore_index=-100,
                 )
                 loss = ce_loss
+                if args.z_loss > 0.0:
+                    lse = torch.logsumexp(out["logits"].float(), dim=-1)
+                    valid_m = (tgt_t != -100)
+                    z_pen = (lse[valid_m].pow(2).mean()) if valid_m.any() else lse.pow(2).mean()
+                    loss = loss + args.z_loss * z_pen
                 mtp_val = 0.0
                 if out["mtp_logits"] is not None and mtp_tgt is not None:
                     # Mask MTP across EOS boundary so t+2 never predicts across documents
@@ -588,6 +647,16 @@ def main() -> None:
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         for opt, _ in opts:
             opt.step()
+        if args.qk_clip_tau > 0.0:
+            apply_qk_clip(model, tau=args.qk_clip_tau)
+        if args.ema_cooldown and step >= ema_start_step:
+            with torch.no_grad():
+                if ema_state is None:
+                    ema_state = {k: v.detach().float().clone() for k, v in model.state_dict().items()}
+                else:
+                    d_ema = args.ema_decay
+                    for k, v in model.state_dict().items():
+                        ema_state[k].mul_(d_ema).add_(v.detach().float(), alpha=1.0 - d_ema)
 
         done = step - start_step + 1
         if done == 1 or (step + 1) % args.log_every == 0 or (step + 1) == args.steps:
@@ -614,6 +683,19 @@ def main() -> None:
         if args.save_every > 0 and (step + 1) % args.save_every == 0 and (step + 1) < args.steps:
             save_checkpoint(step + 1, save_opt=True)
             print(f"[train_slm_v2] Saved atomic checkpoint @ step {step+1} -> `{args.out_dir}`", flush=True)
+
+    if args.ema_cooldown and ema_state is not None:
+        print(f"[train_slm_v2] Applying WSD Cooldown EMA weights (decay={args.ema_decay}) before final eval & save", flush=True)
+        with torch.no_grad():
+            cur_sd = model.state_dict()
+            for k, v in ema_state.items():
+                cur_sd[k].copy_(v.to(cur_sd[k].dtype))
+        if val_seqs:
+            last_val_loss, last_val_ppl = evaluate_val_loss(model, val_seqs, device, use_bf16, doc_mask)
+            print(
+                f"[train_slm_v2] >>> POST-EMA EVAL: val_loss={last_val_loss:.4f} | val_PPL={last_val_ppl:.2f}",
+                flush=True,
+            )
 
     save_checkpoint(args.steps, save_opt=True)
     summary = {
