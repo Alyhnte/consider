@@ -426,6 +426,7 @@ def build_optimizers(
             or "attn_sink" in name
             or "reslorb_gamma_raw" in name
             or "tau_raw" in name
+            or "canon_a" in name
             or "mhc" in name
         ):
             return True
@@ -538,12 +539,16 @@ def lr_multiplier(
     if schedule == "cosine":
         prog = min(1.0, max(0.0, (step - w) / max(1, total_steps - w)))
         return min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * prog))
-    # WSD (Warmup-Stable-Decay) with 1-sqrt cooldown tail
+    # WSD (Warmup-Stable-Decay): default `wsd` is 1-sqrt; `wsd_sqrt` is sqrt(1-prog); `wsd_linear` is (1-prog)
     decay_steps = max(1, int(total_steps * decay_frac))
     stable_end = max(w, total_steps - decay_steps)
     if step < stable_end:
         return 1.0
     prog = min(1.0, max(0.0, (step - stable_end) / max(1, total_steps - stable_end)))
+    if schedule == "wsd_sqrt":
+        return min_lr_ratio + (1.0 - min_lr_ratio) * math.sqrt(max(0.0, 1.0 - prog))
+    if schedule == "wsd_linear":
+        return min_lr_ratio + (1.0 - min_lr_ratio) * (1.0 - prog)
     return min_lr_ratio + (1.0 - min_lr_ratio) * (1.0 - math.sqrt(prog))
 
 
@@ -709,7 +714,7 @@ def main() -> None:
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--preset", type=str, default="mini-v2")
     parser.add_argument("--optimizer", type=str, default="muon", choices=["muon", "normuon", "spectral_normuon", "adamw"])
-    parser.add_argument("--schedule", type=str, default="wsd", choices=["wsd", "cosine"])
+    parser.add_argument("--schedule", type=str, default="wsd", choices=["wsd", "wsd_sqrt", "wsd_linear", "cosine"])
     parser.add_argument("--steps", type=int, default=1000)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=4)
@@ -1106,8 +1111,10 @@ def main() -> None:
             mtp_str = f" mtp={step_mtp:.4f}" if cfg.use_mtp and args.sft_jsonl is None else ""
             ar_rms = getattr(model, "last_attnres_rms", None)
             rms_str = f" ar_rms_max={max(ar_rms):.2f}" if ar_rms else ""
+            ar_clip = getattr(model, "last_attnres_clip", None)
+            clip_str = f" ar_clip={100.0*sum(ar_clip)/len(ar_clip):.2f}%" if ar_clip else ""
             print(
-                f"[train_slm_v2] step {step+1}/{args.steps} ce={step_ce:.4f}{mtp_str}{rms_str} "
+                f"[train_slm_v2] step {step+1}/{args.steps} ce={step_ce:.4f}{mtp_str}{rms_str}{clip_str} "
                 f"lr={cur_lr:.2e} | {tok_s:,.0f} tok/s | VRAM={vram_gb:.1f}/{peak_gb:.1f}GB | ETA={eta_min:.1f}m",
                 flush=True,
             )

@@ -332,23 +332,80 @@ class WindowedDeltaAttnResMixer(nn.Module):
         return (w.unsqueeze(-1) * stack).sum(dim=0)  # FP32 [B, T, d]
 
 
-class DeltaBlockAttnResMixer(nn.Module):
-    """Exact-identity Delta Block Attention Residuals with optional S-LR (`key_dim = d/4`) slicing.
+class CanonAConv1d(nn.Module):
+    """Allen-Zhu Canon-A (arXiv:2512.17351): strictly causal, doc-boundary-masked depthwise Conv1d (k=4).
 
-    Given block deltas `[Delta_0, Delta_1, ..., Delta_b]` (`N = b + 1` tensors):
-      k_j = RMSNorm(Delta_j[..., -r:])   (r = key_dim if > 0 else d_model)
-      alpha_b = softmax_j( <k_j, q_b> / sqrt(r) ),  q_b init = 0, no beta
-      x_in^(b) = (b + 1) * sum_j alpha_{b,j} * Delta_j
-    At step 0: alpha_j = 1/(b+1) => x_in^(b) = sum_j Delta_j = H_b (exact identity),
-    and q_b receives non-zero gradient immediately at step 0.
-    Works dynamically for any N (including multi-pass core loops).
+    Zero-initialized delta `x + sum_{j=0}^{k-1} w_j * x_{t-j}` (zeroed across BOS boundaries)
+    so step-0 is exact identity, zero future leakage, zero cross-document leakage, and bit-exact
+    KV-cache ring-buffer decoding for both T=1 and multi-token (T=2 MTP) verification.
     """
 
-    def __init__(self, d_model: int, key_dim: int = 0, eps: float = 1e-5) -> None:
+    def __init__(self, d_model: int, kernel_size: int = 4) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.kernel_size = int(kernel_size)
+        self.weight = nn.Parameter(torch.zeros(self.kernel_size, self.d_model))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        same_doc_lags: list[torch.Tensor] | None = None,
+        hist_buf: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        b, t, d = x.shape
+        max_lag = self.kernel_size - 1
+        w = self.weight.to(x.dtype)
+        if hist_buf is not None and max_lag > 0:
+            full = torch.cat([hist_buf.to(x.dtype), x], dim=1)  # [B, max_lag + T, d]
+            new_hist = full[:, -max_lag:, :].detach()
+            delta = full[:, max_lag : max_lag + t, :] * w[0].view(1, 1, d)
+            for j in range(1, self.kernel_size):
+                delta = delta + full[:, max_lag - j : max_lag - j + t, :] * w[j].view(1, 1, d)
+            return x + delta, new_hist
+
+        new_hist = None
+        if max_lag > 0:
+            if t >= max_lag:
+                new_hist = x[:, -max_lag:, :].detach()
+            else:
+                pad_h = torch.zeros((b, max_lag - t, d), device=x.device, dtype=x.dtype)
+                new_hist = torch.cat([pad_h, x], dim=1).detach()
+        padded = F.pad(x, (0, 0, max_lag, 0)) if max_lag > 0 else x
+        delta = x * w[0].view(1, 1, d)
+        for j in range(1, self.kernel_size):
+            lag_t = padded[:, max_lag - j : max_lag - j + t, :]
+            if same_doc_lags is not None and j <= len(same_doc_lags):
+                if j >= t:
+                    lag_t = torch.zeros_like(lag_t)
+                else:
+                    m_full = F.pad(same_doc_lags[j - 1], (j, 0), value=False).to(x.dtype).view(b, t, 1)
+                    lag_t = lag_t * m_full
+            delta = delta + lag_t * w[j].view(1, 1, d)
+        return x + delta, new_hist
+
+
+class DeltaBlockAttnResMixer(nn.Module):
+    """Exact-identity Delta Block Attention Residuals with optional S-LR (`key_dim = d/4`) slicing
+    and optional token-wise clamped norm preservation (`clamped_norm=True`).
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        key_dim: int = 0,
+        eps: float = 1e-5,
+        clamped_norm: bool = False,
+        clamp_lo: float = 0.5,
+        clamp_hi: float = 2.0,
+    ) -> None:
         super().__init__()
         self.d_model = int(d_model)
         self.key_dim = int(key_dim) if (key_dim > 0 and key_dim < d_model) else int(d_model)
         self.eps = float(eps)
+        self.clamped_norm = bool(clamped_norm)
+        self.clamp_lo = float(clamp_lo)
+        self.clamp_hi = float(clamp_hi)
+        self.last_clip_frac: float = 0.0
         self.query = nn.Parameter(torch.zeros(self.key_dim))
 
     def forward(self, deltas: list[torch.Tensor]) -> torch.Tensor:
@@ -363,7 +420,19 @@ class DeltaBlockAttnResMixer(nn.Module):
         logits = torch.einsum("nbtd,d->nbt", keys.float(), self.query.float()) * scale
         n = stacked.shape[0]
         weights = (F.softmax(logits, dim=0) * float(n)).to(stacked.dtype).unsqueeze(-1)
-        return (stacked * weights).sum(dim=0)
+        out = (stacked * weights).sum(dim=0)
+        if self.clamped_norm:
+            # Correlated-delta-safe token-wise RMS norm preservation clamped to [0.5, 2.0]
+            raw_sum = stacked.sum(dim=0).float()
+            out_f = out.float()
+            rms_ref = raw_sum.pow(2).mean(dim=-1, keepdim=True).sqrt()
+            rms_out = out_f.pow(2).mean(dim=-1, keepdim=True).sqrt()
+            ratio = rms_ref / (rms_out + self.eps)
+            if self.training:
+                clipped = (ratio < self.clamp_lo) | (ratio > self.clamp_hi)
+                self.last_clip_frac = float(clipped.float().mean().item())
+            out = (out_f * ratio.clamp(self.clamp_lo, self.clamp_hi)).to(out.dtype)
+        return out
 
 
 class DoryLoopConditioner(nn.Module):
@@ -607,10 +676,12 @@ class CognitiveBlock(nn.Module):
         self.gated_attn_mode = cfg.gated_attn_mode
         self.post_norm_gate = bool(cfg.post_norm_gate)
         self.use_activity_periln = bool(cfg.use_activity_periln)
+        self.activity_periln_eps = float(cfg.activity_periln_eps)
         self.use_ssmax = bool(cfg.use_ssmax) and self.is_nope
         self.ssmax_beta_max = float(cfg.ssmax_beta_max)
         self.ssmax_scale_sink = bool(cfg.ssmax_scale_sink) and self.is_nope
         self.use_esc = bool(cfg.use_esc)
+        self.canon_a = CanonAConv1d(d, kernel_size=cfg.canon_kernel) if cfg.use_canon_a else None
 
         self.norm1 = RmsNorm(d, zero_centered=zc)
         self.w_q = nn.Linear(d, d, bias=False)
@@ -908,7 +979,7 @@ class CognitiveBlock(nn.Module):
                     m_t = m_t * m_sink
                 u_f = delta1.float()
                 g_w = (1.0 + self.post_norm1.gamma.float()) if self.post_norm1.zero_centered else self.post_norm1.gamma.float()
-                delta1 = (g_w * m_t * (u_f * torch.rsqrt(u_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6))).to(delta1.dtype)
+                delta1 = (g_w * m_t * (u_f * torch.rsqrt(u_f.pow(2).mean(dim=-1, keepdim=True) + self.activity_periln_eps))).to(delta1.dtype)
             else:
                 delta1 = self.post_norm1(delta1)
         if gate_post is not None:
@@ -1075,7 +1146,11 @@ class ConsiderForOmniLM(_BaseModel):
             elif config.attn_res_mode == "delta":
                 self.attn_res_mixers = nn.ModuleList(
                     [
-                        DeltaBlockAttnResMixer(config.d_model, key_dim=config.attn_res_key_dim)
+                        DeltaBlockAttnResMixer(
+                            config.d_model,
+                            key_dim=config.attn_res_key_dim,
+                            clamped_norm=config.attn_res_clamped_norm,
+                        )
                         for _ in range(len(bounds) + 1)
                     ]
                 )
@@ -1353,10 +1428,13 @@ class ConsiderForOmniLM(_BaseModel):
         expected_kv_len = len(self.blocks) if self.config.kv_cache_mode == "last_loop" else len(exec_sched)
         engram_prev = None
         msar_past: list[torch.Tensor | None] | None = None
+        canon_past: list[torch.Tensor | None] | None = None
         if past_key_values is not None and len(past_key_values) > expected_kv_len:
             extra_tail = past_key_values[expected_kv_len]
             if self.msar_mixers is not None and isinstance(extra_tail, list):
                 msar_past = extra_tail
+            elif self.config.use_canon_a and isinstance(extra_tail, list):
+                canon_past = extra_tail
             elif self.engram is not None and isinstance(extra_tail, tuple):
                 engram_prev = extra_tail[0]  # [B, 2] last two token ids
         if self.engram is not None:
@@ -1438,10 +1516,11 @@ class ConsiderForOmniLM(_BaseModel):
                 rope_theta=float(self.config.rope_theta),
             )
 
-        # Intra-document token positions (for Global SSMax) & same-doc lag masks (for Block MSAR)
+        # Intra-document token positions (for Global SSMax) & same-doc lag masks (for Block MSAR & Canon-A)
         doc_pos: torch.Tensor | None = None
         same_doc_lags: list[torch.Tensor] | None = None
-        if (self.config.use_ssmax or self.msar_mixers is not None) and past_key_values is None:
+        need_doc_lags = (self.msar_mixers is not None) or self.config.use_canon_a
+        if (self.config.use_ssmax or need_doc_lags) and past_key_values is None:
             b_sz, t_seq = input_ids.shape
             if attn_mask is not None and t_seq > 1:
                 # Packed multi-document sequence: compute exact intra-document position from BOS (id=1)
@@ -1452,8 +1531,11 @@ class ConsiderForOmniLM(_BaseModel):
                 bos_pos = torch.where(is_bos, pos_idx, torch.zeros_like(pos_idx))
                 last_bos_pos = torch.cummax(bos_pos, dim=1).values
                 doc_pos = (pos_idx - last_bos_pos).clamp(min=0)
-                if self.msar_mixers is not None:
-                    max_k = max(self.config.msar_kernels) if self.config.msar_kernels else 1
+                if need_doc_lags:
+                    max_k = max(
+                        (max(self.config.msar_kernels) if (self.msar_mixers is not None and self.config.msar_kernels) else 1),
+                        (self.config.canon_kernel if self.config.use_canon_a else 1),
+                    )
                     same_doc_lags = [
                         (doc_ids[:, j:] == doc_ids[:, :-j]) for j in range(1, max_k)
                     ]
@@ -1463,6 +1545,11 @@ class ConsiderForOmniLM(_BaseModel):
                     .unsqueeze(0)
                     .expand(b_sz, t_seq)
                 )
+
+        canon_present: list[torch.Tensor | None] | None = (
+            [None] * len(self.blocks) if (self.config.use_canon_a and use_cache) else None
+        )
+        attnres_clip_log: list[float] = []
 
         # Block MSAR state tracking: O(N*d) cumulative checkpoints [b_0=e_esc, H_b1, ...]
         msar_boundary_set = set(self.msar_boundaries) if self.msar_mixers is not None else set()
@@ -1598,9 +1685,12 @@ class ConsiderForOmniLM(_BaseModel):
                     block_start = x_mixed_fp32
                 elif is_delta_res:
                     block_states.append(x_streams - block_start)
-                    x_streams = self.attn_res_mixers[boundary_to_mixer[blk_idx]](block_states)
+                    mx_cur = self.attn_res_mixers[boundary_to_mixer[blk_idx]]
+                    x_streams = mx_cur(block_states)
                     if self.training:
                         attnres_rms_log.append(float(x_streams.detach().float().pow(2).mean().sqrt().item()))
+                        if getattr(mx_cur, "clamped_norm", False):
+                            attnres_clip_log.append(float(mx_cur.last_clip_frac))
                     block_start = x_streams
                 elif is_legacy_res:
                     block_states.append(x_streams)
@@ -1621,6 +1711,11 @@ class ConsiderForOmniLM(_BaseModel):
                 x_streams = (1.0 - alpha) * x_streams + alpha * anchor_streams
 
             blk = self.blocks[blk_idx]
+            if blk.canon_a is not None:
+                c_buf = canon_past[blk_idx] if canon_past is not None else None
+                x_streams, new_cb = blk.canon_a(x_streams, same_doc_lags=same_doc_lags, hist_buf=c_buf)
+                if canon_present is not None:
+                    canon_present[blk_idx] = new_cb
             if past_key_values is not None:
                 layer_past = past_key_values[blk_idx] if self.config.kv_cache_mode == "last_loop" else past_key_values[step_idx]
             else:
@@ -1746,14 +1841,20 @@ class ConsiderForOmniLM(_BaseModel):
         if is_delta_res:
             assert self.attn_res_mixers is not None
             block_states.append(x_streams - block_start)
-            x_streams = self.attn_res_mixers[-1](block_states)
+            mx_fin = self.attn_res_mixers[-1]
+            x_streams = mx_fin(block_states)
             if self.training:
                 attnres_rms_log.append(float(x_streams.detach().float().pow(2).mean().sqrt().item()))
+                if getattr(mx_fin, "clamped_norm", False):
+                    attnres_clip_log.append(float(mx_fin.last_clip_frac))
         elif is_legacy_res:
             assert self.attn_res_mixers is not None
             block_states.append(x_streams)
             x_streams = self.attn_res_mixers[-1](block_states)
         self.last_attnres_rms = attnres_rms_log
+        self.last_attnres_clip = attnres_clip_log
+        if use_cache and present_kvs is not None and canon_present is not None:
+            present_kvs.append(canon_present)  # type: ignore[arg-type]
 
         if use_cache and present_kvs is not None and self.engram is not None:
             if engram_prev is not None:
@@ -2024,6 +2125,8 @@ def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) 
             tensors[f"{p}.esc_attn_scale"] = blk.esc_attn_scale.detach().float().cpu().contiguous()
         if blk.esc_ffn_scale is not None:
             tensors[f"{p}.esc_ffn_scale"] = blk.esc_ffn_scale.detach().float().cpu().contiguous()
+        if blk.canon_a is not None:
+            tensors[f"{p}.canon_a.weight"] = blk.canon_a.weight.detach().float().cpu().contiguous()
         if blk.mhc2 is not None:
             tensors[f"{p}.mhc2.h_res"] = blk.mhc2.h_res_logits.detach().float().cpu().contiguous()
             tensors[f"{p}.mhc2.h_pre"] = blk.mhc2.h_pre_logits.detach().float().cpu().contiguous()
@@ -2161,6 +2264,8 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
                 blk.esc_attn_scale.copy_(tensors[f"{p}.esc_attn_scale"])
             if blk.esc_ffn_scale is not None and f"{p}.esc_ffn_scale" in tensors:
                 blk.esc_ffn_scale.copy_(tensors[f"{p}.esc_ffn_scale"])
+            if blk.canon_a is not None and f"{p}.canon_a.weight" in tensors:
+                blk.canon_a.weight.copy_(tensors[f"{p}.canon_a.weight"])
             if blk.mhc2 is not None:
                 blk.mhc2.h_res_logits.copy_(tensors[f"{p}.mhc2.h_res"])
                 blk.mhc2.h_pre_logits.copy_(tensors[f"{p}.mhc2.h_pre"])

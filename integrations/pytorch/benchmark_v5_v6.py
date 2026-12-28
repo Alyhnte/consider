@@ -52,9 +52,28 @@ def _rollback_rejected_draft(
         if p_item is None or v_item is None:
             out.append(None)
             continue
-        # Last entry can be Engram [B, 2] token history if present
+        # Trailing metadata entries: Engram token history or ("canon_a", [...]) / ("msar", [...])
         if idx >= len(blk_indices):
-            out.append(p_item)
+            if (
+                isinstance(p_item, tuple)
+                and len(p_item) == 2
+                and p_item[0] == "canon_a"
+                and isinstance(v_item, tuple)
+                and len(v_item) == 2
+                and v_item[0] == "canon_a"
+            ):
+                rolled = []
+                for pb, vb in zip(p_item[1], v_item[1]):
+                    if pb is None or vb is None:
+                        rolled.append(pb)
+                    elif vb.shape[1] >= 2:
+                        # prev=[..., h_{n-1}], verify=[..., h_{t1}, h_{d2}] -> accept t1, drop d2
+                        rolled.append(torch.cat([pb[:, 1:, :], vb[:, -2:-1, :]], dim=1).contiguous())
+                    else:
+                        rolled.append(pb)
+                out.append(("canon_a", rolled))
+            else:
+                out.append(p_item)
             continue
         blk = model.blocks[blk_indices[idx]]
         w = int(getattr(blk, "sliding_window", 0))
