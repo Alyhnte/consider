@@ -112,7 +112,7 @@ def convert_consider_to_gguf(
     writer.add_head_count_kv(cfg.num_kv_heads)
     writer.add_key_length(head_dim)
     writer.add_value_length(head_dim)
-    writer.add_layer_norm_rms_eps(1e-6)
+    writer.add_layer_norm_rms_eps(1e-5)
     writer.add_rope_dimension_count(head_dim)
     writer.add_rope_freq_base(float(cfg.rope_theta))
 
@@ -140,18 +140,22 @@ def convert_consider_to_gguf(
     writer.add_pad_token_id(0)
     writer.add_add_bos_token(True)
 
-    def add_w(gguf_name: str, src_key: str, force_f32: bool = False) -> None:
+    def add_w(gguf_name: str, src_key: str, force_f32: bool = False, transpose: bool = False) -> None:
         arr = tensors[src_key]
+        if transpose and arr.ndim == 2:
+            # Rust/consider saves Linear weights as [in_features, out_features];
+            # gguf-py reverses numpy shape -> [out_features, in_features] becomes GGML ne=[in, out].
+            arr = np.ascontiguousarray(arr.T)
         if force_f32 or arr.ndim <= 1:
             arr = arr.astype(np.float32, copy=False)
         else:
             arr = arr.astype(w_dtype, copy=False)
         writer.add_tensor(gguf_name, arr)
 
-    add_w("token_embd.weight", "text_embed.weight")
+    add_w("token_embd.weight", "text_embed.weight", transpose=False)
     add_w("output_norm.weight", "final_norm.gamma", force_f32=True)
     if (not cfg.tie_word_embeddings) and ("lm_head.weight" in tensors):
-        add_w("output.weight", "lm_head.weight")
+        add_w("output.weight", "lm_head.weight", transpose=True)
 
     bounds = _attn_res_boundaries(cfg)
     bound_to_mi = {b: mi for mi, b in enumerate(bounds)}
@@ -169,30 +173,30 @@ def convert_consider_to_gguf(
         if f"{p}.post_norm2.gamma" in tensors:
             add_w(f"blk.{i}.post_ffw_norm.weight", f"{p}.post_norm2.gamma", force_f32=True)
 
-        add_w(f"blk.{i}.attn_q.weight", f"{p}.w_q.weight")
-        add_w(f"blk.{i}.attn_k.weight", f"{p}.w_k.weight")
-        add_w(f"blk.{i}.attn_v.weight", f"{p}.w_v.weight")
-        add_w(f"blk.{i}.attn_output.weight", f"{p}.w_o.weight")
+        add_w(f"blk.{i}.attn_q.weight", f"{p}.w_q.weight", transpose=True)
+        add_w(f"blk.{i}.attn_k.weight", f"{p}.w_k.weight", transpose=True)
+        add_w(f"blk.{i}.attn_v.weight", f"{p}.w_v.weight", transpose=True)
+        add_w(f"blk.{i}.attn_output.weight", f"{p}.w_o.weight", transpose=True)
 
         if f"{p}.q_norm.gamma" in tensors:
             add_w(f"blk.{i}.attn_q_norm.weight", f"{p}.q_norm.gamma", force_f32=True)
         if f"{p}.k_norm.gamma" in tensors:
             add_w(f"blk.{i}.attn_k_norm.weight", f"{p}.k_norm.gamma", force_f32=True)
         if f"{p}.attn_gate.weight" in tensors:
-            add_w(f"blk.{i}.attn_gate.weight", f"{p}.attn_gate.weight")
+            add_w(f"blk.{i}.attn_gate.weight", f"{p}.attn_gate.weight", transpose=True)
         if f"{p}.attn_gate.bias" in tensors:
             add_w(f"blk.{i}.attn_gate.bias", f"{p}.attn_gate.bias", force_f32=True)
         if f"{p}.attn_sink" in tensors:
             add_w(f"blk.{i}.attn_sinks.weight", f"{p}.attn_sink", force_f32=True)
 
-        add_w(f"blk.{i}.ffn_gate.weight", f"{p}.ffn_gate.weight")
-        add_w(f"blk.{i}.ffn_up.weight", f"{p}.ffn_up.weight")
-        add_w(f"blk.{i}.ffn_down.weight", f"{p}.ffn_down.weight")
+        add_w(f"blk.{i}.ffn_gate.weight", f"{p}.ffn_gate.weight", transpose=True)
+        add_w(f"blk.{i}.ffn_up.weight", f"{p}.ffn_up.weight", transpose=True)
+        add_w(f"blk.{i}.ffn_down.weight", f"{p}.ffn_down.weight", transpose=True)
 
         if f"{p}.reslorb_down.weight" in tensors:
-            add_w(f"blk.{i}.reslorb_down.weight", f"{p}.reslorb_down.weight")
+            add_w(f"blk.{i}.reslorb_down.weight", f"{p}.reslorb_down.weight", transpose=True)
         if f"{p}.reslorb_up.weight" in tensors:
-            add_w(f"blk.{i}.reslorb_up.weight", f"{p}.reslorb_up.weight")
+            add_w(f"blk.{i}.reslorb_up.weight", f"{p}.reslorb_up.weight", transpose=True)
         if i in bound_to_mi:
             q_key = f"attn_res.{bound_to_mi[i]}.query"
             if q_key in tensors:
