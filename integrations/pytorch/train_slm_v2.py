@@ -102,6 +102,7 @@ class Muon(torch.optim.Optimizer):
         normuon: bool = False,
         beta2: float = 0.95,
         muon_gs: bool = False,
+        spectral_mup: bool = False,
     ) -> None:
         defaults = dict(
             lr=lr,
@@ -114,6 +115,7 @@ class Muon(torch.optim.Optimizer):
             normuon=normuon,
             beta2=beta2,
             muon_gs=muon_gs,
+            spectral_mup=spectral_mup,
         )
         super().__init__(params, defaults)
 
@@ -131,6 +133,7 @@ class Muon(torch.optim.Optimizer):
             use_normuon = group["normuon"]
             beta2 = group["beta2"]
             use_gs = group["muon_gs"]
+            use_spectral_mup = group["spectral_mup"]
 
             for p in group["params"]:
                 if p.grad is None:
@@ -142,6 +145,8 @@ class Muon(torch.optim.Optimizer):
                 buf = state["momentum_buffer"]
                 buf.lerp_(g, 1.0 - beta)
                 upd = g.lerp(buf, beta) if nesterov else buf
+                if upd.float().norm() < 1e-12:
+                    continue
                 orth = zeropower_via_newtonschulz5(upd, steps=ns_steps, polar_express=polar)
                 if use_normuon:
                     # NorMuon (ICLR 2026 Spotlight): average over INPUT dim (dim=-1 on PyTorch [d_out, d_in])
@@ -166,8 +171,13 @@ class Muon(torch.optim.Optimizer):
                     if w_norm_sq > 1e-12:
                         proj = (u_f * w_f).sum() / (w_norm_sq + 1e-8)
                         orth = (u_f - proj * w_f).to(p.dtype)
-                # Moonlight RMS scaling matches AdamW effective update scale across shapes
-                rms_scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
+                if use_spectral_mup:
+                    # Exact Spectral muP rectangular scaling: dW = -lr * sqrt(d_out / d_in) * O_norm
+                    # Induces exact RMS(dW x) == lr across all shapes (W_Q,K,V,O, W_g,u,d, ResLorB)!
+                    rms_scale = math.sqrt(float(p.shape[0]) / float(p.shape[1]))
+                else:
+                    # Moonlight RMS scaling matches AdamW effective update scale across shapes
+                    rms_scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
                 if wd > 0.0:
                     if cautious:
                         mask = (orth * p) > 0
@@ -389,6 +399,7 @@ def build_optimizers(
     muon_wd: float = 0.01,
     muon_gs: bool = False,
     route_zero_init_adamw: bool = False,
+    muon_lr_override: float = 0.0,
 ) -> list[tuple[torch.optim.Optimizer, float]]:
     """Returns `[(optimizer, base_lr), ...]` supporting pure AdamW or Muon+AdamW hybrid.
 
@@ -413,6 +424,8 @@ def build_optimizers(
             or "ssmax_raw" in name
             or "esc_" in name
             or "attn_sink" in name
+            or "reslorb_gamma_raw" in name
+            or "tau_raw" in name
             or "mhc" in name
         ):
             return True
@@ -445,16 +458,20 @@ def build_optimizers(
         )
         return [(opt, lr)]
 
-    # Hybrid Muon/NorMuon (strictly 2D hidden Transformer weights) + AdamW/CautiousAdamW
+    # Hybrid Muon/NorMuon/SpectralMuPNorMuon (strictly 2D hidden Transformer weights) + AdamW/CautiousAdamW
     muon_params: list[nn.Parameter] = []
     adam_decay: list[nn.Parameter] = []
+    adam_q_decay: list[nn.Parameter] = []
     adam_nodecay: list[nn.Parameter] = []
+    is_vp_attn_res = getattr(getattr(model, "config", None), "attn_res_mode", "") == "windowed_vp"
     seen_ids: set[int] = set()
     for name, p in model.named_parameters():
         if not p.requires_grad or id(p) in seen_ids:
             continue
         seen_ids.add(id(p))
-        if _is_nodecay(name, p):
+        if is_vp_attn_res and "attn_res_mixers" in name and name.endswith(".query"):
+            adam_q_decay.append(p)
+        elif _is_nodecay(name, p):
             adam_nodecay.append(p)
         elif (
             p.ndim == 2
@@ -467,13 +484,14 @@ def build_optimizers(
         else:
             adam_decay.append(p)
 
-    use_normuon = opt_kind == "normuon"
+    use_normuon = opt_kind in ("normuon", "spectral_normuon")
+    use_spectral_mup = opt_kind == "spectral_normuon"
+    muon_lr = float(muon_lr_override) if muon_lr_override > 0.0 else (lr * muon_lr_mult)
     print(
-        f"[train_slm_v2] Param routing ({opt_kind}+adamw, cwd={cautious_wd}, gs={muon_gs}, zero_adamw={route_zero_init_adamw}): "
-        f"muon_2d={len(muon_params)}, adam_decay={len(adam_decay)}, adam_nodecay={len(adam_nodecay)}",
+        f"[train_slm_v2] Param routing ({opt_kind}+adamw, cwd={cautious_wd}, gs={muon_gs}, spectral_mup={use_spectral_mup}, muon_lr={muon_lr:.4g}, muon_wd={muon_wd}): "
+        f"muon_2d={len(muon_params)}, adam_decay={len(adam_decay)}, adam_q_wd001={len(adam_q_decay)}, adam_nodecay={len(adam_nodecay)}",
         flush=True,
     )
-    muon_lr = lr * muon_lr_mult
     muon_opt = Muon(
         muon_params,
         lr=muon_lr,
@@ -484,18 +502,19 @@ def build_optimizers(
         polar_express=use_normuon,
         normuon=use_normuon,
         muon_gs=muon_gs,
+        spectral_mup=use_spectral_mup,
     )
     adam_cls = CautiousAdamW if cautious_wd else torch.optim.AdamW
     adam_kw: dict[str, Any] = dict(lr=lr, betas=(0.9, 0.95), eps=1e-8)
     if cautious_wd:
         adam_kw["cautious_wd"] = True
-    adam_opt = adam_cls(
-        [
-            {"params": adam_decay, "weight_decay": weight_decay},
-            {"params": adam_nodecay, "weight_decay": 0.0},
-        ],
-        **adam_kw,
-    )
+    adam_groups: list[dict[str, Any]] = [
+        {"params": adam_decay, "weight_decay": weight_decay},
+        {"params": adam_nodecay, "weight_decay": 0.0},
+    ]
+    if adam_q_decay:
+        adam_groups.append({"params": adam_q_decay, "weight_decay": 0.01})
+    adam_opt = adam_cls(adam_groups, **adam_kw)
     return [(muon_opt, muon_lr), (adam_opt, lr)]
 
 
@@ -689,13 +708,14 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--preset", type=str, default="mini-v2")
-    parser.add_argument("--optimizer", type=str, default="muon", choices=["muon", "normuon", "adamw"])
+    parser.add_argument("--optimizer", type=str, default="muon", choices=["muon", "normuon", "spectral_normuon", "adamw"])
     parser.add_argument("--schedule", type=str, default="wsd", choices=["wsd", "cosine"])
     parser.add_argument("--steps", type=int, default=1000)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--seq-len", type=int, default=512)
     parser.add_argument("--lr", type=float, default=6e-4)
+    parser.add_argument("--muon-lr", type=float, default=0.0, help="Explicit Muon/SpectralMuPNorMuon base LR (overrides lr*muon_lr_mult when > 0)")
     parser.add_argument("--muon-lr-mult", type=float, default=8.0, help="Muon LR = lr * muon_lr_mult")
     parser.add_argument("--muon-wd", type=float, default=0.01, help="Weight decay for Muon/NorMuon 2D hidden matrices")
     parser.add_argument("--weight-decay", type=float, default=0.1)
@@ -824,6 +844,7 @@ def main() -> None:
         muon_wd=args.muon_wd,
         muon_gs=args.muon_gs,
         route_zero_init_adamw=args.route_zero_init_adamw,
+        muon_lr_override=args.muon_lr,
     )
     ema_state: dict[str, torch.Tensor] | None = None
     ema_start_step = max(args.warmup_steps, int(args.steps * (1.0 - args.decay_frac)))

@@ -82,6 +82,17 @@ class ConsiderConfig(_BaseConfig):
         use_block_msar: bool = False,
         msar_kernels: list[int] | tuple[int, ...] = (2, 4, 8),
         msar_boundaries: list[int] | tuple[int, ...] = (4, 8, 12),
+        use_skew_embed: bool = False,
+        final_norm_init: float = 1.0,
+        use_mup_fanin_init: bool = False,
+        use_activity_periln: bool = False,
+        ssmax_beta_max: float = 0.0,
+        ssmax_scale_sink: bool = False,
+        bounded_reslorb: bool = False,
+        reslorb_layers: list[int] | tuple[int, ...] = (),
+        attn_res_boundaries_override: list[int] | tuple[int, ...] = (),
+        attn_res_window_k: int = 4,
+        attn_res_tau_max: float = 2.0,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -144,6 +155,17 @@ class ConsiderConfig(_BaseConfig):
         self.use_block_msar = bool(use_block_msar)
         self.msar_kernels = [int(x) for x in msar_kernels]
         self.msar_boundaries = [int(x) for x in msar_boundaries]
+        self.use_skew_embed = bool(use_skew_embed)
+        self.final_norm_init = float(final_norm_init)
+        self.use_mup_fanin_init = bool(use_mup_fanin_init)
+        self.use_activity_periln = bool(use_activity_periln)
+        self.ssmax_beta_max = float(ssmax_beta_max)
+        self.ssmax_scale_sink = bool(ssmax_scale_sink)
+        self.bounded_reslorb = bool(bounded_reslorb)
+        self.reslorb_layers = [int(x) for x in reslorb_layers]
+        self.attn_res_boundaries_override = [int(x) for x in attn_res_boundaries_override]
+        self.attn_res_window_k = int(attn_res_window_k)
+        self.attn_res_tau_max = float(attn_res_tau_max)
 
     def to_rust_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -198,6 +220,12 @@ class ConsiderConfig(_BaseConfig):
             or self.global_partial_rope > 0.0
             or self.global_share_kv
             or self.use_block_msar
+            or self.use_skew_embed
+            or self.use_mup_fanin_init
+            or self.use_activity_periln
+            or self.ssmax_beta_max > 0.0
+            or self.ssmax_scale_sink
+            or self.bounded_reslorb
         ):
             out.update(
                 {
@@ -290,6 +318,32 @@ class ConsiderConfig(_BaseConfig):
                             "use_block_msar": self.use_block_msar,
                             "msar_kernels": self.msar_kernels,
                             "msar_boundaries": self.msar_boundaries,
+                        }
+                    )
+                if (
+                    self.use_skew_embed
+                    or abs(self.final_norm_init - 1.0) > 1e-6
+                    or self.use_mup_fanin_init
+                    or self.use_activity_periln
+                    or self.ssmax_beta_max > 0.0
+                    or self.ssmax_scale_sink
+                    or self.bounded_reslorb
+                    or len(self.reslorb_layers) > 0
+                    or len(self.attn_res_boundaries_override) > 0
+                ):
+                    out.update(
+                        {
+                            "use_skew_embed": self.use_skew_embed,
+                            "final_norm_init": self.final_norm_init,
+                            "use_mup_fanin_init": self.use_mup_fanin_init,
+                            "use_activity_periln": self.use_activity_periln,
+                            "ssmax_beta_max": self.ssmax_beta_max,
+                            "ssmax_scale_sink": self.ssmax_scale_sink,
+                            "bounded_reslorb": self.bounded_reslorb,
+                            "reslorb_layers": self.reslorb_layers,
+                            "attn_res_boundaries_override": self.attn_res_boundaries_override,
+                            "attn_res_window_k": self.attn_res_window_k,
+                            "attn_res_tau_max": self.attn_res_tau_max,
                         }
                     )
         return out
@@ -602,6 +656,23 @@ class ConsiderConfig(_BaseConfig):
                 reslorb_rank=96, use_peri_ln=True, peri_ln_init=0.0,
                 use_embed_scale=False, use_attn_sink=True,
                 use_ssmax=True,
+            ),
+            "v11-rhythm-max": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, rope_theta_local=10_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="windowed_vp", attn_res_key_dim=0,
+                attn_res_boundaries_override=(4, 8, 12), attn_res_window_k=4, attn_res_tau_max=2.0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+                reslorb_rank=96, bounded_reslorb=True, reslorb_layers=(0, 4, 8, 12),
+                use_peri_ln=True, peri_ln_init=0.0, use_activity_periln=True,
+                use_embed_scale=False, use_skew_embed=True, final_norm_init=0.5,
+                use_mup_fanin_init=True,
+                use_attn_sink=True, use_ssmax=True, ssmax_beta_max=0.6, ssmax_scale_sink=True,
             ),
             "v9-apex-final-split": dict(
                 d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
