@@ -129,34 +129,123 @@ def apply_tmrope(
 
 
 class DeltaBlockAttnResMixer(nn.Module):
-    """Exact-identity Delta Block Attention Residuals.
+    """Exact-identity Delta Block Attention Residuals with optional S-LR (`key_dim = d/4`) slicing.
 
     Given block deltas `[Delta_0, Delta_1, ..., Delta_b]` (`N = b + 1` tensors):
-      alpha_b = softmax_j( <RMSNorm(Delta_j), q_b> / sqrt(d) ),  q_b init = 0, no beta
+      k_j = RMSNorm(Delta_j[..., -r:])   (r = key_dim if > 0 else d_model)
+      alpha_b = softmax_j( <k_j, q_b> / sqrt(r) ),  q_b init = 0, no beta
       x_in^(b) = (b + 1) * sum_j alpha_{b,j} * Delta_j
     At step 0: alpha_j = 1/(b+1) => x_in^(b) = sum_j Delta_j = H_b (exact identity),
     and q_b receives non-zero gradient immediately at step 0.
     Works dynamically for any N (including multi-pass core loops).
     """
 
-    def __init__(self, d_model: int, eps: float = 1e-5) -> None:
+    def __init__(self, d_model: int, key_dim: int = 0, eps: float = 1e-5) -> None:
         super().__init__()
         self.d_model = int(d_model)
+        self.key_dim = int(key_dim) if (key_dim > 0 and key_dim < d_model) else int(d_model)
         self.eps = float(eps)
-        self.query = nn.Parameter(torch.zeros(d_model))
+        self.query = nn.Parameter(torch.zeros(self.key_dim))
 
     def forward(self, deltas: list[torch.Tensor]) -> torch.Tensor:
         stacked = torch.stack(deltas, dim=0)  # [N, B, T, D]
+        k_in = stacked[..., -self.key_dim :] if self.key_dim < self.d_model else stacked
         if hasattr(F, "rms_norm"):
-            keys = F.rms_norm(stacked, (self.d_model,), None, self.eps)
+            keys = F.rms_norm(k_in, (self.key_dim,), None, self.eps)
         else:
-            xf = stacked.float()
+            xf = k_in.float()
             keys = (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(stacked.dtype)
-        scale = 1.0 / math.sqrt(float(self.d_model))
+        scale = 1.0 / math.sqrt(float(self.key_dim))
         logits = torch.einsum("nbtd,d->nbt", keys.float(), self.query.float()) * scale
         n = stacked.shape[0]
         weights = (F.softmax(logits, dim=0) * float(n)).to(stacked.dtype).unsqueeze(-1)
         return (stacked * weights).sum(dim=0)
+
+
+class DoryLoopConditioner(nn.Module):
+    """Dory 2.0 (arXiv:2610.12582) Loop Conditioner: maps `(loop_idx, total_loops)` -> `cond_dim`."""
+
+    def __init__(self, cond_dim: int = 128, max_loops: int = 4) -> None:
+        super().__init__()
+        self.cond_dim = int(cond_dim)
+        self.max_loops = max(1, int(max_loops))
+        self.fc1 = nn.Linear(2, self.cond_dim, bias=True)
+        self.fc2 = nn.Linear(self.cond_dim, self.cond_dim, bias=True)
+
+    def forward(self, loop_idx: int, total_loops: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        inp = torch.tensor(
+            [float(loop_idx + 1) / float(self.max_loops), float(total_loops) / float(self.max_loops)],
+            device=device,
+            dtype=dtype,
+        )
+        return self.fc2(F.silu(self.fc1(inp)))
+
+
+class DoryLoopSeam(nn.Module):
+    """Dory 2.0 Loop Seam: anchors re-entry to Input Block `h_in` + zero-init AdaLN modulation."""
+
+    def __init__(self, d_model: int, cond_dim: int = 128) -> None:
+        super().__init__()
+        self.entry_norm = RmsNorm(d_model)
+        self.input_mix = nn.Linear(cond_dim, d_model, bias=True)
+        self.entry_gamma = nn.Linear(cond_dim, d_model, bias=True)
+        self.entry_beta = nn.Linear(cond_dim, d_model, bias=True)
+        self.exit_gate = nn.Linear(cond_dim, d_model, bias=True)
+
+    def apply_entry(
+        self, x: torch.Tensor, h_in: torch.Tensor, cond_vec: torch.Tensor, is_reentry: bool
+    ) -> torch.Tensor:
+        if is_reentry:
+            mix = torch.sigmoid(self.input_mix(cond_vec)).to(x.dtype).view(1, 1, -1)
+            x = x + mix * (self.entry_norm(h_in) - self.entry_norm(x))
+        gamma = self.entry_gamma(cond_vec).to(x.dtype).view(1, 1, -1)
+        beta = self.entry_beta(cond_vec).to(x.dtype).view(1, 1, -1)
+        return x * (1.0 + gamma) + beta
+
+    def apply_exit(self, x: torch.Tensor, cond_vec: torch.Tensor) -> torch.Tensor:
+        g = self.exit_gate(cond_vec).to(x.dtype).view(1, 1, -1)
+        return x * (1.0 + g)
+
+
+class DoryStateUpdate(nn.Module):
+    """Dory 2.0 Adaptive-Delta State Update: `h_prev + alpha(h_new) * (h_new - h_prev)`.
+    Initialized so `alpha = sigmoid(0) * softplus(base_alpha_raw) = 0.5 * 2.0 = 1.0` (exact identity).
+    """
+
+    def __init__(self, d_model: int) -> None:
+        super().__init__()
+        self.proj = nn.Linear(d_model, d_model, bias=True)
+        # softplus(log(e^2 - 1)) = 2.0 -> 0.5 * 2.0 = 1.0 exact identity at step 0
+        self.base_alpha_raw = nn.Parameter(torch.tensor(math.log(math.e**2 - 1.0)))
+
+    def forward(self, h_prev: torch.Tensor, h_new: torch.Tensor) -> torch.Tensor:
+        alpha = torch.sigmoid(self.proj(h_new)) * F.softplus(self.base_alpha_raw).to(h_new.dtype)
+        return h_prev + alpha * (h_new - h_prev)
+
+
+class DoryLayerLoopConditioning(nn.Module):
+    """Dory 2.0 Per-Layer Loop Conditioning (Core + Output blocks): AdaLN-Zero + Rank-R Adapter."""
+
+    def __init__(self, d_model: int, cond_dim: int = 128, adapter_rank: int = 64) -> None:
+        super().__init__()
+        self.gamma_head = nn.Linear(cond_dim, d_model, bias=True)
+        self.beta_head = nn.Linear(cond_dim, d_model, bias=True)
+        self.gate_head = nn.Linear(cond_dim, d_model, bias=True)
+        self.adapter_gate = nn.Linear(cond_dim, d_model, bias=True)
+        self.down_proj = nn.Linear(d_model, adapter_rank, bias=False)
+        self.up_proj = nn.Linear(adapter_rank, d_model, bias=False)
+
+    def modulate_in(self, h_norm: torch.Tensor, cond_vec: torch.Tensor) -> torch.Tensor:
+        g = self.gamma_head(cond_vec).to(h_norm.dtype).view(1, 1, -1)
+        b = self.beta_head(cond_vec).to(h_norm.dtype).view(1, 1, -1)
+        return h_norm * (1.0 + g) + b
+
+    def residual_scale_mod(self, cond_vec: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        return (1.0 + self.gate_head(cond_vec)).to(dtype).view(1, 1, -1)
+
+    def adapter_delta(self, f_in: torch.Tensor, cond_vec: torch.Tensor) -> torch.Tensor:
+        ag = self.adapter_gate(cond_vec).to(f_in.dtype).view(1, 1, -1)
+        return ag * self.up_proj(F.silu(self.down_proj(f_in)))
 
 
 class BlockAttnResMixer(nn.Module):
@@ -321,10 +410,17 @@ class CognitiveBlock(nn.Module):
         self.mhc1 = SinkhornMhcMixer(cfg.mhc_streams) if self.mhc_streams > 1 else None
 
         self.norm2 = RmsNorm(d, zero_centered=zc)
-        self.ffn_gate = nn.Linear(d, cfg.ffn_dim, bias=False)
+        self.ffn_act = str(cfg.ffn_act)
+        self.ffn_gate = None if self.ffn_act == "relu2" else nn.Linear(d, cfg.ffn_dim, bias=False)
         self.ffn_up = nn.Linear(d, cfg.ffn_dim, bias=False)
         self.ffn_down = nn.Linear(cfg.ffn_dim, d, bias=False)
         self.mhc2 = SinkhornMhcMixer(cfg.mhc_streams) if self.mhc_streams > 1 else None
+        # Dory 2.0: apply loop_conditioning to BOTH Core (core_start..core_end-1) AND Output (core_end..L-1)
+        self.loop_cond = (
+            DoryLayerLoopConditioning(d, cond_dim=cfg.loop_cond_dim, adapter_rank=cfg.loop_adapter_rank)
+            if (cfg.use_dory_elr and layer_idx >= cfg.core_start)
+            else None
+        )
 
     def _expand_kv(self, kv: torch.Tensor) -> torch.Tensor:
         if self.kv_groups == 1:
@@ -346,9 +442,12 @@ class CognitiveBlock(nn.Module):
         shared_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         return_kv: bool = False,
         is_flex_mask: bool = False,
+        loop_cond_vec: torch.Tensor | None = None,
     ) -> Any:
         h_in = self.mhc1.read_stream(x_streams) if self.mhc1 is not None else x_streams
         h_norm = self.norm1(h_in)
+        if self.loop_cond is not None and loop_cond_vec is not None:
+            h_norm = self.loop_cond.modulate_in(h_norm, loop_cond_vec)
         b, t, d = h_norm.shape
 
         q = self.w_q(h_norm).view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
@@ -450,15 +549,27 @@ class CognitiveBlock(nn.Module):
             delta1 = attn_out
 
         rs = residual_scale.to(delta1.dtype) if isinstance(residual_scale, torch.Tensor) else residual_scale
+        if self.loop_cond is not None and loop_cond_vec is not None:
+            rs = rs * self.loop_cond.residual_scale_mod(loop_cond_vec, delta1.dtype)
         if self.mhc1 is not None and self.mhc2 is not None:
             x_mid = self.mhc1.mix_and_inject(x_streams, delta1 * rs)
             f_in = self.norm2(self.mhc2.read_stream(x_mid))
-            f_out = self.ffn_down(F.silu(self.ffn_gate(f_in)) * self.ffn_up(f_in))
+            if self.ffn_gate is None:
+                f_out = self.ffn_down(F.relu(self.ffn_up(f_in)).square())
+            else:
+                f_out = self.ffn_down(F.silu(self.ffn_gate(f_in)) * self.ffn_up(f_in))
+            if self.loop_cond is not None and loop_cond_vec is not None:
+                f_out = f_out + self.loop_cond.adapter_delta(f_in, loop_cond_vec)
             x_out = self.mhc2.mix_and_inject(x_mid, f_out * rs)
         else:
             x_mid = x_streams + delta1 * rs
             f_in = self.norm2(x_mid)
-            f_out = self.ffn_down(F.silu(self.ffn_gate(f_in)) * self.ffn_up(f_in))
+            if self.ffn_gate is None:
+                f_out = self.ffn_down(F.relu(self.ffn_up(f_in)).square())
+            else:
+                f_out = self.ffn_down(F.silu(self.ffn_gate(f_in)) * self.ffn_up(f_in))
+            if self.loop_cond is not None and loop_cond_vec is not None:
+                f_out = f_out + self.loop_cond.adapter_delta(f_in, loop_cond_vec)
             x_out = x_mid + f_out * rs
 
         if return_kv:
@@ -547,6 +658,17 @@ class ConsiderForOmniLM(_BaseModel):
             self.loop_scales = nn.Parameter(init_scales)
         else:
             self.loop_scales = None
+        # Dory 2.0 Elastic Latent Recurrence global modules
+        if config.use_dory_elr:
+            self.loop_conditioner: DoryLoopConditioner | None = DoryLoopConditioner(
+                cond_dim=config.loop_cond_dim, max_loops=config.loop_max_budget
+            )
+            self.loop_seam: DoryLoopSeam | None = DoryLoopSeam(config.d_model, cond_dim=config.loop_cond_dim)
+            self.state_update: DoryStateUpdate | None = DoryStateUpdate(config.d_model)
+        else:
+            self.loop_conditioner = None
+            self.loop_seam = None
+            self.state_update = None
         # Block Attention Residuals boundaries (partition layers into B blocks)
         self.attn_res_boundaries: list[int] = []
         self.attn_res_mixers: nn.ModuleList | None = None
@@ -566,7 +688,10 @@ class ConsiderForOmniLM(_BaseModel):
             self.attn_res_boundaries = bounds
             if config.attn_res_mode == "delta":
                 self.attn_res_mixers = nn.ModuleList(
-                    [DeltaBlockAttnResMixer(config.d_model) for _ in range(len(bounds) + 1)]
+                    [
+                        DeltaBlockAttnResMixer(config.d_model, key_dim=config.attn_res_key_dim)
+                        for _ in range(len(bounds) + 1)
+                    ]
                 )
             else:
                 self.attn_res_mixers = nn.ModuleList(
@@ -622,6 +747,27 @@ class ConsiderForOmniLM(_BaseModel):
             if blk.attn_gate is not None:
                 nn.init.zeros_(blk.attn_gate.weight)
                 nn.init.constant_(blk.attn_gate.bias, 2.0)  # sigmoid(2) ~ 0.88 near identity at init
+            if blk.loop_cond is not None:
+                # Dory 2.0 identity initialization (zero disruption at k=1 step 0)
+                for z_lin in (
+                    blk.loop_cond.gamma_head,
+                    blk.loop_cond.beta_head,
+                    blk.loop_cond.gate_head,
+                    blk.loop_cond.adapter_gate,
+                    blk.loop_cond.up_proj,
+                ):
+                    nn.init.zeros_(z_lin.weight)
+                    if z_lin.bias is not None:
+                        nn.init.zeros_(z_lin.bias)
+        if self.loop_seam is not None:
+            for z_lin in (self.loop_seam.entry_gamma, self.loop_seam.entry_beta, self.loop_seam.exit_gate):
+                nn.init.zeros_(z_lin.weight)
+                nn.init.zeros_(z_lin.bias)
+            nn.init.zeros_(self.loop_seam.input_mix.weight)
+            nn.init.constant_(self.loop_seam.input_mix.bias, -2.0)  # gentle ~0.12 anchor mix on re-entry
+        if self.state_update is not None:
+            nn.init.zeros_(self.state_update.proj.weight)
+            nn.init.zeros_(self.state_update.proj.bias)
         if self.engram is not None:
             nn.init.normal_(self.engram.proj.weight, mean=0.0, std=res_std)
             nn.init.zeros_(self.engram.gate.weight)
@@ -686,8 +832,10 @@ class ConsiderForOmniLM(_BaseModel):
             return self.loop_scales[p_i, blk_idx]
         return 1.0 if pass_idx == 0 else 0.7
 
-    def _project_logits(self, x_final: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _project_logits(self, x_final: torch.Tensor, compute_logits: bool = True) -> tuple[torch.Tensor, torch.Tensor | None]:
         hidden = self.final_norm(x_final.mean(dim=1) if self.config.mhc_streams > 1 else x_final)
+        if not compute_logits:
+            return hidden, None
         logits = self.lm_head(hidden)
         if self.config.logit_softcap > 0.0:
             cap = self.config.logit_softcap
@@ -714,6 +862,7 @@ class ConsiderForOmniLM(_BaseModel):
         mtp_next_ids: torch.Tensor | None = None,
         num_core_loops: int | None = None,
         return_pass1_logits: bool = False,
+        return_logits: bool = True,
         **_kwargs: Any,
     ) -> dict[str, Any]:
         text_e = self.text_embed(input_ids)
@@ -728,27 +877,29 @@ class ConsiderForOmniLM(_BaseModel):
         if vision_embeds is not None:
             fused = fused + vision_embeds
 
-        # Per-request execution schedule: (blk_idx, pass_idx, is_reentry, is_pass1_core_exit)
+        # Per-request execution schedule: (blk_idx, pass_idx, is_reentry, is_pass1_core_exit, is_last_pass_of_block)
         eff_loops = max(1, int(num_core_loops if num_core_loops is not None else self.config.core_loops))
         c_start = min(self.config.core_start, len(self.blocks))
         c_end = min(max(self.config.core_end, c_start), len(self.blocks))
         is_delta_res = self.attn_res_mixers is not None and self.config.attn_res_mode == "delta"
         is_legacy_res = self.attn_res_mixers is not None and self.config.attn_res_mode != "delta" and eff_loops == 1
+        use_last_loop_kv = use_cache and (self.config.kv_cache_mode == "last_loop")
 
         if eff_loops > 1 and c_end > c_start:
-            exec_sched: list[tuple[int, int, bool, bool]] = []
+            exec_sched: list[tuple[int, int, bool, bool, bool]] = []
             for i in range(0, c_start):
-                exec_sched.append((i, 0, False, False))
+                exec_sched.append((i, 0, False, False, True))
             for lp in range(eff_loops):
                 for i in range(c_start, c_end):
-                    exec_sched.append((i, lp, lp > 0 and i == c_start, lp == 0 and i == c_end - 1))
+                    exec_sched.append((i, lp, lp > 0 and i == c_start, lp == 0 and i == c_end - 1, lp == eff_loops - 1))
             for i in range(c_end, len(self.blocks)):
-                exec_sched.append((i, 0, False, False))
+                exec_sched.append((i, 0, False, False, True))
         else:
-            exec_sched = [(i, 0, False, False) for i in range(len(self.blocks))]
+            exec_sched = [(i, 0, False, False, True) for i in range(len(self.blocks))]
 
+        expected_kv_len = len(self.blocks) if self.config.kv_cache_mode == "last_loop" else len(exec_sched)
         engram_prev = None
-        if past_key_values is not None and len(past_key_values) > len(exec_sched):
+        if past_key_values is not None and len(past_key_values) > expected_kv_len:
             engram_prev = past_key_values[-1][0]  # [B, 2] last two token ids
         if self.engram is not None:
             fused = self.engram(input_ids, fused, prev_ids=engram_prev)
@@ -758,15 +909,23 @@ class ConsiderForOmniLM(_BaseModel):
         else:
             x_streams = fused
         anchor_streams = x_streams
+        h_in_anchor: torch.Tensor = x_streams
+        h_before_pass: torch.Tensor = x_streams
 
         # Determine true past_len from a GLOBAL layer (sliding_window == 0) so SWA trimming never corrupts RoPE positions
         past_len = 0
         if past_key_values is not None:
-            for s_idx, (b_idx, _, _, _) in enumerate(exec_sched):
-                if s_idx < len(past_key_values) and past_key_values[s_idx] is not None:
-                    if self.blocks[b_idx].sliding_window == 0:
-                        past_len = past_key_values[s_idx][0].shape[2]
+            if self.config.kv_cache_mode == "last_loop":
+                for b_idx, blk in enumerate(self.blocks):
+                    if b_idx < len(past_key_values) and past_key_values[b_idx] is not None and blk.sliding_window == 0:
+                        past_len = past_key_values[b_idx][0].shape[2]
                         break
+            else:
+                for s_idx, (b_idx, _, _, _, _) in enumerate(exec_sched):
+                    if s_idx < len(past_key_values) and past_key_values[s_idx] is not None:
+                        if self.blocks[b_idx].sliding_window == 0:
+                            past_len = past_key_values[s_idx][0].shape[2]
+                            break
             if past_len == 0:
                 for item in past_key_values:
                     if item is not None:
@@ -782,7 +941,6 @@ class ConsiderForOmniLM(_BaseModel):
             q_pos = torch.arange(past_len, tot_k, device=input_ids.device).unsqueeze(1)
             k_pos = torch.arange(0, tot_k, device=input_ids.device).unsqueeze(0)
             global_mask = (k_pos <= q_pos).unsqueeze(0).unsqueeze(0)  # [1, 1, t_cur, past_len + t_cur]
-            # SWA layers compute their own exact mask against their trimmed k_tot inside CognitiveBlock
             win_mask = None
 
         rope_cos_sin = compute_rope_cos_sin(
@@ -794,6 +952,19 @@ class ConsiderForOmniLM(_BaseModel):
             rope_theta=self.config.rope_theta,
         )
 
+        # Precompute Dory 2.0 loop conditioning vectors per pass (for core & output blocks)
+        cond_vecs: list[torch.Tensor] | None = None
+        out_cond_vec: torch.Tensor | None = None
+        p1_out_cond_vec: torch.Tensor | None = None
+        if self.loop_conditioner is not None:
+            cond_vecs = [
+                self.loop_conditioner(lp, eff_loops, input_ids.device, fused.dtype)
+                for lp in range(eff_loops)
+            ]
+            out_cond_vec = cond_vecs[-1]
+            if return_pass1_logits:
+                p1_out_cond_vec = self.loop_conditioner(0, 1, input_ids.device, fused.dtype)
+
         # AttnRes state tracking
         boundary_to_mixer = (
             {b_idx: m_idx for m_idx, b_idx in enumerate(self.attn_res_boundaries)}
@@ -804,11 +975,14 @@ class ConsiderForOmniLM(_BaseModel):
         block_start: torch.Tensor = x_streams
         kv_reuse_set = set(self.config.kv_reuse_layers)
 
-        present_kvs: list[tuple[torch.Tensor, torch.Tensor] | None] | None = [] if use_cache else None
+        present_kvs: list[tuple[torch.Tensor, torch.Tensor] | None] | None = (
+            ([None] * len(self.blocks)) if use_last_loop_kv else ([] if use_cache else None)
+        )
         v0: torch.Tensor | None = None
         last_kv: tuple[torch.Tensor, torch.Tensor] | None = None
         need_v0 = self.config.use_value_residual
         pass1_logits: torch.Tensor | None = None
+        pass1_hidden: torch.Tensor | None = None
 
         def _run_block_step(
             x_cur: torch.Tensor,
@@ -820,6 +994,7 @@ class ConsiderForOmniLM(_BaseModel):
             ret_v: bool,
             shared_kv_arg: tuple[torch.Tensor, torch.Tensor] | None,
             next_needs_kv: bool,
+            l_cond_vec: torch.Tensor | None,
         ) -> Any:
             blk = self.blocks[blk_idx]
             r_scale = self._get_res_scale(pass_idx, blk_idx)
@@ -833,7 +1008,7 @@ class ConsiderForOmniLM(_BaseModel):
                 and not is_flex_mask
             ):
                 return _grad_checkpoint(
-                    blk, x_cur, tick_offset, l_mask, None, False, v0_arg, ret_v, r_scale, rope_cos_sin, None, False, False, use_reentrant=False
+                    blk, x_cur, tick_offset, l_mask, None, False, v0_arg, ret_v, r_scale, rope_cos_sin, None, False, False, l_cond_vec, use_reentrant=False
                 )
             return blk(
                 x_cur,
@@ -848,9 +1023,10 @@ class ConsiderForOmniLM(_BaseModel):
                 shared_kv=shared_kv_arg,
                 return_kv=next_needs_kv,
                 is_flex_mask=is_flex_mask,
+                loop_cond_vec=l_cond_vec,
             )
 
-        for step_idx, (blk_idx, pass_idx, is_reentry, is_pass1_core_exit) in enumerate(exec_sched):
+        for step_idx, (blk_idx, pass_idx, is_reentry, is_pass1_core_exit, is_last_pass_of_block) in enumerate(exec_sched):
             if blk_idx in boundary_to_mixer and not is_reentry:
                 assert self.attn_res_mixers is not None
                 if is_delta_res:
@@ -861,12 +1037,26 @@ class ConsiderForOmniLM(_BaseModel):
                     block_states.append(x_streams)
                     x_streams = self.attn_res_mixers[boundary_to_mixer[blk_idx]](block_states)
 
+            # Capture Input Block anchor h_in at core entry (pass 0) & apply Dory Loop Seam
+            if blk_idx == c_start and c_end > c_start:
+                if pass_idx == 0:
+                    h_in_anchor = x_streams
+                h_before_pass = x_streams
+                if self.loop_seam is not None and cond_vecs is not None:
+                    x_streams = self.loop_seam.apply_entry(
+                        x_streams, h_in_anchor, cond_vecs[pass_idx], is_reentry=is_reentry
+                    )
+
             if is_reentry and self.loop_mix_logit is not None:
                 alpha = torch.sigmoid(self.loop_mix_logit).to(x_streams.dtype)
                 x_streams = (1.0 - alpha) * x_streams + alpha * anchor_streams
 
             blk = self.blocks[blk_idx]
-            layer_past = past_key_values[step_idx] if past_key_values is not None else None
+            if past_key_values is not None:
+                layer_past = past_key_values[blk_idx] if self.config.kv_cache_mode == "last_loop" else past_key_values[step_idx]
+            else:
+                layer_past = None
+            do_step_cache = use_cache and (is_last_pass_of_block if use_last_loop_kv else True)
             ret_v = need_v0 and step_idx == 0
             next_needs_kv = (
                 step_idx + 1 < len(exec_sched)
@@ -874,43 +1064,61 @@ class ConsiderForOmniLM(_BaseModel):
             )
             shared_kv_arg = last_kv if blk.is_kv_reuse else None
 
+            # Select Dory loop conditioning vector (Core pass vs Output block)
+            step_cond_vec = None
+            if cond_vecs is not None:
+                if c_start <= blk_idx < c_end:
+                    step_cond_vec = cond_vecs[pass_idx]
+                elif blk_idx >= c_end:
+                    step_cond_vec = out_cond_vec
+
             res = _run_block_step(
                 x_streams,
                 blk_idx,
                 pass_idx,
                 layer_past,
-                use_cache,
+                do_step_cache,
                 v0 if step_idx > 0 else None,
                 ret_v,
                 shared_kv_arg,
                 next_needs_kv,
+                step_cond_vec,
             )
             if next_needs_kv:
-                if ret_v and use_cache:
+                if ret_v and do_step_cache:
                     x_streams, pkv, v0, last_kv = res
-                    assert present_kvs is not None
-                    present_kvs.append(pkv)
                 elif ret_v:
                     x_streams, v0, last_kv = res
-                elif use_cache:
+                    pkv = None
+                elif do_step_cache:
                     x_streams, pkv, last_kv = res
-                    assert present_kvs is not None
-                    present_kvs.append(pkv)
                 else:
                     x_streams, last_kv = res
+                    pkv = None
             else:
-                if ret_v and use_cache:
+                if ret_v and do_step_cache:
                     x_streams, pkv, v0 = res
-                    assert present_kvs is not None
-                    present_kvs.append(pkv)
                 elif ret_v:
                     x_streams, v0 = res
-                elif use_cache:
+                    pkv = None
+                elif do_step_cache:
                     x_streams, pkv = res
-                    assert present_kvs is not None
-                    present_kvs.append(pkv)
                 else:
                     x_streams = res
+                    pkv = None
+
+            if do_step_cache and present_kvs is not None:
+                if use_last_loop_kv:
+                    present_kvs[blk_idx] = pkv
+                else:
+                    present_kvs.append(pkv)
+
+            # Dory Loop Seam Exit + Adaptive-Delta State Update at end of every Core pass
+            if blk_idx == c_end - 1 and c_end > c_start:
+                if self.loop_seam is not None and cond_vecs is not None:
+                    x_streams = self.loop_seam.apply_exit(x_streams, cond_vecs[pass_idx])
+                if self.state_update is not None:
+                    x_streams = self.state_update(h_before_pass, x_streams)
 
             if is_pass1_core_exit:
                 if is_delta_res and c_end in boundary_to_mixer:
@@ -923,12 +1131,14 @@ class ConsiderForOmniLM(_BaseModel):
                     p1_deltas = list(block_states) if is_delta_res else []
                     p1_start = x_p1
                     for epi_idx in range(c_end, len(self.blocks)):
-                        x_p1 = _run_block_step(x_p1, epi_idx, 0, None, False, v0, False, None, False)
+                        x_p1 = _run_block_step(
+                            x_p1, epi_idx, 0, None, False, v0, False, None, False, p1_out_cond_vec
+                        )
                     if is_delta_res:
                         assert self.attn_res_mixers is not None
                         p1_deltas.append(x_p1 - p1_start)
                         x_p1 = self.attn_res_mixers[-1](p1_deltas)
-                    _, pass1_logits = self._project_logits(x_p1)
+                    pass1_hidden, pass1_logits = self._project_logits(x_p1, compute_logits=return_logits)
 
         if is_delta_res:
             assert self.attn_res_mixers is not None
@@ -953,9 +1163,11 @@ class ConsiderForOmniLM(_BaseModel):
             for _ in range(extra_rule_steps):
                 x_streams = last_blk(x_streams, tick_offset=tick_offset, attn_mask=global_mask)
 
-        hidden, text_logits = self._project_logits(x_streams)
+        need_logits = return_logits or (labels is not None) or compute_audio
+        hidden, text_logits = self._project_logits(x_streams, compute_logits=need_logits)
 
         mtp_logits = None
+        mtp_hidden = None
         if self.mtp_proj is not None and self.mtp_norm is not None and mtp_next_ids is not None:
             next_e = self.text_embed(mtp_next_ids.clamp(min=0))
             if self.mtp_h_norm is not None and self.mtp_e_norm is not None and self.mtp_gate is not None and self.mtp_up is not None and self.mtp_down is not None:
@@ -963,19 +1175,23 @@ class ConsiderForOmniLM(_BaseModel):
                 mtp_h = self.mtp_norm(fused_mtp + self.mtp_down(F.silu(self.mtp_gate(fused_mtp)) * self.mtp_up(fused_mtp)))
             else:
                 mtp_h = self.mtp_norm(self.mtp_proj(torch.cat([hidden, next_e], dim=-1)))
-            mtp_logits = self.lm_head(mtp_h)
-            if self.config.logit_softcap > 0.0:
-                cap = self.config.logit_softcap
-                mtp_logits = cap * torch.tanh(mtp_logits / cap)
+            mtp_hidden = mtp_h
+            if need_logits:
+                mtp_logits = self.lm_head(mtp_h)
+                if self.config.logit_softcap > 0.0:
+                    cap = self.config.logit_softcap
+                    mtp_logits = cap * torch.tanh(mtp_logits / cap)
 
         duplex_probs = torch.sigmoid(self.duplex_head(hidden))
         audio_logits = None
         if compute_audio or audio_labels is not None:
+            assert text_logits is not None
             cond_emb = text_e if audio_labels is not None else self.text_embed(text_logits.argmax(dim=-1))
             audio_logits = self.depth_head(hidden, cond_emb, audio_labels)
 
         loss = None
         if labels is not None:
+            assert text_logits is not None
             loss = F.cross_entropy(
                 text_logits.reshape(-1, self.config.vocab_size),
                 labels.reshape(-1),
@@ -994,7 +1210,9 @@ class ConsiderForOmniLM(_BaseModel):
             "loss": loss,
             "logits": text_logits,
             "pass1_logits": pass1_logits,
+            "pass1_hidden_states": pass1_hidden,
             "mtp_logits": mtp_logits,
+            "mtp_hidden_states": mtp_hidden,
             "audio_logits": audio_logits,
             "duplex_probs": duplex_probs,
             "hidden_states": hidden,
@@ -1171,7 +1389,12 @@ def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) 
             tensors[f"{p}.mhc1.h_post"] = blk.mhc1.h_post_logits.detach().float().cpu().contiguous()
         tensors[f"{p}.norm2.gamma"] = blk.norm2.gamma.detach().float().cpu().contiguous()
         for nm in ("ffn_gate", "ffn_up", "ffn_down"):
-            _put_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
+            lin = getattr(blk, nm)
+            if lin is not None:
+                _put_linear(tensors, f"{p}.{nm}", lin)
+        if blk.loop_cond is not None:
+            for nm in ("gamma_head", "beta_head", "gate_head", "adapter_gate", "down_proj", "up_proj"):
+                _put_linear(tensors, f"{p}.loop_cond.{nm}", getattr(blk.loop_cond, nm))
         if blk.mhc2 is not None:
             tensors[f"{p}.mhc2.h_res"] = blk.mhc2.h_res_logits.detach().float().cpu().contiguous()
             tensors[f"{p}.mhc2.h_pre"] = blk.mhc2.h_pre_logits.detach().float().cpu().contiguous()
@@ -1182,6 +1405,16 @@ def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) 
         tensors["loop_mix_logit"] = model.loop_mix_logit.detach().float().cpu().contiguous()
     if model.loop_scales is not None:
         tensors["loop_scales"] = model.loop_scales.detach().float().cpu().contiguous()
+    if model.loop_conditioner is not None:
+        _put_linear(tensors, "loop_conditioner.fc1", model.loop_conditioner.fc1)
+        _put_linear(tensors, "loop_conditioner.fc2", model.loop_conditioner.fc2)
+    if model.loop_seam is not None:
+        tensors["loop_seam.entry_norm.gamma"] = model.loop_seam.entry_norm.gamma.detach().float().cpu().contiguous()
+        for nm in ("input_mix", "entry_gamma", "entry_beta", "exit_gate"):
+            _put_linear(tensors, f"loop_seam.{nm}", getattr(model.loop_seam, nm))
+    if model.state_update is not None:
+        _put_linear(tensors, "state_update.proj", model.state_update.proj)
+        tensors["state_update.base_alpha_raw"] = model.state_update.base_alpha_raw.detach().float().cpu().contiguous()
     if model.attn_res_mixers is not None:
         for mi, mx in enumerate(model.attn_res_mixers):
             tensors[f"attn_res.{mi}.query"] = mx.query.detach().float().cpu().contiguous()
@@ -1264,7 +1497,12 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
                 blk.mhc1.h_post_logits.copy_(tensors[f"{p}.mhc1.h_post"])
             blk.norm2.gamma.copy_(tensors[f"{p}.norm2.gamma"])
             for nm in ("ffn_gate", "ffn_up", "ffn_down"):
-                _get_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
+                lin = getattr(blk, nm)
+                if lin is not None:
+                    _get_linear(tensors, f"{p}.{nm}", lin)
+            if blk.loop_cond is not None and f"{p}.loop_cond.gamma_head.weight" in tensors:
+                for nm in ("gamma_head", "beta_head", "gate_head", "adapter_gate", "down_proj", "up_proj"):
+                    _get_linear(tensors, f"{p}.loop_cond.{nm}", getattr(blk.loop_cond, nm))
             if blk.mhc2 is not None:
                 blk.mhc2.h_res_logits.copy_(tensors[f"{p}.mhc2.h_res"])
                 blk.mhc2.h_pre_logits.copy_(tensors[f"{p}.mhc2.h_pre"])
@@ -1275,6 +1513,16 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
             model.loop_mix_logit.copy_(tensors["loop_mix_logit"])
         if model.loop_scales is not None and "loop_scales" in tensors:
             model.loop_scales.copy_(tensors["loop_scales"])
+        if model.loop_conditioner is not None and "loop_conditioner.fc1.weight" in tensors:
+            _get_linear(tensors, "loop_conditioner.fc1", model.loop_conditioner.fc1)
+            _get_linear(tensors, "loop_conditioner.fc2", model.loop_conditioner.fc2)
+        if model.loop_seam is not None and "loop_seam.entry_norm.gamma" in tensors:
+            model.loop_seam.entry_norm.gamma.copy_(tensors["loop_seam.entry_norm.gamma"])
+            for nm in ("input_mix", "entry_gamma", "entry_beta", "exit_gate"):
+                _get_linear(tensors, f"loop_seam.{nm}", getattr(model.loop_seam, nm))
+        if model.state_update is not None and "state_update.base_alpha_raw" in tensors:
+            _get_linear(tensors, "state_update.proj", model.state_update.proj)
+            model.state_update.base_alpha_raw.copy_(tensors["state_update.base_alpha_raw"])
         if model.attn_res_mixers is not None:
             for mi, mx in enumerate(model.attn_res_mixers):
                 if f"attn_res.{mi}.query" in tensors:

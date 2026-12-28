@@ -51,12 +51,19 @@ class ConsiderConfig(_BaseConfig):
         zero_centered_rmsnorm: bool = False,
         attn_res_blocks: int = 0,
         attn_res_mode: str = "legacy",
+        attn_res_key_dim: int = 0,
         nope_every: int = 0,
         sliding_window: int = 0,
         kv_reuse_layers: list[int] | tuple[int, ...] = (),
         mtp_swiglu: bool = False,
         gated_attn_mode: str = "headwise",
         learnable_loop_scales: bool = False,
+        ffn_act: str = "swiglu",
+        use_dory_elr: bool = False,
+        loop_cond_dim: int = 128,
+        loop_adapter_rank: int = 64,
+        loop_max_budget: int = 4,
+        kv_cache_mode: str = "per_loop",
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -88,12 +95,19 @@ class ConsiderConfig(_BaseConfig):
         self.zero_centered_rmsnorm = bool(zero_centered_rmsnorm)
         self.attn_res_blocks = int(attn_res_blocks)
         self.attn_res_mode = str(attn_res_mode)
+        self.attn_res_key_dim = int(attn_res_key_dim)
         self.nope_every = int(nope_every)
         self.sliding_window = int(sliding_window)
         self.kv_reuse_layers = [int(x) for x in kv_reuse_layers]
         self.mtp_swiglu = bool(mtp_swiglu)
         self.gated_attn_mode = str(gated_attn_mode)
         self.learnable_loop_scales = bool(learnable_loop_scales)
+        self.ffn_act = str(ffn_act)
+        self.use_dory_elr = bool(use_dory_elr)
+        self.loop_cond_dim = int(loop_cond_dim)
+        self.loop_adapter_rank = int(loop_adapter_rank)
+        self.loop_max_budget = int(loop_max_budget)
+        self.kv_cache_mode = str(kv_cache_mode)
 
     def to_rust_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -124,12 +138,16 @@ class ConsiderConfig(_BaseConfig):
             or self.zero_centered_rmsnorm
             or self.attn_res_blocks > 0
             or self.attn_res_mode != "legacy"
+            or self.attn_res_key_dim > 0
             or self.nope_every > 0
             or self.sliding_window > 0
             or len(self.kv_reuse_layers) > 0
             or self.mtp_swiglu
             or self.gated_attn_mode != "headwise"
             or self.learnable_loop_scales
+            or self.ffn_act != "swiglu"
+            or self.use_dory_elr
+            or self.kv_cache_mode != "per_loop"
         ):
             out.update(
                 {
@@ -151,12 +169,16 @@ class ConsiderConfig(_BaseConfig):
                 or self.zero_centered_rmsnorm
                 or self.attn_res_blocks > 0
                 or self.attn_res_mode != "legacy"
+                or self.attn_res_key_dim > 0
                 or self.nope_every > 0
                 or self.sliding_window > 0
                 or len(self.kv_reuse_layers) > 0
                 or self.mtp_swiglu
                 or self.gated_attn_mode != "headwise"
                 or self.learnable_loop_scales
+                or self.ffn_act != "swiglu"
+                or self.use_dory_elr
+                or self.kv_cache_mode != "per_loop"
             ):
                 out.update(
                     {
@@ -171,12 +193,19 @@ class ConsiderConfig(_BaseConfig):
                         "zero_centered_rmsnorm": self.zero_centered_rmsnorm,
                         "attn_res_blocks": self.attn_res_blocks,
                         "attn_res_mode": self.attn_res_mode,
+                        "attn_res_key_dim": self.attn_res_key_dim,
                         "nope_every": self.nope_every,
                         "sliding_window": self.sliding_window,
                         "kv_reuse_layers": self.kv_reuse_layers,
                         "mtp_swiglu": self.mtp_swiglu,
                         "gated_attn_mode": self.gated_attn_mode,
                         "learnable_loop_scales": self.learnable_loop_scales,
+                        "ffn_act": self.ffn_act,
+                        "use_dory_elr": self.use_dory_elr,
+                        "loop_cond_dim": self.loop_cond_dim,
+                        "loop_adapter_rank": self.loop_adapter_rank,
+                        "loop_max_budget": self.loop_max_budget,
+                        "kv_cache_mode": self.kv_cache_mode,
                     }
                 )
         return out
@@ -276,6 +305,55 @@ class ConsiderConfig(_BaseConfig):
                 rope_theta=500_000.0, zero_centered_rmsnorm=False,
                 attn_res_blocks=4, attn_res_mode="delta",
                 nope_every=4, sliding_window=0, mtp_swiglu=True,
+            ),
+            # --- V7 Stage-1 Orthogonal Formation Engines (A, B, C, E) ---
+            "v7-turbo": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+            ),
+            "v7-relu2": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=3840,
+                ffn_act="relu2", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=192,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+            ),
+            "v7-dory": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=2, learnable_loop_scales=True,
+                use_dory_elr=True, loop_cond_dim=128, loop_adapter_rank=64, loop_max_budget=4,
+                kv_cache_mode="last_loop",
+                rope_theta=500_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+            ),
+            "v7-dory-28l": dict(
+                d_model=768, num_layers=28, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=8, core_end=20, core_loops=2, learnable_loop_scales=True,
+                use_dory_elr=True, loop_cond_dim=128, loop_adapter_rank=64, loop_max_budget=4,
+                kv_cache_mode="last_loop",
+                rope_theta=500_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
             ),
             "mini-v6-math": dict(
                 d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2528,

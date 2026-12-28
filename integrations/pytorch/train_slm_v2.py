@@ -40,30 +40,54 @@ from consider_hf import (  # noqa: E402
 from eval_bilgem import PyMorphBpeTokenizer  # noqa: E402
 
 
+from torch.utils.checkpoint import checkpoint as _grad_checkpoint
+
 # ---------------------------------------------------------------------------
-# Muon Optimizer (Newton-Schulz Orthogonalized Momentum, Moonlight RMS Scaling)
+# Polar Express (arXiv:2505.16932) + NorMuon (arXiv:2510.05491) + Dual CWD
 # ---------------------------------------------------------------------------
 
-def zeropower_via_newtonschulz5(g: torch.Tensor, steps: int = 5) -> torch.Tensor:
-    """Computes approximate orthogonal polar factor `U V^T` of 2D matrix `g` in BF16."""
+_POLAR_EXPRESS_RAW = (
+    (8.28721201814563, -23.595886519098837, 17.300387312530933),
+    (4.107059111542203, -2.9478499167379106, 0.5448431082926601),
+    (3.9486908534822946, -2.908902115962949, 0.5518191394370137),
+    (3.3184196573706015, -2.488488024314874, 0.51004894012372),
+    (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
+)
+# 1.01 BF16 safety scaling on first 4 iterations; final iteration unscaled so singular values -> 1.0
+_POLAR_EXPRESS_BF16 = tuple(
+    (a / 1.01, b / (1.01**3), c / (1.01**5)) for (a, b, c) in _POLAR_EXPRESS_RAW[:-1]
+) + (_POLAR_EXPRESS_RAW[-1],)
+
+
+def zeropower_via_newtonschulz5(g: torch.Tensor, steps: int = 5, polar_express: bool = False) -> torch.Tensor:
+    """Computes approximate orthogonal polar factor `U V^T` of 2D matrix `g` in BF16.
+    When `polar_express=True`, uses the 5-step minimax Polar Express polynomial (0 extra FLOPs).
+    """
     assert g.ndim == 2
-    a, b, c = (3.4445, -4.7750, 2.0315)
     x = g.to(torch.bfloat16)
     transposed = x.size(0) > x.size(1)
     if transposed:
         x = x.T
-    x = x / (x.norm() + 1e-7)
-    for _ in range(steps):
-        a_mat = x @ x.T
-        b_mat = b * a_mat + c * (a_mat @ a_mat)
-        x = a * x + b_mat @ x
+    if polar_express:
+        x = x / (x.norm() * 1.01 + 1e-7)
+        for a, b, c in _POLAR_EXPRESS_BF16[: max(1, min(steps, len(_POLAR_EXPRESS_BF16)))]:
+            a_mat = x @ x.T
+            b_mat = b * a_mat + c * (a_mat @ a_mat)
+            x = a * x + b_mat @ x
+    else:
+        a, b, c = (3.4445, -4.7750, 2.0315)
+        x = x / (x.norm() + 1e-7)
+        for _ in range(steps):
+            a_mat = x @ x.T
+            b_mat = b * a_mat + c * (a_mat @ a_mat)
+            x = a * x + b_mat @ x
     if transposed:
         x = x.T
     return x
 
 
 class Muon(torch.optim.Optimizer):
-    """Muon optimizer for 2D hidden Transformer weight matrices (Keller Jordan / Moonlight)."""
+    """Muon / NorMuon optimizer for 2D hidden Transformer weight matrices."""
 
     def __init__(
         self,
@@ -74,6 +98,9 @@ class Muon(torch.optim.Optimizer):
         ns_steps: int = 5,
         nesterov: bool = True,
         cautious_wd: bool = False,
+        polar_express: bool = False,
+        normuon: bool = False,
+        beta2: float = 0.95,
     ) -> None:
         defaults = dict(
             lr=lr,
@@ -82,6 +109,9 @@ class Muon(torch.optim.Optimizer):
             ns_steps=ns_steps,
             nesterov=nesterov,
             cautious_wd=cautious_wd,
+            polar_express=polar_express,
+            normuon=normuon,
+            beta2=beta2,
         )
         super().__init__(params, defaults)
 
@@ -95,6 +125,9 @@ class Muon(torch.optim.Optimizer):
             ns_steps = group["ns_steps"]
             nesterov = group["nesterov"]
             cautious = group["cautious_wd"]
+            polar = group["polar_express"]
+            use_normuon = group["normuon"]
+            beta2 = group["beta2"]
 
             for p in group["params"]:
                 if p.grad is None:
@@ -106,18 +139,169 @@ class Muon(torch.optim.Optimizer):
                 buf = state["momentum_buffer"]
                 buf.lerp_(g, 1.0 - beta)
                 upd = g.lerp(buf, beta) if nesterov else buf
-                orth = zeropower_via_newtonschulz5(upd, steps=ns_steps)
+                orth = zeropower_via_newtonschulz5(upd, steps=ns_steps, polar_express=polar)
+                if use_normuon:
+                    # NorMuon (ICLR 2026 Spotlight): row-wise 2nd-moment normalization + Frobenius preservation
+                    o_f = orth.float()
+                    orig_norm = o_f.norm().clamp(min=1e-8)
+                    row_v = o_f.pow(2).mean(dim=-1, keepdim=True)
+                    if "v_row" not in state:
+                        state["v_row"] = row_v.clone()
+                    else:
+                        state["v_row"].lerp_(row_v, 1.0 - beta2)
+                    o_normed = o_f * torch.rsqrt(state["v_row"] + 1e-10)
+                    orth = (o_normed * (orig_norm / o_normed.norm().clamp(min=1e-8))).to(p.dtype)
+                else:
+                    orth = orth.to(p.dtype)
                 # Moonlight RMS scaling matches AdamW effective update scale across shapes
                 rms_scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
                 if wd > 0.0:
                     if cautious:
-                        # Cautious Weight Decay (2025/2026): decay only coordinates aligned with update
-                        mask = (orth.to(p.dtype) * p) >= 0
+                        mask = (orth * p) >= 0
                         p.sub_(p * mask.to(p.dtype), alpha=lr * wd)
                     else:
                         p.mul_(1.0 - lr * wd)
-                p.add_(orth.to(p.dtype), alpha=-lr * rms_scale)
+                p.add_(orth, alpha=-lr * rms_scale)
         return loss
+
+
+class CautiousAdamW(torch.optim.Optimizer):
+    """Standard AdamW with optional Cautious Weight Decay (arXiv:2510.12402) on decay groups."""
+
+    def __init__(
+        self,
+        params: Any,
+        lr: float = 6e-4,
+        betas: tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        weight_decay: float = 0.1,
+        cautious_wd: bool = True,
+    ) -> None:
+        defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, cautious_wd=cautious_wd)
+        super().__init__(params, defaults)
+
+    @torch.no_grad()
+    def step(self, closure: Any = None) -> Any:
+        loss = closure() if closure is not None else None
+        for group in self.param_groups:
+            lr = group["lr"]
+            beta1, beta2 = group["betas"]
+            eps = group["eps"]
+            wd = group["weight_decay"]
+            cautious = group["cautious_wd"]
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                g = p.grad.float()
+                state = self.state[p]
+                if len(state) == 0:
+                    state["step"] = 0
+                    state["exp_avg"] = torch.zeros_like(g)
+                    state["exp_avg_sq"] = torch.zeros_like(g)
+                state["step"] += 1
+                m = state["exp_avg"]
+                v = state["exp_avg_sq"]
+                m.mul_(beta1).add_(g, alpha=1.0 - beta1)
+                v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+                bc1 = 1.0 - beta1 ** state["step"]
+                bc2 = 1.0 - beta2 ** state["step"]
+                upd = (m / bc1) / ((v / bc2).sqrt() + eps)
+                if wd > 0.0:
+                    if cautious:
+                        mask = (upd * p.float()) >= 0
+                        p.sub_(p * mask.to(p.dtype), alpha=lr * wd)
+                    else:
+                        p.mul_(1.0 - lr * wd)
+                p.add_(upd.to(p.dtype), alpha=-lr)
+        return loss
+
+
+# ---------------------------------------------------------------------------
+# Pure-PyTorch Chunked Linear Cross-Entropy & KL (Zero [B,T,V] Allocation!)
+# ---------------------------------------------------------------------------
+
+def _lm_logits_chunk(h_c: torch.Tensor, lm_weight: torch.Tensor, softcap: float) -> torch.Tensor:
+    lg = F.linear(h_c, lm_weight)
+    if softcap > 0.0:
+        lg = softcap * torch.tanh(lg / softcap)
+    return lg
+
+
+def chunked_ce_zloss(
+    hidden: torch.Tensor,
+    targets: torch.Tensor,
+    lm_weight: torch.Tensor,
+    softcap: float,
+    z_loss: float = 0.0,
+    chunk_size: int = 512,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Bit-exact chunked Linear + Softcap + CE + Z-loss using per-chunk activation checkpointing.
+    Eliminates materializing `[B, T, V]` logits (saves ~85% logit VRAM on Windows ROCm without Triton).
+    """
+    h_flat = hidden.reshape(-1, hidden.shape[-1])
+    t_flat = targets.reshape(-1)
+    n_tok = h_flat.shape[0]
+    valid_total = (t_flat != -100).sum().clamp(min=1).float()
+    ce_total = hidden.new_zeros((), dtype=torch.float32)
+    z_total = hidden.new_zeros((), dtype=torch.float32)
+
+    def _chunk_fn(h_c: torch.Tensor, w: torch.Tensor, t_c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        lg = _lm_logits_chunk(h_c, w, softcap)
+        ce_s = F.cross_entropy(lg.float(), t_c, ignore_index=-100, reduction="sum")
+        if z_loss > 0.0:
+            vm = t_c != -100
+            if vm.any():
+                lse = torch.logsumexp(lg[vm], dim=-1).float()
+                z_s = lse.pow(2).sum()
+            else:
+                z_s = ce_s.new_zeros(())
+        else:
+            z_s = ce_s.new_zeros(())
+        return ce_s, z_s
+
+    for i in range(0, n_tok, chunk_size):
+        h_c = h_flat[i : i + chunk_size]
+        t_c = t_flat[i : i + chunk_size]
+        if (t_c != -100).any():
+            ce_s, z_s = _grad_checkpoint(_chunk_fn, h_c, lm_weight, t_c, use_reentrant=False)
+            ce_total = ce_total + ce_s
+            z_total = z_total + z_s
+
+    return ce_total / valid_total, z_total / valid_total
+
+
+def chunked_kl_distill(
+    h_teacher: torch.Tensor,
+    h_student: torch.Tensor,
+    valid_mask: torch.Tensor,
+    lm_weight: torch.Tensor,
+    softcap: float,
+    chunk_size: int = 512,
+) -> torch.Tensor:
+    """Bit-exact chunked KL(stopgrad(p_teacher) || p_student) over `valid_mask` positions."""
+    ht_sel = h_teacher.detach()[valid_mask]
+    hs_sel = h_student[valid_mask]
+    n_val = ht_sel.shape[0]
+    if n_val == 0:
+        return h_student.new_zeros((), dtype=torch.float32)
+
+    def _chunk_kl(ht_c: torch.Tensor, hs_c: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            z_t = _lm_logits_chunk(ht_c, w.detach(), softcap).float()
+            p_t = F.softmax(z_t, dim=-1)
+        z_s = _lm_logits_chunk(hs_c, w, softcap).float()
+        return F.kl_div(F.log_softmax(z_s, dim=-1), p_t, reduction="sum")
+
+    kl_total = h_student.new_zeros((), dtype=torch.float32)
+    for i in range(0, n_val, chunk_size):
+        kl_total = kl_total + _grad_checkpoint(
+            _chunk_kl,
+            ht_sel[i : i + chunk_size],
+            hs_sel[i : i + chunk_size],
+            lm_weight,
+            use_reentrant=False,
+        )
+    return kl_total / float(n_val)
 
 
 @torch.no_grad()
@@ -196,7 +380,7 @@ def build_optimizers(
         )
         return [(opt, lr)]
 
-    # Hybrid Muon (strictly 2D hidden Transformer weights) + AdamW (embeddings, heads, norms, queries, scales)
+    # Hybrid Muon/NorMuon (strictly 2D hidden Transformer weights) + AdamW/CautiousAdamW
     muon_params: list[nn.Parameter] = []
     adam_decay: list[nn.Parameter] = []
     adam_nodecay: list[nn.Parameter] = []
@@ -207,13 +391,19 @@ def build_optimizers(
         seen_ids.add(id(p))
         if _is_nodecay(name, p):
             adam_nodecay.append(p)
-        elif p.ndim == 2 and name.startswith("blocks.") and "attn_gate" not in name:
+        elif (
+            p.ndim == 2
+            and name.startswith("blocks.")
+            and "attn_gate" not in name
+            and "loop_cond" not in name
+        ):
             muon_params.append(p)
         else:
             adam_decay.append(p)
 
+    use_normuon = opt_kind == "normuon"
     print(
-        f"[train_slm_v2] Param routing (muon+adamw): muon_2d={len(muon_params)}, "
+        f"[train_slm_v2] Param routing ({opt_kind}+adamw, cwd={cautious_wd}): muon_2d={len(muon_params)}, "
         f"adam_decay={len(adam_decay)}, adam_nodecay={len(adam_nodecay)}",
         flush=True,
     )
@@ -225,15 +415,19 @@ def build_optimizers(
         weight_decay=0.01,
         ns_steps=5,
         cautious_wd=cautious_wd,
+        polar_express=use_normuon,
+        normuon=use_normuon,
     )
-    adam_opt = torch.optim.AdamW(
+    adam_cls = CautiousAdamW if cautious_wd else torch.optim.AdamW
+    adam_kw: dict[str, Any] = dict(lr=lr, betas=(0.9, 0.95), eps=1e-8)
+    if cautious_wd:
+        adam_kw["cautious_wd"] = True
+    adam_opt = adam_cls(
         [
             {"params": adam_decay, "weight_decay": weight_decay},
             {"params": adam_nodecay, "weight_decay": 0.0},
         ],
-        lr=lr,
-        betas=(0.9, 0.95),
-        eps=1e-8,
+        **adam_kw,
     )
     return [(muon_opt, muon_lr), (adam_opt, lr)]
 
@@ -302,6 +496,7 @@ def evaluate_val_loss(
     device: torch.device,
     use_bf16: bool,
     doc_mask: bool,
+    num_core_loops: int | None = None,
 ) -> tuple[float, float]:
     if not val_seqs:
         return float("nan"), float("nan")
@@ -324,6 +519,7 @@ def evaluate_val_loss(
                 window_attn_mask=w_mask,
                 is_flex_mask=is_flex,
                 compute_audio=False,
+                num_core_loops=num_core_loops,
             )
             loss = F.cross_entropy(out["logits"][0].float(), tgt[0], reduction="sum")
         nll_sum += float(loss.item())
@@ -426,7 +622,7 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--preset", type=str, default="mini-v2")
-    parser.add_argument("--optimizer", type=str, default="muon", choices=["muon", "adamw"])
+    parser.add_argument("--optimizer", type=str, default="muon", choices=["muon", "normuon", "adamw"])
     parser.add_argument("--schedule", type=str, default="wsd", choices=["wsd", "cosine"])
     parser.add_argument("--steps", type=int, default=1000)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -440,9 +636,13 @@ def main() -> None:
     parser.add_argument("--mtp-weight", type=float, default=0.25)
     parser.add_argument("--mtp-kl-weight", type=float, default=0.0, help="MTP soft-KL weight kappa in (1-kappa)*CE + kappa*KL(sg(p1_{t+1})||p2_t)")
     parser.add_argument("--z-loss", type=float, default=0.0, help="OLMo Z-loss weight (e.g. 0, 1e-5, 1e-4)")
-    parser.add_argument("--cautious-wd", action="store_true", help="Enable Cautious Weight Decay in Muon")
+    parser.add_argument("--cautious-wd", action="store_true", help="Enable Cautious Weight Decay in both Muon/NorMuon and AdamW")
     parser.add_argument("--qk-gamma-cap", type=float, default=0.0, help="Optional cap on QK-Norm per-head gamma (only learnable logit-scale source under QK-Norm)")
     parser.add_argument("--loop-aux-weight", type=float, default=0.3, help="Pass-1 auxiliary CE weight when training with core_loops >= 2")
+    parser.add_argument("--loop-delay-frac", type=float, default=0.0, help="Dory 2.0 Delayed Mixed-Depth: train at k=1 for first frac of steps, then enable looping")
+    parser.add_argument("--depth-distill-weight", type=float, default=0.0, help="Dory 2.0 On-Policy Depth Distillation weight for KL(sg(p_tur2) || p_tur1)")
+    parser.add_argument("--chunked-ce", action="store_true", help="Pure-PyTorch Chunked Linear Cross-Entropy (saves ~85% logit VRAM on Windows ROCm)")
+    parser.add_argument("--ce-chunk-size", type=int, default=512)
     parser.add_argument("--ema-cooldown", action="store_true", help="Maintain EMA weight average during WSD cooldown")
     parser.add_argument("--ema-decay", type=float, default=0.96)
     parser.add_argument("--no-doc-mask", action="store_true")
@@ -643,9 +843,22 @@ def main() -> None:
                 )
             else:
                 g_mask, w_mask, is_flex = None, None, False
-            loop_override = (1 if (micro % 2 == 0) else 2) if args.dual_loop_train else None
+
+            delay_cutoff = int(args.steps * args.loop_delay_frac) if args.loop_delay_frac > 0.0 else 0
+            if args.dual_loop_train:
+                loop_override = 1 if (micro % 2 == 0) else 2
+            elif int(getattr(cfg, "core_loops", 1)) >= 2 and step < delay_cutoff:
+                # Dory 2.0 Delayed Mixed-Depth Phase 1: train purely at k=1 for zero one-loop tax
+                loop_override = 1
+            else:
+                loop_override = None
             eff_loops_step = loop_override if loop_override is not None else int(getattr(cfg, "core_loops", 1))
-            want_pass1 = (eff_loops_step >= 2) and (args.loop_aux_weight > 0.0) and (not args.dual_loop_train)
+            want_pass1 = (
+                eff_loops_step >= 2
+                and (args.loop_aux_weight > 0.0 or args.depth_distill_weight > 0.0)
+                and (not args.dual_loop_train)
+            )
+            use_chunked = bool(args.chunked_ce) and hasattr(model, "lm_head")
             with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 out = model(
                     input_ids=in_t,
@@ -656,58 +869,107 @@ def main() -> None:
                     mtp_next_ids=mtp_next,
                     num_core_loops=loop_override,
                     return_pass1_logits=want_pass1,
+                    return_logits=(not use_chunked),
                 )
-                ce_loss = F.cross_entropy(
-                    out["logits"].reshape(-1, cfg.vocab_size),
-                    tgt_t.reshape(-1),
-                    ignore_index=-100,
-                )
-                loss = ce_loss
-                if out.get("pass1_logits") is not None and args.loop_aux_weight > 0.0:
-                    p1_ce = F.cross_entropy(
-                        out["pass1_logits"].reshape(-1, cfg.vocab_size),
-                        tgt_t.reshape(-1),
-                        ignore_index=-100,
+                if use_chunked:
+                    lm_w = model.lm_head.weight
+                    cap = float(cfg.logit_softcap)
+                    ce_loss, z_pen = chunked_ce_zloss(
+                        out["hidden_states"], tgt_t, lm_w, cap, z_loss=args.z_loss, chunk_size=args.ce_chunk_size
                     )
-                    loss = loss + args.loop_aux_weight * p1_ce
-                if args.z_loss > 0.0:
-                    lse = torch.logsumexp(out["logits"], dim=-1).float()
-                    valid_m = (tgt_t != -100)
-                    z_pen = (lse[valid_m].pow(2).mean()) if valid_m.any() else lse.pow(2).mean()
-                    loss = loss + args.z_loss * z_pen
-                mtp_val = 0.0
-                if out["mtp_logits"] is not None and mtp_tgt is not None and full_doc_ids is not None:
-                    # Strictly enforce t <= T-2 (0-indexed t <= T-3 so t+2 stays in-window and p1_{t+1} exists)
-                    # AND same document D_t == D_{t+2} with no EOS crossing
-                    t_len = in_t.shape[1]
-                    mtp_valid = (full_doc_ids[:, :t_len] == full_doc_ids[:, 2 : t_len + 2]) & (in_t != tok.EOS) & (tgt_t != tok.EOS)
-                    if t_len >= 2:
-                        mtp_valid[:, -2:] = False
-                    else:
-                        mtp_valid.zero_()
-                    mtp_labels = mtp_tgt.masked_fill(~mtp_valid, -100)
-                    mtp_ce = F.cross_entropy(
-                        out["mtp_logits"].reshape(-1, cfg.vocab_size),
-                        mtp_labels.reshape(-1),
-                        ignore_index=-100,
-                    )
-                    kappa = float(args.mtp_kl_weight)
-                    if kappa > 0.0 and t_len >= 3:
-                        # Free KL(stopgrad(p^(1)_{t+1}) || p^(2)_t) — p^(1)_{t+1} is already in out["logits"][:, 1:]!
-                        z1_next = out["logits"][:, 1:, :].detach().float()
-                        z2_cur = out["mtp_logits"][:, :-1, :].float()
-                        v_kl = mtp_valid[:, :-1]
-                        if v_kl.any():
-                            log_p2 = F.log_softmax(z2_cur[v_kl], dim=-1)
-                            p1 = F.softmax(z1_next[v_kl], dim=-1)
-                            mtp_kl = F.kl_div(log_p2, p1, reduction="batchmean")
+                    loss = ce_loss + (args.z_loss * z_pen if args.z_loss > 0.0 else 0.0)
+                    p1_h = out.get("pass1_hidden_states")
+                    if p1_h is not None:
+                        if args.loop_aux_weight > 0.0:
+                            p1_ce, _ = chunked_ce_zloss(p1_h, tgt_t, lm_w, cap, z_loss=0.0, chunk_size=args.ce_chunk_size)
+                            loss = loss + args.loop_aux_weight * p1_ce
+                        if args.depth_distill_weight > 0.0:
+                            dd_kl = chunked_kl_distill(
+                                out["hidden_states"], p1_h, (tgt_t != -100), lm_w, cap, chunk_size=args.ce_chunk_size
+                            )
+                            loss = loss + args.depth_distill_weight * dd_kl
+                    mtp_val = 0.0
+                    mtp_h = out.get("mtp_hidden_states")
+                    if mtp_h is not None and mtp_tgt is not None and full_doc_ids is not None:
+                        t_len = in_t.shape[1]
+                        mtp_valid = (full_doc_ids[:, :t_len] == full_doc_ids[:, 2 : t_len + 2]) & (in_t != tok.EOS) & (tgt_t != tok.EOS)
+                        if t_len >= 2:
+                            mtp_valid[:, -2:] = False
+                        else:
+                            mtp_valid.zero_()
+                        mtp_labels = mtp_tgt.masked_fill(~mtp_valid, -100)
+                        mtp_ce, _ = chunked_ce_zloss(mtp_h, mtp_labels, lm_w, cap, z_loss=0.0, chunk_size=args.ce_chunk_size)
+                        kappa = float(args.mtp_kl_weight)
+                        if kappa > 0.0 and t_len >= 3 and mtp_valid[:, :-1].any():
+                            mtp_kl = chunked_kl_distill(
+                                out["hidden_states"][:, 1:, :],
+                                mtp_h[:, :-1, :],
+                                mtp_valid[:, :-1],
+                                lm_w,
+                                cap,
+                                chunk_size=args.ce_chunk_size,
+                            )
                             mtp_loss = (1.0 - kappa) * mtp_ce + kappa * mtp_kl
                         else:
                             mtp_loss = mtp_ce
-                    else:
-                        mtp_loss = mtp_ce
-                    loss = loss + args.mtp_weight * mtp_loss
-                    mtp_val = float(mtp_loss.detach().item())
+                        loss = loss + args.mtp_weight * mtp_loss
+                        mtp_val = float(mtp_loss.detach().item())
+                else:
+                    ce_loss = F.cross_entropy(
+                        out["logits"].reshape(-1, cfg.vocab_size),
+                        tgt_t.reshape(-1),
+                        ignore_index=-100,
+                    )
+                    loss = ce_loss
+                    if out.get("pass1_logits") is not None:
+                        if args.loop_aux_weight > 0.0:
+                            p1_ce = F.cross_entropy(
+                                out["pass1_logits"].reshape(-1, cfg.vocab_size),
+                                tgt_t.reshape(-1),
+                                ignore_index=-100,
+                            )
+                            loss = loss + args.loop_aux_weight * p1_ce
+                        if args.depth_distill_weight > 0.0:
+                            vm_dd = tgt_t != -100
+                            if vm_dd.any():
+                                p2_t = F.softmax(out["logits"][vm_dd].detach().float(), dim=-1)
+                                log_p1 = F.log_softmax(out["pass1_logits"][vm_dd].float(), dim=-1)
+                                loss = loss + args.depth_distill_weight * F.kl_div(log_p1, p2_t, reduction="batchmean")
+                    if args.z_loss > 0.0:
+                        lse = torch.logsumexp(out["logits"], dim=-1).float()
+                        valid_m = (tgt_t != -100)
+                        z_pen = (lse[valid_m].pow(2).mean()) if valid_m.any() else lse.pow(2).mean()
+                        loss = loss + args.z_loss * z_pen
+                    mtp_val = 0.0
+                    if out["mtp_logits"] is not None and mtp_tgt is not None and full_doc_ids is not None:
+                        t_len = in_t.shape[1]
+                        mtp_valid = (full_doc_ids[:, :t_len] == full_doc_ids[:, 2 : t_len + 2]) & (in_t != tok.EOS) & (tgt_t != tok.EOS)
+                        if t_len >= 2:
+                            mtp_valid[:, -2:] = False
+                        else:
+                            mtp_valid.zero_()
+                        mtp_labels = mtp_tgt.masked_fill(~mtp_valid, -100)
+                        mtp_ce = F.cross_entropy(
+                            out["mtp_logits"].reshape(-1, cfg.vocab_size),
+                            mtp_labels.reshape(-1),
+                            ignore_index=-100,
+                        )
+                        kappa = float(args.mtp_kl_weight)
+                        if kappa > 0.0 and t_len >= 3:
+                            z1_next = out["logits"][:, 1:, :].detach().float()
+                            z2_cur = out["mtp_logits"][:, :-1, :].float()
+                            v_kl = mtp_valid[:, :-1]
+                            if v_kl.any():
+                                log_p2 = F.log_softmax(z2_cur[v_kl], dim=-1)
+                                p1 = F.softmax(z1_next[v_kl], dim=-1)
+                                mtp_kl = F.kl_div(log_p2, p1, reduction="batchmean")
+                                mtp_loss = (1.0 - kappa) * mtp_ce + kappa * mtp_kl
+                            else:
+                                mtp_loss = mtp_ce
+                        else:
+                            mtp_loss = mtp_ce
+                        loss = loss + args.mtp_weight * mtp_loss
+                        mtp_val = float(mtp_loss.detach().item())
 
             (loss / args.grad_accum).backward()
             step_ce += float(ce_loss.detach().item()) / args.grad_accum
@@ -743,9 +1005,17 @@ def main() -> None:
             )
 
         if val_seqs and args.eval_every > 0 and ((step + 1) % args.eval_every == 0 or (step + 1) == args.steps):
-            last_val_loss, last_val_ppl = evaluate_val_loss(model, val_seqs, device, use_bf16, doc_mask)
+            delay_cutoff = int(args.steps * args.loop_delay_frac) if args.loop_delay_frac > 0.0 else 0
+            eval_lp = 1 if (int(getattr(cfg, "core_loops", 1)) >= 2 and (step + 1) <= delay_cutoff) else None
+            last_val_loss, last_val_ppl = evaluate_val_loss(
+                model, val_seqs, device, use_bf16, doc_mask, num_core_loops=eval_lp
+            )
+            extra_p1 = ""
+            if int(getattr(cfg, "core_loops", 1)) >= 2 and eval_lp is None:
+                p1_l, p1_ppl = evaluate_val_loss(model, val_seqs, device, use_bf16, doc_mask, num_core_loops=1)
+                extra_p1 = f" | k=1_val_PPL={p1_ppl:.2f}"
             print(
-                f"[train_slm_v2] >>> EVAL @ step {step+1}: val_loss={last_val_loss:.4f} | val_PPL={last_val_ppl:.2f}",
+                f"[train_slm_v2] >>> EVAL @ step {step+1}: val_loss={last_val_loss:.4f} | val_PPL={last_val_ppl:.2f}{extra_p1}",
                 flush=True,
             )
 

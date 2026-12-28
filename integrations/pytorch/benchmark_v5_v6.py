@@ -40,7 +40,9 @@ def _rollback_rejected_draft(
     eff_loops = max(1, int(runtime_loops if runtime_loops is not None else getattr(cfg, "core_loops", 1)))
     c_start = min(getattr(cfg, "core_start", 0), len(model.blocks))
     c_end = min(max(getattr(cfg, "core_end", 0), c_start), len(model.blocks))
-    if eff_loops > 1 and c_end > c_start:
+    if getattr(cfg, "kv_cache_mode", "per_loop") == "last_loop":
+        blk_indices = list(range(len(model.blocks)))
+    elif eff_loops > 1 and c_end > c_start:
         blk_indices = list(range(0, c_start)) + list(range(c_start, c_end)) * eff_loops + list(range(c_end, len(model.blocks)))
     else:
         blk_indices = list(range(len(model.blocks)))
