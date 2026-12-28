@@ -147,6 +147,14 @@ def eval_mtp_speculative_greedy(
 
 
 def main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base-json", type=Path, default=Path(r"B:\consider_runs_mini\ablation\benchmark_all9_results.json"))
+    parser.add_argument("--out-json", type=Path, default=Path(r"B:\consider_runs_mini\ablation\benchmark_all11_results.json"))
+    parser.add_argument("--target", action="append", default=None, help="name=ckpt_dir (repeatable)")
+    args = parser.parse_args()
+
     device = torch.device("cuda")
     if getattr(torch.version, "hip", None):
         torch.backends.cuda.enable_flash_sdp(False)
@@ -158,11 +166,17 @@ def main() -> None:
     val_jsonl = Path(r"B:\consider_data_1b\text\val.jsonl")
     abl_root = Path(r"B:\consider_runs_mini\ablation")
 
-    existing = json.loads((abl_root / "benchmark_all9_results.json").read_text(encoding="utf-8-sig"))
-    targets = [
-        ("mini-v5-speed", abl_root / "run_H_v5_speed_attnres"),
-        ("mini-v6-math", abl_root / "run_I_v6_math_synergy"),
-    ]
+    existing = json.loads(args.base_json.read_text(encoding="utf-8-sig"))
+    if args.target:
+        targets = []
+        for spec_str in args.target:
+            n, d = spec_str.split("=", 1)
+            targets.append((n.strip(), Path(d.strip())))
+    else:
+        targets = [
+            ("mini-v5-speed", abl_root / "run_H_v5_speed_attnres"),
+            ("mini-v6-math", abl_root / "run_I_v6_math_synergy"),
+        ]
 
     new_results: list[dict[str, Any]] = []
     for name, ckpt_dir in targets:
@@ -202,9 +216,9 @@ def main() -> None:
         torch.cuda.empty_cache()
 
     merged = existing + new_results
-    out_path = abl_root / "benchmark_all11_results.json"
+    out_path = args.out_json
     out_path.write_text(json.dumps(merged, indent=2), encoding="utf-8")
-    print(f"\n[DONE] Saved unified 11-mode benchmark scorecard -> {out_path}", flush=True)
+    print(f"\n[DONE] Saved unified {len(merged)}-mode benchmark scorecard -> {out_path}", flush=True)
 
 
 if __name__ == "__main__":
