@@ -101,6 +101,7 @@ class Muon(torch.optim.Optimizer):
         polar_express: bool = False,
         normuon: bool = False,
         beta2: float = 0.95,
+        muon_gs: bool = False,
     ) -> None:
         defaults = dict(
             lr=lr,
@@ -112,6 +113,7 @@ class Muon(torch.optim.Optimizer):
             polar_express=polar_express,
             normuon=normuon,
             beta2=beta2,
+            muon_gs=muon_gs,
         )
         super().__init__(params, defaults)
 
@@ -128,6 +130,7 @@ class Muon(torch.optim.Optimizer):
             polar = group["polar_express"]
             use_normuon = group["normuon"]
             beta2 = group["beta2"]
+            use_gs = group["muon_gs"]
 
             for p in group["params"]:
                 if p.grad is None:
@@ -155,6 +158,14 @@ class Muon(torch.optim.Optimizer):
                     orth = (o_normed * (orig_norm / (o_normed.norm() + 1e-8))).to(p.dtype)
                 else:
                     orth = orth.to(p.dtype)
+                if use_gs:
+                    # MuonGS (arXiv:2610.37647): Gram-Schmidt radial projection removes O(t) weight-norm growth
+                    u_f = orth.float()
+                    w_f = p.float()
+                    w_norm_sq = w_f.pow(2).sum()
+                    if w_norm_sq > 1e-12:
+                        proj = (u_f * w_f).sum() / (w_norm_sq + 1e-8)
+                        orth = (u_f - proj * w_f).to(p.dtype)
                 # Moonlight RMS scaling matches AdamW effective update scale across shapes
                 rms_scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
                 if wd > 0.0:
@@ -306,6 +317,50 @@ def chunked_kl_distill(
     return kl_total / float(n_val)
 
 
+def chunked_soft_mtp_loss(
+    h_teacher: torch.Tensor,
+    h_student: torch.Tensor,
+    targets: torch.Tensor,
+    valid_mask: torch.Tensor,
+    lm_weight: torch.Tensor,
+    softcap: float,
+    chunk_size: int = 512,
+) -> torch.Tensor:
+    """MIT Soft-MTP (arXiv:2610.38331): 1-line straight-through residual-gradient cancellation.
+    Gives `h_student` exact low-variance `g_KL = W^T (p_student - p_teacher)` gradient with ZERO
+    `[B, T, V]` probability materialization and full chunked-CE compatibility, while `lm_weight`
+    receives only positive CE gradient (never negated by the detached teacher cancellation term).
+    Forward scalar value equals exact student CE (>= 0) for clean telemetry logging.
+    """
+    ht_sel = h_teacher.detach()[valid_mask]
+    hs_sel = h_student[valid_mask]
+    t_sel = targets[valid_mask]
+    n_val = int(t_sel.shape[0])
+    if n_val == 0:
+        return h_student.new_zeros((), dtype=torch.float32)
+
+    def _chunk_soft(ht_c: torch.Tensor, hs_c: torch.Tensor, t_c: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        lg_s = _lm_logits_chunk(hs_c, w, softcap)
+        ce_s = F.cross_entropy(lg_s.float(), t_c, reduction="sum")
+        h_cancel = ht_c + (hs_c - hs_c.detach())
+        lg_t = _lm_logits_chunk(h_cancel, w.detach(), softcap)
+        ce_t = F.cross_entropy(lg_t.float(), t_c, reduction="sum")
+        # Gradient wrt hs_c = g_hard - g_res = g_KL; scalar value = ce_s (>= 0)
+        return ce_s - (ce_t - ce_t.detach())
+
+    total = h_student.new_zeros((), dtype=torch.float32)
+    for i in range(0, n_val, chunk_size):
+        total = total + _grad_checkpoint(
+            _chunk_soft,
+            ht_sel[i : i + chunk_size],
+            hs_sel[i : i + chunk_size],
+            t_sel[i : i + chunk_size],
+            lm_weight,
+            use_reentrant=False,
+        )
+    return total / float(n_val)
+
+
 @torch.no_grad()
 def clamp_qk_norm_gamma(model: nn.Module, max_gamma: float = 0.0) -> None:
     """Bounds QK-Norm per-head scale gamma (the ONLY learnable logit-scale source under QK-Norm).
@@ -332,12 +387,15 @@ def build_optimizers(
     weight_decay: float,
     cautious_wd: bool = False,
     muon_wd: float = 0.01,
+    muon_gs: bool = False,
+    route_zero_init_adamw: bool = False,
 ) -> list[tuple[torch.optim.Optimizer, float]]:
     """Returns `[(optimizer, base_lr), ...]` supporting pure AdamW or Muon+AdamW hybrid.
 
     Strict routing invariant:
-    - Embeddings, RMSNorm gammas, AttnRes queries (`q_b`), `slot_bias` (`beta`),
-      `loop_scales` (`s_{l,p}`), and all 1D/bias scalars ALWAYS go to AdamW with `weight_decay=0.0`.
+    - Embeddings, RMSNorm gammas, AttnRes/MSAR queries, `slot_bias` (`beta`),
+      `loop_scales`, `esc_*_scale`, `ssmax_raw`, `attn_sink`, and all 1D/bias scalars
+      ALWAYS go to AdamW with `weight_decay=0.0`.
     - Only 2D hidden Transformer weight matrices in `blocks.*` go to Muon.
     """
     def _is_nodecay(name: str, p: nn.Parameter) -> bool:
@@ -348,9 +406,13 @@ def build_optimizers(
             or name.endswith(".gamma")
             or name.endswith(".bias")
             or "attn_res" in name
+            or "msar_mixers" in name
             or "loop_scales" in name
             or "loop_mix" in name
             or "v_res_logit" in name
+            or "ssmax_raw" in name
+            or "esc_" in name
+            or "attn_sink" in name
             or "mhc" in name
         ):
             return True
@@ -399,6 +461,7 @@ def build_optimizers(
             and name.startswith("blocks.")
             and "attn_gate" not in name
             and "loop_cond" not in name
+            and (not route_zero_init_adamw or "reslorb_up" not in name)
         ):
             muon_params.append(p)
         else:
@@ -406,8 +469,8 @@ def build_optimizers(
 
     use_normuon = opt_kind == "normuon"
     print(
-        f"[train_slm_v2] Param routing ({opt_kind}+adamw, cwd={cautious_wd}): muon_2d={len(muon_params)}, "
-        f"adam_decay={len(adam_decay)}, adam_nodecay={len(adam_nodecay)}",
+        f"[train_slm_v2] Param routing ({opt_kind}+adamw, cwd={cautious_wd}, gs={muon_gs}, zero_adamw={route_zero_init_adamw}): "
+        f"muon_2d={len(muon_params)}, adam_decay={len(adam_decay)}, adam_nodecay={len(adam_nodecay)}",
         flush=True,
     )
     muon_lr = lr * muon_lr_mult
@@ -420,6 +483,7 @@ def build_optimizers(
         cautious_wd=cautious_wd,
         polar_express=use_normuon,
         normuon=use_normuon,
+        muon_gs=muon_gs,
     )
     adam_cls = CautiousAdamW if cautious_wd else torch.optim.AdamW
     adam_kw: dict[str, Any] = dict(lr=lr, betas=(0.9, 0.95), eps=1e-8)
@@ -639,6 +703,9 @@ def main() -> None:
     parser.add_argument("--decay-frac", type=float, default=0.20)
     parser.add_argument("--mtp-weight", type=float, default=0.25)
     parser.add_argument("--mtp-kl-weight", type=float, default=0.0, help="MTP soft-KL weight kappa in (1-kappa)*CE + kappa*KL(sg(p1_{t+1})||p2_t)")
+    parser.add_argument("--soft-mtp", action="store_true", help="MIT Soft-MTP (arXiv:2610.38331) zero-VRAM straight-through KL gradient recovery")
+    parser.add_argument("--muon-gs", action="store_true", help="MuonGS (arXiv:2610.37647) Gram-Schmidt radial projection in Muon/NorMuon")
+    parser.add_argument("--route-zero-init-adamw", action="store_true", help="Route zero-init 2D weights (reslorb_up) to AdamW instead of Polar Express")
     parser.add_argument("--z-loss", type=float, default=0.0, help="OLMo Z-loss weight (e.g. 0, 1e-5, 1e-4)")
     parser.add_argument("--cautious-wd", action="store_true", help="Enable Cautious Weight Decay in both Muon/NorMuon and AdamW")
     parser.add_argument("--qk-gamma-cap", type=float, default=0.0, help="Optional cap on QK-Norm per-head gamma (only learnable logit-scale source under QK-Norm)")
@@ -755,6 +822,8 @@ def main() -> None:
         args.weight_decay,
         cautious_wd=args.cautious_wd,
         muon_wd=args.muon_wd,
+        muon_gs=args.muon_gs,
+        route_zero_init_adamw=args.route_zero_init_adamw,
     )
     ema_state: dict[str, torch.Tensor] | None = None
     ema_start_step = max(args.warmup_steps, int(args.steps * (1.0 - args.decay_frac)))
@@ -903,20 +972,31 @@ def main() -> None:
                         else:
                             mtp_valid.zero_()
                         mtp_labels = mtp_tgt.masked_fill(~mtp_valid, -100)
-                        mtp_ce, _ = chunked_ce_zloss(mtp_h, mtp_labels, lm_w, cap, z_loss=0.0, chunk_size=args.ce_chunk_size)
-                        kappa = float(args.mtp_kl_weight)
-                        if kappa > 0.0 and t_len >= 3 and mtp_valid[:, :-1].any():
-                            mtp_kl = chunked_kl_distill(
+                        if args.soft_mtp and t_len >= 3 and mtp_valid[:, :-1].any():
+                            mtp_loss = chunked_soft_mtp_loss(
                                 out["hidden_states"][:, 1:, :],
                                 mtp_h[:, :-1, :],
+                                mtp_tgt[:, :-1],
                                 mtp_valid[:, :-1],
                                 lm_w,
                                 cap,
                                 chunk_size=args.ce_chunk_size,
                             )
-                            mtp_loss = (1.0 - kappa) * mtp_ce + kappa * mtp_kl
                         else:
-                            mtp_loss = mtp_ce
+                            mtp_ce, _ = chunked_ce_zloss(mtp_h, mtp_labels, lm_w, cap, z_loss=0.0, chunk_size=args.ce_chunk_size)
+                            kappa = float(args.mtp_kl_weight)
+                            if kappa > 0.0 and t_len >= 3 and mtp_valid[:, :-1].any():
+                                mtp_kl = chunked_kl_distill(
+                                    out["hidden_states"][:, 1:, :],
+                                    mtp_h[:, :-1, :],
+                                    mtp_valid[:, :-1],
+                                    lm_w,
+                                    cap,
+                                    chunk_size=args.ce_chunk_size,
+                                )
+                                mtp_loss = (1.0 - kappa) * mtp_ce + kappa * mtp_kl
+                            else:
+                                mtp_loss = mtp_ce
                         loss = loss + args.mtp_weight * mtp_loss
                         mtp_val = float(mtp_loss.detach().item())
                 else:

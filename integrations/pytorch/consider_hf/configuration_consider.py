@@ -70,6 +70,18 @@ class ConsiderConfig(_BaseConfig):
         peri_ln_init: float = 0.0,
         use_embed_scale: bool = False,
         use_attn_sink: bool = False,
+        post_norm_gate: bool = False,
+        attn_gate_bias_init: float = 2.0,
+        attn_sink_init: float = 0.0,
+        peri_ln_fix_init: bool = False,
+        rope_theta_local: float = 0.0,
+        use_ssmax: bool = False,
+        use_esc: bool = False,
+        global_partial_rope: float = 0.0,
+        global_share_kv: bool = False,
+        use_block_msar: bool = False,
+        msar_kernels: list[int] | tuple[int, ...] = (2, 4, 8),
+        msar_boundaries: list[int] | tuple[int, ...] = (4, 8, 12),
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -120,6 +132,18 @@ class ConsiderConfig(_BaseConfig):
         self.peri_ln_init = float(peri_ln_init)
         self.use_embed_scale = bool(use_embed_scale)
         self.use_attn_sink = bool(use_attn_sink)
+        self.post_norm_gate = bool(post_norm_gate)
+        self.attn_gate_bias_init = float(attn_gate_bias_init)
+        self.attn_sink_init = float(attn_sink_init)
+        self.peri_ln_fix_init = bool(peri_ln_fix_init)
+        self.rope_theta_local = float(rope_theta_local)
+        self.use_ssmax = bool(use_ssmax)
+        self.use_esc = bool(use_esc)
+        self.global_partial_rope = float(global_partial_rope)
+        self.global_share_kv = bool(global_share_kv)
+        self.use_block_msar = bool(use_block_msar)
+        self.msar_kernels = [int(x) for x in msar_kernels]
+        self.msar_boundaries = [int(x) for x in msar_boundaries]
 
     def to_rust_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -166,6 +190,14 @@ class ConsiderConfig(_BaseConfig):
             or self.peri_ln_init > 0.0
             or self.use_embed_scale
             or self.use_attn_sink
+            or self.post_norm_gate
+            or self.peri_ln_fix_init
+            or self.rope_theta_local > 0.0
+            or self.use_ssmax
+            or self.use_esc
+            or self.global_partial_rope > 0.0
+            or self.global_share_kv
+            or self.use_block_msar
         ):
             out.update(
                 {
@@ -232,6 +264,34 @@ class ConsiderConfig(_BaseConfig):
                         "use_attn_sink": self.use_attn_sink,
                     }
                 )
+                if (
+                    self.post_norm_gate
+                    or abs(self.attn_gate_bias_init - 2.0) > 1e-6
+                    or abs(self.attn_sink_init) > 1e-6
+                    or self.peri_ln_fix_init
+                    or self.rope_theta_local > 0.0
+                    or self.use_ssmax
+                    or self.use_esc
+                    or self.global_partial_rope > 0.0
+                    or self.global_share_kv
+                    or self.use_block_msar
+                ):
+                    out.update(
+                        {
+                            "post_norm_gate": self.post_norm_gate,
+                            "attn_gate_bias_init": self.attn_gate_bias_init,
+                            "attn_sink_init": self.attn_sink_init,
+                            "peri_ln_fix_init": self.peri_ln_fix_init,
+                            "rope_theta_local": self.rope_theta_local,
+                            "use_ssmax": self.use_ssmax,
+                            "use_esc": self.use_esc,
+                            "global_partial_rope": self.global_partial_rope,
+                            "global_share_kv": self.global_share_kv,
+                            "use_block_msar": self.use_block_msar,
+                            "msar_kernels": self.msar_kernels,
+                            "msar_boundaries": self.msar_boundaries,
+                        }
+                    )
         return out
 
     @classmethod
@@ -451,6 +511,83 @@ class ConsiderConfig(_BaseConfig):
                 nope_every=4, sliding_window=256, mtp_swiglu=True,
                 reslorb_rank=96, use_peri_ln=True, peri_ln_init=0.0,
                 use_embed_scale=False, use_attn_sink=True,
+            ),
+            "v10-fix": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, rope_theta_local=10_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+                reslorb_rank=96, use_peri_ln=True, peri_ln_init=0.0,
+                use_embed_scale=False, use_attn_sink=True,
+                post_norm_gate=True, attn_gate_bias_init=0.0, attn_sink_init=-4.0,
+                peri_ln_fix_init=True, use_ssmax=True,
+            ),
+            "v10-q4": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, rope_theta_local=10_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+                reslorb_rank=96, use_peri_ln=True, peri_ln_init=0.0,
+                use_embed_scale=False, use_attn_sink=True,
+                post_norm_gate=True, attn_gate_bias_init=0.0, attn_sink_init=-4.0,
+                peri_ln_fix_init=True, use_ssmax=True,
+                use_esc=True, global_partial_rope=0.25, global_share_kv=True,
+            ),
+            "v10-msar": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, rope_theta_local=10_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=0, attn_res_mode="delta", attn_res_key_dim=0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+                reslorb_rank=0, use_peri_ln=True, peri_ln_init=0.0,
+                use_embed_scale=False, use_attn_sink=True,
+                post_norm_gate=True, attn_gate_bias_init=0.0, attn_sink_init=-4.0,
+                peri_ln_fix_init=True, use_ssmax=True,
+                use_esc=True, global_partial_rope=0.25, global_share_kv=True,
+                use_block_msar=True, msar_kernels=(2, 4, 8), msar_boundaries=(4, 8, 12),
+            ),
+            "v10-esc-clean": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+                reslorb_rank=96, use_peri_ln=True, peri_ln_init=0.0,
+                use_embed_scale=False, use_attn_sink=True,
+                use_esc=True,
+            ),
+            "v10-msar-clean": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=0, attn_res_mode="delta", attn_res_key_dim=0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+                reslorb_rank=0, use_peri_ln=True, peri_ln_init=0.0,
+                use_embed_scale=False, use_attn_sink=True,
+                use_esc=True,
+                use_block_msar=True, msar_kernels=(2, 4, 8), msar_boundaries=(4, 8, 12),
             ),
             "v9-apex-final-split": dict(
                 d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,

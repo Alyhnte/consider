@@ -128,6 +128,170 @@ def apply_tmrope(
     return torch.cat([rot_even, rot_odd], dim=-1)
 
 
+def compute_partial_rope_cos_sin(
+    seq_len: int,
+    head_dim: int,
+    rot_dim: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    tick_offset: int = 0,
+    rope_theta: float = 500_000.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gemma 4 p-RoPE: computes cos/sin for the first `rot_dim` channels using FULL `head_dim` frequency scale."""
+    half_rot = rot_dim // 2
+    pos = torch.arange(tick_offset, tick_offset + seq_len, device=device, dtype=torch.float32)
+    idx = torch.arange(half_rot, device=device, dtype=torch.float32)
+    freqs = 1.0 / (float(rope_theta) ** ((2.0 * idx) / float(head_dim)))
+    angles = pos[:, None] * freqs[None, :]  # [T, half_rot]
+    cos = torch.cos(angles).to(dtype).view(1, 1, seq_len, half_rot)
+    sin = torch.sin(angles).to(dtype).view(1, 1, seq_len, half_rot)
+    return cos, sin
+
+
+def apply_partial_rope(
+    x: torch.Tensor,
+    rot_dim: int,
+    tick_offset: int = 0,
+    rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+    rope_theta: float = 500_000.0,
+) -> torch.Tensor:
+    """Applies Gemma 4 p-RoPE to the first `rot_dim` dims of `x` (`[B, H, T, head_dim]`), leaving the rest NoPE."""
+    _, _, seq_len, head_dim = x.shape
+    half_rot = rot_dim // 2
+    if rope_cos_sin is not None:
+        cos, sin = rope_cos_sin
+    else:
+        cos, sin = compute_partial_rope_cos_sin(
+            seq_len, head_dim, rot_dim, x.device, x.dtype, tick_offset, rope_theta
+        )
+    x_rot = x[..., :rot_dim]
+    x_pass = x[..., rot_dim:]
+    x1 = x_rot[..., :half_rot]
+    x2 = x_rot[..., half_rot:]
+    r1 = x1 * cos - x2 * sin
+    r2 = x1 * sin + x2 * cos
+    return torch.cat([r1, r2, x_pass], dim=-1)
+
+
+class BlockMsarMixer(nn.Module):
+    """Block MSAR (Multi-Stream Attention Residuals, arXiv:2610.13630).
+
+    Replaces single-query Delta-AttnRes + ResLorB with:
+      - Persistent O(N*d) block checkpoints V = [b_0, ..., b_{n-1}, x_curr] (all O(1) RMS)
+      - On-demand M = 1 + len(kernels) views: 1 identity + multi-scale doc-masked causal DWConv1d
+        (zero-init conv deltas so step-0 is exact v_j with zero cross-document leakage)
+      - Independent convex depth attention per stream (strictly bounded O(1) norm, no (b+1) blowup)
+      - Convex token-dependent softmax stream fusion across the M streams.
+    Supports both parallel prefill/training AND bit-exact T=1 incremental KV-cache decoding.
+    """
+
+    def __init__(self, d_model: int, kernels: tuple[int, ...] = (2, 4, 8), eps: float = 1e-5) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.kernels = tuple(int(k) for k in kernels)
+        self.max_k = max(self.kernels) if self.kernels else 1
+        self.num_streams = 1 + len(self.kernels)
+        self.eps = float(eps)
+        # Zero-init causal depthwise conv weights [k, d] per conv stream (lag 0..k-1)
+        self.conv_weights = nn.ParameterList(
+            [nn.Parameter(torch.zeros(k, self.d_model)) for k in self.kernels]
+        )
+        # Independent depth query vector per stream [M, d] (zero-init)
+        self.queries = nn.Parameter(torch.zeros(self.num_streams, self.d_model))
+        # Learnable bias favoring current state x_curr at step 0 for smooth identity-like start
+        self.curr_bias = nn.Parameter(torch.tensor(2.0))
+        # Convex token-dependent stream fusion gate
+        self.fuse_proj = nn.Linear(self.d_model, self.num_streams, bias=True)
+        nn.init.zeros_(self.fuse_proj.weight)
+        with torch.no_grad():
+            self.fuse_proj.bias.zero_()
+            self.fuse_proj.bias[0] = 2.0  # Favor identity stream at step 0
+
+    def forward(
+        self,
+        checkpoints: list[torch.Tensor],
+        same_doc_lags: list[torch.Tensor] | None = None,
+        hist_buf: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Mixes `checkpoints` (list of N tensors `[B, T, d]`) -> `(out, new_hist_buf)`.
+        `hist_buf`: optional `[N, B, max_k - 1, d]` cached history from previous decode steps.
+        """
+        stacked = torch.stack(checkpoints, dim=0)  # [N, B, T, d]
+        n, b, t, d = stacked.shape
+        max_lag = self.max_k - 1
+
+        # Build lag tensors lag_j (`[N, B, T, d]`) for j = 0..max_lag with exact doc-boundary masking
+        if hist_buf is not None and max_lag > 0:
+            # Incremental decode / cached continuation: prepend history [N, B, max_lag, d]
+            if hist_buf.shape[0] < n:
+                pad_n = torch.zeros((n - hist_buf.shape[0], b, max_lag, d), device=stacked.device, dtype=stacked.dtype)
+                hist_aligned = torch.cat([hist_buf.to(stacked.dtype), pad_n], dim=0)
+            else:
+                hist_aligned = hist_buf[:n].to(stacked.dtype)
+            full_seq = torch.cat([hist_aligned, stacked], dim=2)  # [N, B, max_lag + T, d]
+            new_hist = full_seq[:, :, -max_lag:, :].detach()
+            lags = [full_seq[:, :, max_lag - j : max_lag - j + t, :] for j in range(max_lag + 1)]
+        else:
+            new_hist = None
+            if max_lag > 0:
+                if t >= max_lag:
+                    new_hist = stacked[:, :, -max_lag:, :].detach()
+                else:
+                    pad_h = torch.zeros((n, b, max_lag - t, d), device=stacked.device, dtype=stacked.dtype)
+                    new_hist = torch.cat([pad_h, stacked], dim=2).detach()
+            # Zero-copy F.pad view (avoids allocating 7 full [N, B, T, d] lag tensors!)
+            padded = F.pad(stacked, (0, 0, max_lag, 0)) if max_lag > 0 else stacked
+            lags = [padded[:, :, max_lag - j : max_lag - j + t, :] for j in range(max_lag + 1)]
+            if same_doc_lags is not None and max_lag > 0:
+                masked_lags = [lags[0]]
+                for j in range(1, max_lag + 1):
+                    if j >= t:
+                        masked_lags.append(lags[j])
+                    else:
+                        m_full = F.pad(same_doc_lags[j - 1], (j, 0), value=False).to(stacked.dtype).view(1, b, t, 1)
+                        masked_lags.append(lags[j] * m_full)
+                lags = masked_lags
+
+        # Build M stream views: stream 0 = identity, streams 1..M-1 = v + causal_doc_dwconv(v)
+        stream_views: list[torch.Tensor] = [stacked]
+        for w_k in self.conv_weights:
+            k_sz = w_k.shape[0]
+            w_cast = w_k.to(stacked.dtype)
+            delta_s = lags[0] * w_cast[0].view(1, 1, 1, d)
+            for j in range(1, k_sz):
+                delta_s = delta_s + lags[j] * w_cast[j].view(1, 1, 1, d)
+            stream_views.append(stacked + delta_s)
+
+        # Independent convex depth attention per stream -> strictly O(1) bounded norm
+        inv_sqrt_d = 1.0 / math.sqrt(float(d))
+        stream_outs: list[torch.Tensor] = []
+        for m_idx, sv in enumerate(stream_views):
+            if hasattr(F, "rms_norm"):
+                keys = F.rms_norm(sv, (d,), None, self.eps)
+            else:
+                sf = sv.float()
+                keys = (sf * torch.rsqrt(sf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(sv.dtype)
+            logits = torch.einsum("nbtd,d->nbt", keys.float(), self.queries[m_idx].float()) * inv_sqrt_d
+            if n > 1:
+                bias_vec = torch.zeros(n, device=logits.device, dtype=logits.dtype)
+                bias_vec[-1] = self.curr_bias.float()
+                logits = logits + bias_vec.view(n, 1, 1)
+            alpha = F.softmax(logits, dim=0).to(sv.dtype).unsqueeze(-1)  # [N, B, T, 1]
+            stream_outs.append((sv * alpha).sum(dim=0))  # [B, T, d]
+
+        # Convex token-dependent stream fusion
+        x_curr = checkpoints[-1]
+        if hasattr(F, "rms_norm"):
+            x_norm = F.rms_norm(x_curr, (d,), None, self.eps)
+        else:
+            xf = x_curr.float()
+            x_norm = (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(x_curr.dtype)
+        g = F.softmax(self.fuse_proj(x_norm).float(), dim=-1).to(x_curr.dtype)  # [B, T, M]
+        stacked_out = torch.stack(stream_outs, dim=-2)  # [B, T, M, d]
+        out = (stacked_out * g.unsqueeze(-1)).sum(dim=-2)  # [B, T, d]
+        return out, new_hist
+
+
 class DeltaBlockAttnResMixer(nn.Module):
     """Exact-identity Delta Block Attention Residuals with optional S-LR (`key_dim = d/4`) slicing.
 
@@ -386,19 +550,40 @@ class CognitiveBlock(nn.Module):
         self.is_kv_reuse = layer_idx in cfg.kv_reuse_layers
         self.is_nope = (cfg.nope_every > 0) and ((layer_idx + 1) % cfg.nope_every == 0)
         self.sliding_window = 0 if self.is_nope else int(cfg.sliding_window)
-        self.rope_theta = cfg.rope_theta
+        self.rope_theta = (
+            float(cfg.rope_theta_local)
+            if ((not self.is_nope) and cfg.rope_theta_local > 0.0)
+            else float(cfg.rope_theta)
+        )
+        self.global_partial_rope = float(cfg.global_partial_rope) if self.is_nope else 0.0
+        self.partial_rot_dim = (
+            max(2, (int(round(self.head_dim * self.global_partial_rope)) // 2) * 2)
+            if self.global_partial_rope > 0.0
+            else 0
+        )
+        self.global_share_kv = bool(cfg.global_share_kv) and self.is_nope and (not self.is_kv_reuse)
         self.use_value_residual = cfg.use_value_residual and (layer_idx > 0) and (not self.is_kv_reuse)
         self.use_gated_attn = cfg.use_gated_attn
         self.gated_attn_mode = cfg.gated_attn_mode
+        self.post_norm_gate = bool(cfg.post_norm_gate)
+        self.use_ssmax = bool(cfg.use_ssmax) and self.is_nope
+        self.use_esc = bool(cfg.use_esc)
 
         self.norm1 = RmsNorm(d, zero_centered=zc)
         self.w_q = nn.Linear(d, d, bias=False)
         self.w_k = None if self.is_kv_reuse else nn.Linear(d, self.kv_dim, bias=False)
-        self.w_v = None if self.is_kv_reuse else nn.Linear(d, self.kv_dim, bias=False)
+        self.w_v = None if (self.is_kv_reuse or self.global_share_kv) else nn.Linear(d, self.kv_dim, bias=False)
         self.w_o = nn.Linear(d, d, bias=False)
         self.q_norm = RmsNorm(self.head_dim, zero_centered=zc) if self.use_qk_norm else None
         self.k_norm = RmsNorm(self.head_dim, zero_centered=zc) if (self.use_qk_norm and not self.is_kv_reuse) else None
         self.v_res_logit = nn.Parameter(torch.tensor(-1.5)) if self.use_value_residual else None
+        self.ssmax_raw = (
+            nn.Parameter(torch.full((self.num_heads,), math.log(math.exp(0.1) - 1.0)))
+            if self.use_ssmax
+            else None
+        )
+        self.esc_attn_scale = nn.Parameter(torch.tensor(1.0)) if self.use_esc else None
+        self.esc_ffn_scale = nn.Parameter(torch.tensor(1.0)) if self.use_esc else None
         if self.use_gated_attn:
             gate_out = d if self.gated_attn_mode == "elementwise" else self.num_heads
             self.attn_gate = nn.Linear(d, gate_out, bias=True)
@@ -455,13 +640,19 @@ class CognitiveBlock(nn.Module):
         return_kv: bool = False,
         is_flex_mask: bool = False,
         loop_cond_vec: torch.Tensor | None = None,
+        esc_emb: torch.Tensor | None = None,
+        doc_pos: torch.Tensor | None = None,
+        partial_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> Any:
         if self.reslorb_down is not None and self.reslorb_up is not None and self.mhc1 is None:
             # Weightless RMSNorm keeps ResLorB scale-invariant with zero extra gamma params
             x_rms = x_streams * torch.rsqrt(x_streams.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6).to(x_streams.dtype)
             x_streams = x_streams + self.reslorb_up(F.silu(self.reslorb_down(x_rms)))
         h_in = self.mhc1.read_stream(x_streams) if self.mhc1 is not None else x_streams
-        h_norm = self.norm1(h_in)
+        if self.esc_attn_scale is not None and esc_emb is not None:
+            h_norm = self.norm1(h_in + self.esc_attn_scale.to(h_in.dtype) * esc_emb)
+        else:
+            h_norm = self.norm1(h_in)
         if self.loop_cond is not None and loop_cond_vec is not None:
             h_norm = self.loop_cond.modulate_in(h_norm, loop_cond_vec)
         b, t, d = h_norm.shape
@@ -476,11 +667,26 @@ class CognitiveBlock(nn.Module):
             if not self.is_nope:
                 rope_offset = (k.shape[2] - t) + tick_offset if past_kv is not None or k.shape[2] > t else tick_offset
                 q = apply_tmrope(q, rope_offset, rope_cos_sin=rope_cos_sin, rope_theta=self.rope_theta)
+            elif self.partial_rot_dim > 0:
+                rope_offset = (k.shape[2] - t) + tick_offset if past_kv is not None or k.shape[2] > t else tick_offset
+                q = apply_partial_rope(
+                    q, self.partial_rot_dim, rope_offset, rope_cos_sin=partial_rope_cos_sin, rope_theta=self.rope_theta
+                )
             present_kv = None
         else:
-            assert self.w_k is not None and self.w_v is not None
-            k = self.w_k(h_norm).view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
-            v_raw = self.w_v(h_norm).view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            assert self.w_k is not None
+            kv_proj = self.w_k(h_norm).view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            k = kv_proj
+            if self.global_share_kv:
+                # Gemma 4 Global K=V sharing: weightless V-Norm on shared KV projection (50% less Global KV-cache)
+                if hasattr(F, "rms_norm"):
+                    v_raw = F.rms_norm(kv_proj, (self.head_dim,), None, 1e-5)
+                else:
+                    vf = kv_proj.float()
+                    v_raw = (vf * torch.rsqrt(vf.pow(2).mean(dim=-1, keepdim=True) + 1e-5)).to(kv_proj.dtype)
+            else:
+                assert self.w_v is not None
+                v_raw = self.w_v(h_norm).view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
             v = v_raw
             if self.v_res_logit is not None and v0 is not None:
                 lam = torch.sigmoid(self.v_res_logit).to(v.dtype)
@@ -491,6 +697,14 @@ class CognitiveBlock(nn.Module):
                 rope_offset = past_kv[0].shape[2] + tick_offset if past_kv is not None else tick_offset
                 q = apply_tmrope(q, rope_offset, rope_cos_sin=rope_cos_sin, rope_theta=self.rope_theta)
                 k = apply_tmrope(k, rope_offset, rope_cos_sin=rope_cos_sin, rope_theta=self.rope_theta)
+            elif self.partial_rot_dim > 0:
+                rope_offset = past_kv[0].shape[2] + tick_offset if past_kv is not None else tick_offset
+                q = apply_partial_rope(
+                    q, self.partial_rot_dim, rope_offset, rope_cos_sin=partial_rope_cos_sin, rope_theta=self.rope_theta
+                )
+                k = apply_partial_rope(
+                    k, self.partial_rot_dim, rope_offset, rope_cos_sin=partial_rope_cos_sin, rope_theta=self.rope_theta
+                )
             if past_kv is not None:
                 k = torch.cat([past_kv[0], k], dim=2)
                 v = torch.cat([past_kv[1], v], dim=2)
@@ -504,6 +718,17 @@ class CognitiveBlock(nn.Module):
                     present_kv = (k, v)
             else:
                 present_kv = None
+
+        # SSMax / Llama 4 iRoPE log-temperature scaling on Global layers (prevents long-context entropy fading)
+        if self.ssmax_raw is not None:
+            if doc_pos is not None:
+                pos_f = doc_pos.float().view(b, 1, t, 1)
+            else:
+                p_start = (k.shape[2] - t) + tick_offset
+                pos_f = torch.arange(p_start, p_start + t, device=q.device, dtype=torch.float32).view(1, 1, t, 1)
+            beta_h = F.softplus(self.ssmax_raw.float()).view(1, self.num_heads, 1, 1)
+            ss_scale = (1.0 + beta_h * torch.log1p(pos_f / 64.0)).to(q.dtype)
+            q = q * ss_scale
 
         is_prefill_or_full = past_kv is None and (k.shape[2] == t)
         layer_mask = attn_mask
@@ -570,13 +795,20 @@ class CognitiveBlock(nn.Module):
                 ctx_h = torch.matmul(attn, v_att)
 
         ctx = ctx_h.transpose(1, 2).contiguous().view(b, t, d)
+        gate_post: torch.Tensor | None = None
         if self.attn_gate is not None:
             if self.gated_attn_mode == "elementwise":
                 g = torch.sigmoid(self.attn_gate(h_norm))  # [B, T, d]
-                ctx = ctx * g
+                if self.post_norm_gate and self.post_norm1 is not None:
+                    gate_post = g
+                else:
+                    ctx = ctx * g
             else:
                 g = torch.sigmoid(self.attn_gate(h_norm)).unsqueeze(-1)  # [B, T, H, 1]
-                ctx = (ctx.view(b, t, self.num_heads, self.head_dim) * g).view(b, t, d)
+                if self.post_norm_gate and self.post_norm1 is not None:
+                    gate_post = g.expand(b, t, self.num_heads, self.head_dim).reshape(b, t, d)
+                else:
+                    ctx = (ctx.view(b, t, self.num_heads, self.head_dim) * g).view(b, t, d)
         attn_out = self.w_o(ctx)
 
         if self.cms_proj is not None and self.cms_gate is not None:
@@ -586,6 +818,9 @@ class CognitiveBlock(nn.Module):
             delta1 = attn_out
         if self.post_norm1 is not None:
             delta1 = self.post_norm1(delta1)
+        if gate_post is not None:
+            # Apply output gate AFTER PostNorm1 so RMSNorm never algebraically divides out null-op sparsity!
+            delta1 = delta1 * gate_post
 
         rs = residual_scale.to(delta1.dtype) if isinstance(residual_scale, torch.Tensor) else residual_scale
         if self.loop_cond is not None and loop_cond_vec is not None:
@@ -607,7 +842,10 @@ class CognitiveBlock(nn.Module):
             if self.reslorb_ffn_down is not None and self.reslorb_ffn_up is not None:
                 xm_rms = x_mid * torch.rsqrt(x_mid.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6).to(x_mid.dtype)
                 x_mid = x_mid + self.reslorb_ffn_up(F.silu(self.reslorb_ffn_down(xm_rms)))
-            f_in = self.norm2(x_mid)
+            if self.esc_ffn_scale is not None and esc_emb is not None:
+                f_in = self.norm2(x_mid + self.esc_ffn_scale.to(x_mid.dtype) * esc_emb)
+            else:
+                f_in = self.norm2(x_mid)
             if self.ffn_gate is None:
                 f_out = self.ffn_down(F.relu(self.ffn_up(f_in)).square())
             else:
@@ -750,6 +988,20 @@ class ConsiderForOmniLM(_BaseModel):
                         for i in range(len(bounds) + 1)
                     ]
                 )
+        # Block MSAR (Multi-Stream Attention Residuals, arXiv:2610.13630): per-layer multi-scale depth mixing
+        self.msar_boundaries: list[int] = []
+        self.msar_mixers: nn.ModuleList | None = None
+        if config.use_block_msar and config.mhc_streams == 1:
+            self.msar_boundaries = [
+                int(x) for x in config.msar_boundaries if 0 < int(x) < config.num_layers
+            ]
+            # One mixer per layer (for layer > 0) + 1 final mixer before final_norm
+            self.msar_mixers = nn.ModuleList(
+                [
+                    BlockMsarMixer(config.d_model, kernels=tuple(config.msar_kernels))
+                    for _ in range(config.num_layers + 1)
+                ]
+            )
         self.engram = (
             HashEngramTable(config.engram_buckets, config.engram_dim, config.d_model)
             if config.engram_buckets > 0
@@ -786,13 +1038,16 @@ class ConsiderForOmniLM(_BaseModel):
             elif isinstance(mod, nn.Embedding):
                 nn.init.normal_(mod.weight, mean=0.0, std=std)
         for blk in self.blocks:
-            nn.init.normal_(blk.w_o.weight, mean=0.0, std=res_std)
-            nn.init.normal_(blk.ffn_down.weight, mean=0.0, std=res_std)
+            if not (self.config.use_peri_ln and self.config.peri_ln_fix_init):
+                nn.init.normal_(blk.w_o.weight, mean=0.0, std=res_std)
+                nn.init.normal_(blk.ffn_down.weight, mean=0.0, std=res_std)
             if blk.cms_proj is not None:
                 nn.init.normal_(blk.cms_proj.weight, mean=0.0, std=res_std)
             if blk.attn_gate is not None:
                 nn.init.zeros_(blk.attn_gate.weight)
-                nn.init.constant_(blk.attn_gate.bias, 2.0)  # sigmoid(2) ~ 0.88 near identity at init
+                nn.init.constant_(blk.attn_gate.bias, float(self.config.attn_gate_bias_init))
+            if blk.attn_sink is not None:
+                nn.init.constant_(blk.attn_sink, float(self.config.attn_sink_init))
             if blk.post_norm1 is not None and blk.post_norm2 is not None:
                 # Peri-LN (OLMo-2 / Gemma-3): bound every sublayer delta to O(1/sqrt(2*L)) or explicit peri_ln_init
                 pn_init = (
@@ -837,6 +1092,12 @@ class ConsiderForOmniLM(_BaseModel):
             nn.init.normal_(self.engram.proj.weight, mean=0.0, std=res_std)
             nn.init.zeros_(self.engram.gate.weight)
             nn.init.constant_(self.engram.gate.bias, -2.0)  # gentle ramp-in for O(1) engram
+        if self.msar_mixers is not None:
+            for mx in self.msar_mixers:
+                nn.init.zeros_(mx.fuse_proj.weight)
+                with torch.no_grad():
+                    mx.fuse_proj.bias.zero_()
+                    mx.fuse_proj.bias[0] = 2.0  # identity-anchored convex start
         if self.config.tie_word_embeddings:
             self.lm_head.weight = self.text_embed.weight
 
@@ -964,10 +1225,25 @@ class ConsiderForOmniLM(_BaseModel):
 
         expected_kv_len = len(self.blocks) if self.config.kv_cache_mode == "last_loop" else len(exec_sched)
         engram_prev = None
+        msar_past: list[torch.Tensor | None] | None = None
         if past_key_values is not None and len(past_key_values) > expected_kv_len:
-            engram_prev = past_key_values[-1][0]  # [B, 2] last two token ids
+            extra_tail = past_key_values[expected_kv_len]
+            if self.msar_mixers is not None and isinstance(extra_tail, list):
+                msar_past = extra_tail
+            elif self.engram is not None and isinstance(extra_tail, tuple):
+                engram_prev = extra_tail[0]  # [B, 2] last two token ids
         if self.engram is not None:
             fused = self.engram(input_ids, fused, prev_ids=engram_prev)
+
+        # ESC (Meta FAIR, arXiv:2612.36000): normalized raw token embedding anchor e = RMSNorm_1(E[u])
+        esc_emb: torch.Tensor | None = None
+        if self.config.use_esc or self.msar_mixers is not None:
+            if hasattr(F, "rms_norm"):
+                esc_emb = F.rms_norm(text_e, (self.config.d_model,), None, 1e-5)
+            else:
+                tf = text_e.float()
+                esc_emb = (tf * torch.rsqrt(tf.pow(2).mean(dim=-1, keepdim=True) + 1e-5)).to(text_e.dtype)
+        esc_arg = esc_emb if self.config.use_esc else None
 
         if self.config.mhc_streams > 1:
             x_streams = fused.unsqueeze(1).expand(-1, self.config.mhc_streams, -1, -1).contiguous()
@@ -1008,13 +1284,66 @@ class ConsiderForOmniLM(_BaseModel):
             global_mask = (k_pos <= q_pos).unsqueeze(0).unsqueeze(0)  # [1, 1, t_cur, past_len + t_cur]
             win_mask = None
 
+        local_theta = (
+            float(self.config.rope_theta_local)
+            if self.config.rope_theta_local > 0.0
+            else float(self.config.rope_theta)
+        )
+        head_dim = self.config.d_model // self.config.num_heads
         rope_cos_sin = compute_rope_cos_sin(
             input_ids.shape[1],
-            self.config.d_model // self.config.num_heads,
+            head_dim,
             input_ids.device,
             fused.dtype,
             tick_offset=past_len + tick_offset,
-            rope_theta=self.config.rope_theta,
+            rope_theta=local_theta,
+        )
+        partial_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
+        if self.config.global_partial_rope > 0.0:
+            p_rot = max(2, (int(round(head_dim * self.config.global_partial_rope)) // 2) * 2)
+            partial_rope_cos_sin = compute_partial_rope_cos_sin(
+                input_ids.shape[1],
+                head_dim,
+                p_rot,
+                input_ids.device,
+                fused.dtype,
+                tick_offset=past_len + tick_offset,
+                rope_theta=float(self.config.rope_theta),
+            )
+
+        # Intra-document token positions (for Global SSMax) & same-doc lag masks (for Block MSAR)
+        doc_pos: torch.Tensor | None = None
+        same_doc_lags: list[torch.Tensor] | None = None
+        if (self.config.use_ssmax or self.msar_mixers is not None) and past_key_values is None:
+            b_sz, t_seq = input_ids.shape
+            if attn_mask is not None and t_seq > 1:
+                # Packed multi-document sequence: compute exact intra-document position from BOS (id=1)
+                is_bos = input_ids == 1
+                doc_ids = torch.cumsum(is_bos.long(), dim=1)
+                pos_idx = torch.arange(t_seq, device=input_ids.device).unsqueeze(0).expand(b_sz, t_seq)
+                # Position of most recent BOS per token
+                bos_pos = torch.where(is_bos, pos_idx, torch.zeros_like(pos_idx))
+                last_bos_pos = torch.cummax(bos_pos, dim=1).values
+                doc_pos = (pos_idx - last_bos_pos).clamp(min=0)
+                if self.msar_mixers is not None:
+                    max_k = max(self.config.msar_kernels) if self.config.msar_kernels else 1
+                    same_doc_lags = [
+                        (doc_ids[:, j:] == doc_ids[:, :-j]) for j in range(1, max_k)
+                    ]
+            else:
+                doc_pos = (
+                    torch.arange(tick_offset, tick_offset + t_seq, device=input_ids.device)
+                    .unsqueeze(0)
+                    .expand(b_sz, t_seq)
+                )
+
+        # Block MSAR state tracking: O(N*d) cumulative checkpoints [b_0=e_esc, H_b1, ...]
+        msar_boundary_set = set(self.msar_boundaries) if self.msar_mixers is not None else set()
+        msar_checkpoints: list[torch.Tensor] = (
+            [esc_emb if esc_emb is not None else x_streams] if self.msar_mixers is not None else []
+        )
+        msar_present: list[torch.Tensor | None] | None = (
+            [None] * (len(self.blocks) + 1) if (self.msar_mixers is not None and use_cache) else None
         )
 
         # Precompute Dory 2.0 loop conditioning vectors per pass (for core & output blocks)
@@ -1074,7 +1403,7 @@ class ConsiderForOmniLM(_BaseModel):
                 and not is_flex_mask
             ):
                 return _grad_checkpoint(
-                    blk, x_cur, tick_offset, l_mask, None, False, v0_arg, ret_v, r_scale, rope_cos_sin, None, False, False, l_cond_vec, use_reentrant=False
+                    blk, x_cur, tick_offset, l_mask, None, False, v0_arg, ret_v, r_scale, rope_cos_sin, None, False, False, l_cond_vec, esc_arg, doc_pos, partial_rope_cos_sin, use_reentrant=False
                 )
             return blk(
                 x_cur,
@@ -1090,9 +1419,35 @@ class ConsiderForOmniLM(_BaseModel):
                 return_kv=next_needs_kv,
                 is_flex_mask=is_flex_mask,
                 loop_cond_vec=l_cond_vec,
+                esc_emb=esc_arg,
+                doc_pos=doc_pos,
+                partial_rope_cos_sin=partial_rope_cos_sin,
             )
 
         for step_idx, (blk_idx, pass_idx, is_reentry, is_pass1_core_exit, is_last_pass_of_block) in enumerate(exec_sched):
+            if self.msar_mixers is not None and not is_reentry:
+                if blk_idx in msar_boundary_set:
+                    msar_checkpoints.append(x_streams)
+                if blk_idx > 0:
+                    h_buf = msar_past[blk_idx] if msar_past is not None else None
+                    if self.training and h_buf is None:
+                        # Activation-checkpoint BlockMsarMixer so 14 layers don't retain ~16GB of lag/conv intermediates!
+                        ckpts_in = list(msar_checkpoints) + [x_streams]
+                        mx_mod = self.msar_mixers[blk_idx]
+                        def _msar_ckpt_fn(*ts: torch.Tensor, _mx: BlockMsarMixer = mx_mod) -> torch.Tensor:
+                            return _mx(list(ts), same_doc_lags=same_doc_lags, hist_buf=None)[0]
+                        x_streams = _grad_checkpoint(_msar_ckpt_fn, *ckpts_in, use_reentrant=False)
+                        new_hb = None
+                    else:
+                        x_streams, new_hb = self.msar_mixers[blk_idx](
+                            msar_checkpoints + [x_streams],
+                            same_doc_lags=same_doc_lags,
+                            hist_buf=h_buf,
+                        )
+                    if msar_present is not None:
+                        msar_present[blk_idx] = new_hb
+                    if self.training and blk_idx in msar_boundary_set:
+                        attnres_rms_log.append(float(x_streams.detach().float().pow(2).mean().sqrt().item()))
             if blk_idx in boundary_to_mixer and not is_reentry:
                 assert self.attn_res_mixers is not None
                 if is_delta_res:
@@ -1208,6 +1563,26 @@ class ConsiderForOmniLM(_BaseModel):
                         x_p1 = self.attn_res_mixers[-1](p1_deltas)
                     pass1_hidden, pass1_logits = self._project_logits(x_p1, compute_logits=return_logits)
 
+        if self.msar_mixers is not None:
+            h_buf_f = msar_past[-1] if msar_past is not None else None
+            if self.training and h_buf_f is None:
+                ckpts_f = list(msar_checkpoints) + [x_streams]
+                mx_f = self.msar_mixers[-1]
+                def _msar_ckpt_final(*ts: torch.Tensor, _mx: BlockMsarMixer = mx_f) -> torch.Tensor:
+                    return _mx(list(ts), same_doc_lags=same_doc_lags, hist_buf=None)[0]
+                x_streams = _grad_checkpoint(_msar_ckpt_final, *ckpts_f, use_reentrant=False)
+                new_hb_f = None
+            else:
+                x_streams, new_hb_f = self.msar_mixers[-1](
+                    msar_checkpoints + [x_streams],
+                    same_doc_lags=same_doc_lags,
+                    hist_buf=h_buf_f,
+                )
+            if msar_present is not None:
+                msar_present[-1] = new_hb_f
+            if self.training:
+                attnres_rms_log.append(float(x_streams.detach().float().pow(2).mean().sqrt().item()))
+                self.last_attnres_rms = attnres_rms_log
         if is_delta_res:
             assert self.attn_res_mixers is not None
             block_states.append(x_streams - block_start)
@@ -1233,6 +1608,9 @@ class ConsiderForOmniLM(_BaseModel):
             last_blk = self.blocks[-1]
             for _ in range(extra_rule_steps):
                 x_streams = last_blk(x_streams, tick_offset=tick_offset, attn_mask=global_mask)
+
+        if use_cache and present_kvs is not None and msar_present is not None:
+            present_kvs.append(msar_present)  # type: ignore[arg-type]
 
         need_logits = return_logits or (labels is not None) or compute_audio
         hidden, text_logits = self._project_logits(x_streams, compute_logits=need_logits)
@@ -1478,6 +1856,12 @@ def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) 
             _put_linear(tensors, f"{p}.reslorb_ffn_up", blk.reslorb_ffn_up)
         if blk.attn_sink is not None:
             tensors[f"{p}.attn_sink"] = blk.attn_sink.detach().float().cpu().contiguous()
+        if blk.ssmax_raw is not None:
+            tensors[f"{p}.ssmax_raw"] = blk.ssmax_raw.detach().float().cpu().contiguous()
+        if blk.esc_attn_scale is not None:
+            tensors[f"{p}.esc_attn_scale"] = blk.esc_attn_scale.detach().float().cpu().contiguous()
+        if blk.esc_ffn_scale is not None:
+            tensors[f"{p}.esc_ffn_scale"] = blk.esc_ffn_scale.detach().float().cpu().contiguous()
         if blk.mhc2 is not None:
             tensors[f"{p}.mhc2.h_res"] = blk.mhc2.h_res_logits.detach().float().cpu().contiguous()
             tensors[f"{p}.mhc2.h_pre"] = blk.mhc2.h_pre_logits.detach().float().cpu().contiguous()
@@ -1505,6 +1889,13 @@ def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) 
                 tensors[f"attn_res.{mi}.key_norm.gamma"] = mx.key_norm.gamma.detach().float().cpu().contiguous()
             if hasattr(mx, "slot_bias"):
                 tensors[f"attn_res.{mi}.slot_bias"] = mx.slot_bias.detach().float().cpu().contiguous()
+    if model.msar_mixers is not None:
+        for mi, mx in enumerate(model.msar_mixers):
+            tensors[f"msar.{mi}.queries"] = mx.queries.detach().float().cpu().contiguous()
+            tensors[f"msar.{mi}.curr_bias"] = mx.curr_bias.detach().float().cpu().contiguous()
+            _put_linear(tensors, f"msar.{mi}.fuse_proj", mx.fuse_proj)
+            for ci, cw in enumerate(mx.conv_weights):
+                tensors[f"msar.{mi}.conv.{ci}"] = cw.detach().float().cpu().contiguous()
     if model.engram is not None:
         tensors["engram.table.weight"] = model.engram.table.weight.detach().float().cpu().contiguous()
         _put_linear(tensors, "engram.proj", model.engram.proj)
@@ -1598,6 +1989,12 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
                 _get_linear(tensors, f"{p}.reslorb_ffn_up", blk.reslorb_ffn_up)
             if blk.attn_sink is not None and f"{p}.attn_sink" in tensors:
                 blk.attn_sink.copy_(tensors[f"{p}.attn_sink"])
+            if blk.ssmax_raw is not None and f"{p}.ssmax_raw" in tensors:
+                blk.ssmax_raw.copy_(tensors[f"{p}.ssmax_raw"])
+            if blk.esc_attn_scale is not None and f"{p}.esc_attn_scale" in tensors:
+                blk.esc_attn_scale.copy_(tensors[f"{p}.esc_attn_scale"])
+            if blk.esc_ffn_scale is not None and f"{p}.esc_ffn_scale" in tensors:
+                blk.esc_ffn_scale.copy_(tensors[f"{p}.esc_ffn_scale"])
             if blk.mhc2 is not None:
                 blk.mhc2.h_res_logits.copy_(tensors[f"{p}.mhc2.h_res"])
                 blk.mhc2.h_pre_logits.copy_(tensors[f"{p}.mhc2.h_pre"])
@@ -1626,6 +2023,17 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
                     mx.key_norm.gamma.copy_(tensors[f"attn_res.{mi}.key_norm.gamma"])
                 if hasattr(mx, "slot_bias") and f"attn_res.{mi}.slot_bias" in tensors:
                     mx.slot_bias.copy_(tensors[f"attn_res.{mi}.slot_bias"])
+        if model.msar_mixers is not None:
+            for mi, mx in enumerate(model.msar_mixers):
+                if f"msar.{mi}.queries" in tensors:
+                    mx.queries.copy_(tensors[f"msar.{mi}.queries"])
+                if f"msar.{mi}.curr_bias" in tensors:
+                    mx.curr_bias.copy_(tensors[f"msar.{mi}.curr_bias"])
+                if f"msar.{mi}.fuse_proj.weight" in tensors:
+                    _get_linear(tensors, f"msar.{mi}.fuse_proj", mx.fuse_proj)
+                for ci, cw in enumerate(mx.conv_weights):
+                    if f"msar.{mi}.conv.{ci}" in tensors:
+                        cw.copy_(tensors[f"msar.{mi}.conv.{ci}"])
         if model.engram is not None and "engram.table.weight" in tensors:
             model.engram.table.weight.copy_(tensors["engram.table.weight"])
             _get_linear(tensors, "engram.proj", model.engram.proj)
