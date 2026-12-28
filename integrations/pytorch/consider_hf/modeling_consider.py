@@ -1098,7 +1098,8 @@ class ConsiderForOmniLM(_BaseModel):
                 if is_delta_res:
                     block_states.append(x_streams - block_start)
                     x_streams = self.attn_res_mixers[boundary_to_mixer[blk_idx]](block_states)
-                    attnres_rms_log.append(float(x_streams.detach().float().pow(2).mean().sqrt().item()))
+                    if self.training:
+                        attnres_rms_log.append(float(x_streams.detach().float().pow(2).mean().sqrt().item()))
                     block_start = x_streams
                 elif is_legacy_res:
                     block_states.append(x_streams)
@@ -1211,7 +1212,8 @@ class ConsiderForOmniLM(_BaseModel):
             assert self.attn_res_mixers is not None
             block_states.append(x_streams - block_start)
             x_streams = self.attn_res_mixers[-1](block_states)
-            attnres_rms_log.append(float(x_streams.detach().float().pow(2).mean().sqrt().item()))
+            if self.training:
+                attnres_rms_log.append(float(x_streams.detach().float().pow(2).mean().sqrt().item()))
         elif is_legacy_res:
             assert self.attn_res_mixers is not None
             block_states.append(x_streams)

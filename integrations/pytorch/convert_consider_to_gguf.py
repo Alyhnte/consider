@@ -1,0 +1,221 @@
+"""1:1 SafeTensors -> GGUF Converter for `consider` V7/V8/V9 (for custom llama.cpp `consider` arch).
+
+Converts any trained `consider` checkpoint (`model.safetensors` + `config.json`) + `tokenizer.json`
+into a native `.gguf` file (`f16` or `f32`, ready for `llama-quantize` into `Q8_0` / `Q4_K_M`,
+`llama-bench`, `llama-cli`, `llama-perplexity`, and `llama-server` on Vulkan / ROCm HIP / CPU).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+from safetensors.numpy import load_file
+
+GGUF_PY = Path(r"B:\llama.cpp-consider\gguf-py")
+if str(GGUF_PY) not in sys.path:
+    sys.path.insert(0, str(GGUF_PY))
+
+import gguf  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from consider_hf.configuration_consider import ConsiderConfig  # noqa: E402
+from eval_bilgem import PyMorphBpeTokenizer  # noqa: E402
+
+
+def _gpt2_bytes_to_unicode() -> dict[int, str]:
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {b: chr(c) for b, c in zip(bs, cs)}
+
+
+def _build_gpt2_vocab(tok_path: Path) -> tuple[list[str], list[int], list[str]]:
+    tok = PyMorphBpeTokenizer(tok_path)
+    b2u = _gpt2_bytes_to_unicode()
+    tokens: list[str] = []
+    tok_types: list[int] = []
+    for tid in range(tok.vocab_size):
+        if tid in tok.specials:
+            tokens.append(tok.specials[tid])
+            tok_types.append(int(gguf.TokenType.CONTROL))
+        elif tid in tok.id_to_bytes:
+            raw = tok.id_to_bytes[tid]
+            tokens.append("".join(b2u[b] for b in raw))
+            tok_types.append(int(gguf.TokenType.NORMAL))
+        else:
+            tokens.append(f"<|unused_{tid}|>")
+            tok_types.append(int(gguf.TokenType.UNUSED))
+
+    merges: list[str] = []
+    for a, b, _c in tok.merges:
+        sa = tokens[a]
+        sb = tokens[b]
+        merges.append(f"{sa} {sb}")
+    return tokens, tok_types, merges
+
+
+def _attn_res_boundaries(cfg: ConsiderConfig) -> list[int]:
+    if cfg.attn_res_blocks <= 0:
+        return []
+    b_cnt = max(2, int(cfg.attn_res_blocks))
+    if (
+        cfg.core_loops >= 2
+        and 0 < cfg.core_start < cfg.core_end < cfg.num_layers
+        and (cfg.core_end - cfg.core_start) >= 2
+    ):
+        mid = (cfg.core_start + cfg.core_end) // 2
+        return sorted({cfg.core_start, mid, cfg.core_end})
+    bounds = sorted({int(round(k * cfg.num_layers / b_cnt)) for k in range(1, b_cnt)})
+    return [x for x in bounds if 0 < x < cfg.num_layers]
+
+
+def convert_consider_to_gguf(
+    ckpt_dir: Path,
+    tok_path: Path,
+    out_path: Path,
+    out_type: str = "f16",
+) -> Path:
+    cfg = ConsiderConfig.from_rust_json(ckpt_dir / "config.json")
+    tensors = load_file(str(ckpt_dir / "model.safetensors"))
+
+    ftype = gguf.LlamaFileType.MOSTLY_F16 if out_type == "f16" else gguf.LlamaFileType.ALL_F32
+    w_dtype = np.float16 if out_type == "f16" else np.float32
+
+    arch = "consider"
+    writer = gguf.GGUFWriter(str(out_path), arch=arch)
+    writer.add_name(ckpt_dir.name)
+    writer.add_file_type(ftype)
+    writer.add_quantization_version(gguf.GGML_QUANT_VERSION)
+
+    head_dim = cfg.d_model // cfg.num_heads
+    writer.add_context_length(cfg.max_seq_len)
+    writer.add_embedding_length(cfg.d_model)
+    writer.add_block_count(cfg.num_layers)
+    writer.add_feed_forward_length(cfg.ffn_dim)
+    writer.add_head_count(cfg.num_heads)
+    writer.add_head_count_kv(cfg.num_kv_heads)
+    writer.add_key_length(head_dim)
+    writer.add_value_length(head_dim)
+    writer.add_layer_norm_rms_eps(1e-6)
+    writer.add_rope_dimension_count(head_dim)
+    writer.add_rope_freq_base(float(cfg.rope_theta))
+
+    if cfg.logit_softcap > 0.0:
+        writer.add_float32(f"{arch}.final_logit_softcapping", float(cfg.logit_softcap))
+    if cfg.reslorb_rank > 0:
+        writer.add_uint32(f"{arch}.reslorb_rank", int(cfg.reslorb_rank))
+    if cfg.sliding_window > 0:
+        writer.add_uint32(f"{arch}.attention.sliding_window", int(cfg.sliding_window))
+        swa_pattern = [
+            not ((cfg.nope_every > 0) and ((il + 1) % cfg.nope_every == 0))
+            for il in range(cfg.num_layers)
+        ]
+        writer.add_array(f"{arch}.attention.sliding_window_pattern", swa_pattern)
+
+    # Tokenizer metadata
+    tokens, tok_types, merges = _build_gpt2_vocab(tok_path)
+    writer.add_tokenizer_model("gpt2")
+    writer.add_tokenizer_pre("default")
+    writer.add_token_list(tokens)
+    writer.add_token_types(tok_types)
+    writer.add_token_merges(merges)
+    writer.add_bos_token_id(PyMorphBpeTokenizer.BOS)
+    writer.add_eos_token_id(PyMorphBpeTokenizer.EOS)
+    writer.add_pad_token_id(0)
+    writer.add_add_bos_token(True)
+
+    def add_w(gguf_name: str, src_key: str, force_f32: bool = False) -> None:
+        arr = tensors[src_key]
+        if force_f32 or arr.ndim <= 1:
+            arr = arr.astype(np.float32, copy=False)
+        else:
+            arr = arr.astype(w_dtype, copy=False)
+        writer.add_tensor(gguf_name, arr)
+
+    add_w("token_embd.weight", "text_embed.weight")
+    add_w("output_norm.weight", "final_norm.gamma", force_f32=True)
+    if (not cfg.tie_word_embeddings) and ("lm_head.weight" in tensors):
+        add_w("output.weight", "lm_head.weight")
+
+    bounds = _attn_res_boundaries(cfg)
+    bound_to_mi = {b: mi for mi, b in enumerate(bounds)}
+    if cfg.attn_res_blocks > 0 and cfg.attn_res_mode == "delta":
+        final_key = f"attn_res.{len(bounds)}.query"
+        if final_key in tensors:
+            add_w("output_attn_res_query.weight", final_key, force_f32=True)
+
+    for i in range(cfg.num_layers):
+        p = f"blocks.{i}"
+        add_w(f"blk.{i}.attn_norm.weight", f"{p}.norm1.gamma", force_f32=True)
+        add_w(f"blk.{i}.ffn_norm.weight", f"{p}.norm2.gamma", force_f32=True)
+        if f"{p}.post_norm1.gamma" in tensors:
+            add_w(f"blk.{i}.post_attention_norm.weight", f"{p}.post_norm1.gamma", force_f32=True)
+        if f"{p}.post_norm2.gamma" in tensors:
+            add_w(f"blk.{i}.post_ffw_norm.weight", f"{p}.post_norm2.gamma", force_f32=True)
+
+        add_w(f"blk.{i}.attn_q.weight", f"{p}.w_q.weight")
+        add_w(f"blk.{i}.attn_k.weight", f"{p}.w_k.weight")
+        add_w(f"blk.{i}.attn_v.weight", f"{p}.w_v.weight")
+        add_w(f"blk.{i}.attn_output.weight", f"{p}.w_o.weight")
+
+        if f"{p}.q_norm.gamma" in tensors:
+            add_w(f"blk.{i}.attn_q_norm.weight", f"{p}.q_norm.gamma", force_f32=True)
+        if f"{p}.k_norm.gamma" in tensors:
+            add_w(f"blk.{i}.attn_k_norm.weight", f"{p}.k_norm.gamma", force_f32=True)
+        if f"{p}.attn_gate.weight" in tensors:
+            add_w(f"blk.{i}.attn_gate.weight", f"{p}.attn_gate.weight")
+        if f"{p}.attn_gate.bias" in tensors:
+            add_w(f"blk.{i}.attn_gate.bias", f"{p}.attn_gate.bias", force_f32=True)
+        if f"{p}.attn_sink" in tensors:
+            add_w(f"blk.{i}.attn_sinks.weight", f"{p}.attn_sink", force_f32=True)
+
+        add_w(f"blk.{i}.ffn_gate.weight", f"{p}.ffn_gate.weight")
+        add_w(f"blk.{i}.ffn_up.weight", f"{p}.ffn_up.weight")
+        add_w(f"blk.{i}.ffn_down.weight", f"{p}.ffn_down.weight")
+
+        if f"{p}.reslorb_down.weight" in tensors:
+            add_w(f"blk.{i}.reslorb_down.weight", f"{p}.reslorb_down.weight")
+        if f"{p}.reslorb_up.weight" in tensors:
+            add_w(f"blk.{i}.reslorb_up.weight", f"{p}.reslorb_up.weight")
+        if i in bound_to_mi:
+            q_key = f"attn_res.{bound_to_mi[i]}.query"
+            if q_key in tensors:
+                add_w(f"blk.{i}.attn_res_query.weight", q_key, force_f32=True)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    print(f"[convert_consider_to_gguf] Wrote {out_path} ({out_path.stat().st_size / 1e6:.2f} MB, type={out_type})")
+    return out_path
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt", type=Path, required=True)
+    ap.add_argument("--tokenizer", type=Path, default=Path(r"B:\consider_runs_1b\tokenizer.json"))
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--outtype", choices=("f16", "f32"), default="f16")
+    args = ap.parse_args()
+    convert_consider_to_gguf(args.ckpt, args.tokenizer, args.out, args.outtype)
+
+
+if __name__ == "__main__":
+    main()
