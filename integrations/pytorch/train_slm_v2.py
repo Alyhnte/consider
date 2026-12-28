@@ -393,13 +393,30 @@ def main() -> None:
     tok = PyMorphBpeTokenizer(args.tokenizer)
     doc_mask = not args.no_doc_mask
 
-    if args.resume is not None and (args.resume / "model.safetensors").is_file():
-        model = load_consider_lm_safetensors(args.resume)
-        cfg = model.config
-        print(f"[train_slm_v2] Resumed weights from `{args.resume}`", flush=True)
+    if args.preset == "mini-v4":
+        from experimental.modeling_consider_v4_dense import (
+            ConsiderV4DenseConfig,
+            ConsiderV4PureDenseLM,
+            load_v4_dense_safetensors,
+            save_v4_dense_safetensors,
+        )
+        if args.resume is not None and (args.resume / "model.safetensors").is_file():
+            model = load_v4_dense_safetensors(args.resume)
+            cfg = model.config
+            print(f"[train_slm_v2] Resumed isolated v4-pure-dense weights from `{args.resume}`", flush=True)
+        else:
+            cfg = ConsiderV4DenseConfig(vocab_size=tok.vocab_size)
+            model = ConsiderV4PureDenseLM(cfg)
+        save_fn = save_v4_dense_safetensors
     else:
-        cfg = ConsiderConfig.preset(args.preset, vocab_size=tok.vocab_size)
-        model = ConsiderForOmniLM(cfg)
+        if args.resume is not None and (args.resume / "model.safetensors").is_file():
+            model = load_consider_lm_safetensors(args.resume)
+            cfg = model.config
+            print(f"[train_slm_v2] Resumed weights from `{args.resume}`", flush=True)
+        else:
+            cfg = ConsiderConfig.preset(args.preset, vocab_size=tok.vocab_size)
+            model = ConsiderForOmniLM(cfg)
+        save_fn = save_consider_lm_safetensors
 
     model.use_grad_checkpointing = args.grad_ckpt
     model = model.to(device)
@@ -408,8 +425,11 @@ def main() -> None:
         f"[train_slm_v2] device={device} ({torch.cuda.get_device_name(0) if use_bf16 else 'CPU'}) "
         f"| preset={args.preset} | params={total_params/1e6:.2f}M "
         f"(d={cfg.d_model}, L={cfg.num_layers}, H={cfg.num_heads}, kv={cfg.num_kv_heads}, "
-        f"ffn={cfg.ffn_dim}, mhc={cfg.mhc_streams}, cms={cfg.use_cms}, qknorm={cfg.use_qk_norm}, "
-        f"tied={cfg.tie_word_embeddings}, softcap={cfg.logit_softcap}, mtp={cfg.use_mtp}) "
+        f"ffn={cfg.ffn_dim}, mhc={getattr(cfg, 'mhc_streams', 1)}, cms={getattr(cfg, 'use_cms', False)}, "
+        f"qknorm={getattr(cfg, 'use_qk_norm', True)}, tied={cfg.tie_word_embeddings}, "
+        f"softcap={cfg.logit_softcap}, mtp={cfg.use_mtp}, "
+        f"valres={getattr(cfg, 'use_value_residual', True)}, gate={getattr(cfg, 'use_gated_attn', False)}, "
+        f"engram={getattr(cfg, 'engram_buckets', 0)}, loops={getattr(cfg, 'core_loops', 1)}) "
         f"| opt={args.optimizer} sched={args.schedule} doc_mask={doc_mask} grad_ckpt={args.grad_ckpt}",
         flush=True,
     )
@@ -472,7 +492,7 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     def save_checkpoint(step_num: int, save_opt: bool = True) -> None:
-        save_consider_lm_safetensors(model, args.out_dir)
+        save_fn(model, args.out_dir)
         tmp_st = args.out_dir / "train_state.json.tmp"
         tmp_st.write_text(json.dumps({"step": step_num}, indent=2), encoding="utf-8")
         os.replace(tmp_st, args.out_dir / "train_state.json")

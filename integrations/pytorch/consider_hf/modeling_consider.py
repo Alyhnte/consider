@@ -121,12 +121,59 @@ class SinkhornMhcMixer(nn.Module):
         return mixed + delta.unsqueeze(1) * post
 
 
-class CognitiveBlock(nn.Module):
-    """Exact 1:1 PyTorch mirror of Rust `cognitive_lm::CognitiveBlock` + v2 upgrades (GQA, QK-Norm, KV-Cache, Doc-Mask)."""
+class HashEngramTable(nn.Module):
+    """O(1) Bigram+Trigram Hash Engram Static Base Lookup (DeepSeek Engram / Consider r_0).
 
-    def __init__(self, cfg: ConsiderConfig) -> None:
+    Offloads frequent surface n-grams into a lightweight hash table so deep Transformer
+    layers focus their parameters on reasoning rather than rote memorization.
+    """
+
+    def __init__(self, num_buckets: int, engram_dim: int, d_model: int) -> None:
+        super().__init__()
+        self.num_buckets = int(num_buckets)
+        self.table = nn.Embedding(self.num_buckets, engram_dim)
+        self.proj = nn.Linear(engram_dim, d_model, bias=False)
+        self.gate = nn.Linear(d_model, d_model, bias=True)
+        self.norm = RmsNorm(d_model)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        hidden: torch.Tensor,
+        prev_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        b, t = input_ids.shape
+        device = input_ids.device
+        if prev_ids is not None:
+            # prev_ids has shape [B, 2] containing [tok_{t-2}, tok_{t-1}]
+            full = torch.cat([prev_ids, input_ids], dim=1)
+            t_m1 = full[:, 1 : 1 + t]
+            t_m2 = full[:, 0:t]
+        else:
+            zeros1 = torch.zeros((b, 1), dtype=input_ids.dtype, device=device)
+            zeros2 = torch.zeros((b, 2), dtype=input_ids.dtype, device=device)
+            t_m1 = torch.cat([zeros1, input_ids[:, :-1]], dim=1)
+            t_m2 = torch.cat([zeros2, input_ids[:, :-2]], dim=1) if t > 1 else torch.zeros_like(input_ids)
+
+        # Two deterministic odd-prime multiplicative hashes (bigram + trigram)
+        h2 = ((t_m1 * 1_000_003) ^ (input_ids * 1_000_033)) & 0x7FFF_FFFF
+        h3 = ((t_m2 * 1_000_037) ^ (t_m1 * 1_000_039) ^ (input_ids * 1_000_081)) & 0x7FFF_FFFF
+        idx2 = h2 % self.num_buckets
+        idx3 = h3 % self.num_buckets
+
+        e = 0.5 * (self.table(idx2) + self.table(idx3))
+        val = self.norm(self.proj(e))
+        gate = torch.sigmoid(self.gate(hidden))
+        return hidden + gate * val
+
+
+class CognitiveBlock(nn.Module):
+    """Exact 1:1 PyTorch mirror of Rust `cognitive_lm::CognitiveBlock` + v2/v3 upgrades."""
+
+    def __init__(self, cfg: ConsiderConfig, layer_idx: int = 0) -> None:
         super().__init__()
         d = cfg.d_model
+        self.layer_idx = layer_idx
         self.num_heads = cfg.num_heads
         self.num_kv_heads = cfg.num_kv_heads
         self.head_dim = d // cfg.num_heads
@@ -135,6 +182,8 @@ class CognitiveBlock(nn.Module):
         self.use_qk_norm = cfg.use_qk_norm
         self.use_cms = cfg.use_cms
         self.mhc_streams = cfg.mhc_streams
+        self.use_value_residual = cfg.use_value_residual and (layer_idx > 0)
+        self.use_gated_attn = cfg.use_gated_attn
 
         self.norm1 = RmsNorm(d)
         self.w_q = nn.Linear(d, d, bias=False)
@@ -143,6 +192,8 @@ class CognitiveBlock(nn.Module):
         self.w_o = nn.Linear(d, d, bias=False)
         self.q_norm = RmsNorm(self.head_dim) if self.use_qk_norm else None
         self.k_norm = RmsNorm(self.head_dim) if self.use_qk_norm else None
+        self.v_res_logit = nn.Parameter(torch.tensor(-1.5)) if self.use_value_residual else None
+        self.attn_gate = nn.Linear(d, self.num_heads, bias=True) if self.use_gated_attn else None
 
         self.cms_proj = nn.Linear(d, d, bias=True) if self.use_cms else None
         self.cms_gate = nn.Linear(d, d, bias=True) if self.use_cms else None
@@ -167,14 +218,21 @@ class CognitiveBlock(nn.Module):
         attn_mask: torch.Tensor | None = None,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         use_cache: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        v0: torch.Tensor | None = None,
+        return_v: bool = False,
+    ) -> Any:
         h_in = self.mhc1.read_stream(x_streams) if self.mhc1 is not None else x_streams
         h_norm = self.norm1(h_in)
         b, t, d = h_norm.shape
 
         q = self.w_q(h_norm).view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.w_k(h_norm).view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        v = self.w_v(h_norm).view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v_raw = self.w_v(h_norm).view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
+
+        v = v_raw
+        if self.v_res_logit is not None and v0 is not None:
+            lam = torch.sigmoid(self.v_res_logit).to(v.dtype)
+            v = (1.0 - lam) * v + lam * v0
 
         if self.q_norm is not None and self.k_norm is not None:
             q = self.q_norm(q)
@@ -194,20 +252,10 @@ class CognitiveBlock(nn.Module):
 
         if q.device.type == "cuda" and (self.training or attn_mask is not None or past_kv is not None):
             if attn_mask is not None:
-                ctx = (
-                    F.scaled_dot_product_attention(q, k_att, v_att, attn_mask=attn_mask, is_causal=False)
-                    .transpose(1, 2)
-                    .contiguous()
-                    .view(b, t, d)
-                )
+                ctx_h = F.scaled_dot_product_attention(q, k_att, v_att, attn_mask=attn_mask, is_causal=False)
             else:
-                ctx = (
-                    F.scaled_dot_product_attention(
-                        q, k_att, v_att, is_causal=(t > 1 and past_kv is None)
-                    )
-                    .transpose(1, 2)
-                    .contiguous()
-                    .view(b, t, d)
+                ctx_h = F.scaled_dot_product_attention(
+                    q, k_att, v_att, is_causal=(t > 1 and past_kv is None)
                 )
         else:
             scores = torch.matmul(q, k_att.transpose(-2, -1)) / math.sqrt(self.head_dim)
@@ -224,7 +272,13 @@ class CognitiveBlock(nn.Module):
                 scores = scores + mask.view(1, 1, t, t)
 
             attn = F.softmax(scores, dim=-1)
-            ctx = torch.matmul(attn, v_att).transpose(1, 2).contiguous().view(b, t, d)
+            ctx_h = torch.matmul(attn, v_att)
+
+        if self.attn_gate is not None:
+            g = torch.sigmoid(self.attn_gate(h_norm)).transpose(1, 2).unsqueeze(-1)  # [B, H, T, 1]
+            ctx_h = ctx_h * g
+
+        ctx = ctx_h.transpose(1, 2).contiguous().view(b, t, d)
         attn_out = self.w_o(ctx)
 
         if self.cms_proj is not None and self.cms_gate is not None:
@@ -244,6 +298,10 @@ class CognitiveBlock(nn.Module):
             f_out = self.ffn_down(F.silu(self.ffn_gate(f_in)) * self.ffn_up(f_in))
             x_out = x_mid + f_out
 
+        if return_v and use_cache and present_kv is not None:
+            return x_out, present_kv, v_raw
+        if return_v:
+            return x_out, v_raw
         if use_cache and present_kv is not None:
             return x_out, present_kv
         return x_out
@@ -300,7 +358,12 @@ class ConsiderForOmniLM(_BaseModel):
         self.agent_audio_embeds = nn.ModuleList(
             [nn.Embedding(config.audio_vocab_size, config.d_model) for _ in range(config.num_audio_codebooks)]
         )
-        self.blocks = nn.ModuleList([CognitiveBlock(config) for _ in range(config.num_layers)])
+        self.blocks = nn.ModuleList([CognitiveBlock(config, layer_idx=i) for i in range(config.num_layers)])
+        self.engram = (
+            HashEngramTable(config.engram_buckets, config.engram_dim, config.d_model)
+            if config.engram_buckets > 0
+            else None
+        )
         self.final_norm = RmsNorm(config.d_model)
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
         if config.tie_word_embeddings:
@@ -330,6 +393,13 @@ class ConsiderForOmniLM(_BaseModel):
             nn.init.normal_(blk.ffn_down.weight, mean=0.0, std=res_std)
             if blk.cms_proj is not None:
                 nn.init.normal_(blk.cms_proj.weight, mean=0.0, std=res_std)
+            if blk.attn_gate is not None:
+                nn.init.zeros_(blk.attn_gate.weight)
+                nn.init.constant_(blk.attn_gate.bias, 2.0)  # sigmoid(2) ~ 0.88 near identity at init
+        if self.engram is not None:
+            nn.init.normal_(self.engram.proj.weight, mean=0.0, std=res_std)
+            nn.init.zeros_(self.engram.gate.weight)
+            nn.init.constant_(self.engram.gate.bias, -2.0)  # gentle ramp-in for O(1) engram
         if self.config.tie_word_embeddings:
             self.lm_head.weight = self.text_embed.weight
 
@@ -373,18 +443,31 @@ class ConsiderForOmniLM(_BaseModel):
         if vision_embeds is not None:
             fused = fused + vision_embeds
 
+        engram_prev = None
+        if past_key_values is not None and len(past_key_values) > len(self.blocks):
+            engram_prev = past_key_values[-1][0]  # [B, 2] last two token ids
+        if self.engram is not None:
+            fused = self.engram(input_ids, fused, prev_ids=engram_prev)
+
         if self.config.mhc_streams > 1:
             x_streams = fused.unsqueeze(1).expand(-1, self.config.mhc_streams, -1, -1).contiguous()
         else:
             x_streams = fused
 
         present_kvs: list[tuple[torch.Tensor, torch.Tensor]] | None = [] if use_cache else None
+        v0: torch.Tensor | None = None
+        need_v0 = self.config.use_value_residual
         for idx, blk in enumerate(self.blocks):
             layer_past = past_key_values[idx] if past_key_values is not None else None
+            ret_v = need_v0 and idx == 0
             if self.use_grad_checkpointing and self.training and not use_cache:
-                x_streams = _grad_checkpoint(
-                    blk, x_streams, tick_offset, attn_mask, None, False, use_reentrant=False
+                res = _grad_checkpoint(
+                    blk, x_streams, tick_offset, attn_mask, None, False, v0, ret_v, use_reentrant=False
                 )
+                if ret_v:
+                    x_streams, v0 = res
+                else:
+                    x_streams = res
             else:
                 res = blk(
                     x_streams,
@@ -392,13 +475,31 @@ class ConsiderForOmniLM(_BaseModel):
                     attn_mask=attn_mask,
                     past_kv=layer_past,
                     use_cache=use_cache,
+                    v0=v0 if idx > 0 else None,
+                    return_v=ret_v,
                 )
-                if use_cache:
-                    x_streams, pkv = res  # type: ignore[misc]
+                if ret_v and use_cache:
+                    x_streams, pkv, v0 = res
+                    assert present_kvs is not None
+                    present_kvs.append(pkv)
+                elif ret_v:
+                    x_streams, v0 = res
+                elif use_cache:
+                    x_streams, pkv = res
                     assert present_kvs is not None
                     present_kvs.append(pkv)
                 else:
-                    x_streams = res  # type: ignore[assignment]
+                    x_streams = res
+
+        if use_cache and present_kvs is not None and self.engram is not None:
+            # Append [B, 2] last two token ids for exact KV-cache bigram/trigram Engram parity
+            if engram_prev is not None:
+                hist = torch.cat([engram_prev, input_ids], dim=1)
+            else:
+                zeros2 = torch.zeros((input_ids.shape[0], 2), dtype=input_ids.dtype, device=input_ids.device)
+                hist = torch.cat([zeros2, input_ids], dim=1)
+            last2 = hist[:, -2:].contiguous()
+            present_kvs.append((last2, last2))
 
         if extra_rule_steps > 0 and len(self.blocks) > 0 and not use_cache:
             last_blk = self.blocks[-1]
@@ -606,6 +707,10 @@ def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) 
         if blk.q_norm is not None and blk.k_norm is not None:
             tensors[f"{p}.q_norm.gamma"] = blk.q_norm.gamma.detach().float().cpu().contiguous()
             tensors[f"{p}.k_norm.gamma"] = blk.k_norm.gamma.detach().float().cpu().contiguous()
+        if blk.v_res_logit is not None:
+            tensors[f"{p}.v_res_logit"] = blk.v_res_logit.detach().float().cpu().contiguous()
+        if blk.attn_gate is not None:
+            _put_linear(tensors, f"{p}.attn_gate", blk.attn_gate)
         if blk.cms_proj is not None and blk.cms_gate is not None:
             _put_linear(tensors, f"{p}.cms_proj", blk.cms_proj)
             _put_linear(tensors, f"{p}.cms_gate", blk.cms_gate)
@@ -622,6 +727,11 @@ def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) 
             tensors[f"{p}.mhc2.h_post"] = blk.mhc2.h_post_logits.detach().float().cpu().contiguous()
 
     tensors["final_norm.gamma"] = model.final_norm.gamma.detach().float().cpu().contiguous()
+    if model.engram is not None:
+        tensors["engram.table.weight"] = model.engram.table.weight.detach().float().cpu().contiguous()
+        _put_linear(tensors, "engram.proj", model.engram.proj)
+        _put_linear(tensors, "engram.gate", model.engram.gate)
+        tensors["engram.norm.gamma"] = model.engram.norm.gamma.detach().float().cpu().contiguous()
     if not model.config.tie_word_embeddings:
         _put_linear(tensors, "lm_head", model.lm_head)
     if model.mtp_proj is not None and model.mtp_norm is not None:
@@ -670,6 +780,10 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
             if blk.q_norm is not None and blk.k_norm is not None:
                 blk.q_norm.gamma.copy_(tensors[f"{p}.q_norm.gamma"])
                 blk.k_norm.gamma.copy_(tensors[f"{p}.k_norm.gamma"])
+            if blk.v_res_logit is not None and f"{p}.v_res_logit" in tensors:
+                blk.v_res_logit.copy_(tensors[f"{p}.v_res_logit"])
+            if blk.attn_gate is not None and f"{p}.attn_gate.weight" in tensors:
+                _get_linear(tensors, f"{p}.attn_gate", blk.attn_gate)
             if blk.cms_proj is not None and blk.cms_gate is not None:
                 _get_linear(tensors, f"{p}.cms_proj", blk.cms_proj)
                 _get_linear(tensors, f"{p}.cms_gate", blk.cms_gate)
@@ -686,6 +800,11 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
                 blk.mhc2.h_post_logits.copy_(tensors[f"{p}.mhc2.h_post"])
 
         model.final_norm.gamma.copy_(tensors["final_norm.gamma"])
+        if model.engram is not None and "engram.table.weight" in tensors:
+            model.engram.table.weight.copy_(tensors["engram.table.weight"])
+            _get_linear(tensors, "engram.proj", model.engram.proj)
+            _get_linear(tensors, "engram.gate", model.engram.gate)
+            model.engram.norm.gamma.copy_(tensors["engram.norm.gamma"])
         if not cfg.tie_word_embeddings and "lm_head.weight" in tensors:
             _get_linear(tensors, "lm_head", model.lm_head)
         elif cfg.tie_word_embeddings:
@@ -928,6 +1047,11 @@ def save_consider_vision_safetensors(model: ConsiderVisionEncoder, out_dir: str 
         for nm in ("ffn_gate", "ffn_up", "ffn_down"):
             _put_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
     tensors["final_norm.gamma"] = model.final_norm.gamma.detach().float().cpu().contiguous()
+    if model.engram is not None:
+        tensors["engram.table.weight"] = model.engram.table.weight.detach().float().cpu().contiguous()
+        _put_linear(tensors, "engram.proj", model.engram.proj)
+        _put_linear(tensors, "engram.gate", model.engram.gate)
+        tensors["engram.norm.gamma"] = model.engram.norm.gamma.detach().float().cpu().contiguous()
     _put_linear(tensors, "out_proj", model.out_proj)
     _put_linear(tensors, "salience_head", model.salience_head)
     _put_linear(tensors, "recon_up", model.recon_up)
@@ -965,6 +1089,11 @@ def load_consider_vision_safetensors(in_dir: str | Path) -> ConsiderVisionEncode
             for nm in ("ffn_gate", "ffn_up", "ffn_down"):
                 _get_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
         model.final_norm.gamma.copy_(tensors["final_norm.gamma"])
+        if model.engram is not None and "engram.table.weight" in tensors:
+            model.engram.table.weight.copy_(tensors["engram.table.weight"])
+            _get_linear(tensors, "engram.proj", model.engram.proj)
+            _get_linear(tensors, "engram.gate", model.engram.gate)
+            model.engram.norm.gamma.copy_(tensors["engram.norm.gamma"])
         _get_linear(tensors, "out_proj", model.out_proj)
         _get_linear(tensors, "salience_head", model.salience_head)
         _get_linear(tensors, "recon_up", model.recon_up)

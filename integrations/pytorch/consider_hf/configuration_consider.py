@@ -40,6 +40,10 @@ class ConsiderConfig(_BaseConfig):
         logit_softcap: float = 0.0,
         use_mtp: bool = False,
         audio_embed_scale: float = 1.0,
+        use_value_residual: bool = False,
+        use_gated_attn: bool = False,
+        engram_buckets: int = 0,
+        engram_dim: int = 128,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -60,6 +64,10 @@ class ConsiderConfig(_BaseConfig):
         self.logit_softcap = float(logit_softcap)
         self.use_mtp = bool(use_mtp)
         self.audio_embed_scale = float(audio_embed_scale)
+        self.use_value_residual = bool(use_value_residual)
+        self.use_gated_attn = bool(use_gated_attn)
+        self.engram_buckets = int(engram_buckets)
+        self.engram_dim = int(engram_dim)
 
     def to_rust_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -83,6 +91,9 @@ class ConsiderConfig(_BaseConfig):
             or self.logit_softcap > 0.0
             or self.use_mtp
             or abs(self.audio_embed_scale - 1.0) > 1e-6
+            or self.use_value_residual
+            or self.use_gated_attn
+            or self.engram_buckets > 0
         ):
             out.update(
                 {
@@ -95,6 +106,15 @@ class ConsiderConfig(_BaseConfig):
                     "audio_embed_scale": self.audio_embed_scale,
                 }
             )
+            if self.use_value_residual or self.use_gated_attn or self.engram_buckets > 0:
+                out.update(
+                    {
+                        "use_value_residual": self.use_value_residual,
+                        "use_gated_attn": self.use_gated_attn,
+                        "engram_buckets": self.engram_buckets,
+                        "engram_dim": self.engram_dim,
+                    }
+                )
         return out
 
     @classmethod
@@ -124,6 +144,14 @@ class ConsiderConfig(_BaseConfig):
                 mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
                 use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
                 logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+            ),
+            "mini-v3": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2432,
+                mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=True, use_gated_attn=True,
+                engram_buckets=32_768, engram_dim=128,
             ),
             "small": dict(d_model=768, num_layers=12, num_heads=12, ffn_dim=2048, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048),
             "medium": dict(d_model=1024, num_layers=20, num_heads=16, ffn_dim=3072, num_audio_codebooks=8, depth_dim=512, max_seq_len=4096),
