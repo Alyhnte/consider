@@ -83,11 +83,20 @@ class SinkhornMhcMixer(nn.Module):
 
     def __init__(self, m: int) -> None:
         super().__init__()
+        self.m = m
         init = torch.zeros(m, m)
         init.fill_diagonal_(2.0)
+        # Small deterministic symmetry-breaking offsets prevent zero-gradient stream collapse
+        # when all streams start from identical input copies at Block 0.
+        if m > 1:
+            ramp = torch.linspace(-0.15, 0.15, m)
+            self.h_pre_logits = nn.Parameter(ramp.clone())
+            self.h_post_logits = nn.Parameter((-ramp).clone())
+            init = init + torch.diag(ramp * 0.5)
+        else:
+            self.h_pre_logits = nn.Parameter(torch.zeros(m))
+            self.h_post_logits = nn.Parameter(torch.zeros(m))
         self.h_res_logits = nn.Parameter(init)
-        self.h_pre_logits = nn.Parameter(torch.zeros(m))
-        self.h_post_logits = nn.Parameter(torch.zeros(m))
 
     def doubly_stochastic_h_res(self) -> torch.Tensor:
         p = torch.exp(torch.clamp(self.h_res_logits, -10.0, 10.0))
@@ -97,10 +106,14 @@ class SinkhornMhcMixer(nn.Module):
         return p
 
     def read_stream(self, x: torch.Tensor) -> torch.Tensor:
+        if self.m == 1:
+            return x[:, 0]
         w = F.softmax(self.h_pre_logits, dim=0).view(1, -1, 1, 1)
         return (x * w).sum(dim=1)
 
     def mix_and_inject(self, x: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+        if self.m == 1:
+            return x + delta.unsqueeze(1)
         b, m, t, d = x.shape
         h_res = self.doubly_stochastic_h_res().unsqueeze(0).expand(b, m, m)
         mixed = torch.bmm(h_res, x.reshape(b, m, t * d)).reshape(b, m, t, d)
@@ -109,51 +122,101 @@ class SinkhornMhcMixer(nn.Module):
 
 
 class CognitiveBlock(nn.Module):
-    """Exact 1:1 PyTorch mirror of Rust `cognitive_lm::CognitiveBlock`."""
+    """Exact 1:1 PyTorch mirror of Rust `cognitive_lm::CognitiveBlock` + v2 upgrades (GQA, QK-Norm, KV-Cache, Doc-Mask)."""
 
     def __init__(self, cfg: ConsiderConfig) -> None:
         super().__init__()
         d = cfg.d_model
         self.num_heads = cfg.num_heads
+        self.num_kv_heads = cfg.num_kv_heads
         self.head_dim = d // cfg.num_heads
+        self.kv_dim = self.num_kv_heads * self.head_dim
+        self.kv_groups = self.num_heads // self.num_kv_heads
+        self.use_qk_norm = cfg.use_qk_norm
+        self.use_cms = cfg.use_cms
+        self.mhc_streams = cfg.mhc_streams
 
         self.norm1 = RmsNorm(d)
         self.w_q = nn.Linear(d, d, bias=False)
-        self.w_k = nn.Linear(d, d, bias=False)
-        self.w_v = nn.Linear(d, d, bias=False)
+        self.w_k = nn.Linear(d, self.kv_dim, bias=False)
+        self.w_v = nn.Linear(d, self.kv_dim, bias=False)
         self.w_o = nn.Linear(d, d, bias=False)
-        self.cms_proj = nn.Linear(d, d, bias=True)
-        self.cms_gate = nn.Linear(d, d, bias=True)
-        self.mhc1 = SinkhornMhcMixer(cfg.mhc_streams)
+        self.q_norm = RmsNorm(self.head_dim) if self.use_qk_norm else None
+        self.k_norm = RmsNorm(self.head_dim) if self.use_qk_norm else None
+
+        self.cms_proj = nn.Linear(d, d, bias=True) if self.use_cms else None
+        self.cms_gate = nn.Linear(d, d, bias=True) if self.use_cms else None
+        self.mhc1 = SinkhornMhcMixer(cfg.mhc_streams) if self.mhc_streams > 1 else None
 
         self.norm2 = RmsNorm(d)
         self.ffn_gate = nn.Linear(d, cfg.ffn_dim, bias=False)
         self.ffn_up = nn.Linear(d, cfg.ffn_dim, bias=False)
         self.ffn_down = nn.Linear(cfg.ffn_dim, d, bias=False)
-        self.mhc2 = SinkhornMhcMixer(cfg.mhc_streams)
+        self.mhc2 = SinkhornMhcMixer(cfg.mhc_streams) if self.mhc_streams > 1 else None
 
-    def forward(self, x_streams: torch.Tensor, tick_offset: int = 0) -> torch.Tensor:
-        h_in = self.mhc1.read_stream(x_streams)
+    def _expand_kv(self, kv: torch.Tensor) -> torch.Tensor:
+        if self.kv_groups == 1:
+            return kv
+        b, n_kv, t, hd = kv.shape
+        return kv[:, :, None, :, :].expand(b, n_kv, self.kv_groups, t, hd).reshape(b, self.num_heads, t, hd)
+
+    def forward(
+        self,
+        x_streams: torch.Tensor,
+        tick_offset: int = 0,
+        attn_mask: torch.Tensor | None = None,
+        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        use_cache: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        h_in = self.mhc1.read_stream(x_streams) if self.mhc1 is not None else x_streams
         h_norm = self.norm1(h_in)
         b, t, d = h_norm.shape
 
         q = self.w_q(h_norm).view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
-        k = self.w_k(h_norm).view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
-        v = self.w_v(h_norm).view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.w_k(h_norm).view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.w_v(h_norm).view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
-        q = apply_tmrope(q, tick_offset)
-        k = apply_tmrope(k, tick_offset)
+        if self.q_norm is not None and self.k_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
 
-        if self.training and q.device.type == "cuda":
-            ctx = (
-                F.scaled_dot_product_attention(q, k, v, is_causal=(t > 1))
-                .transpose(1, 2)
-                .contiguous()
-                .view(b, t, d)
-            )
+        rope_offset = past_kv[0].shape[2] + tick_offset if past_kv is not None else tick_offset
+        q = apply_tmrope(q, rope_offset)
+        k = apply_tmrope(k, rope_offset)
+
+        if past_kv is not None:
+            k = torch.cat([past_kv[0], k], dim=2)
+            v = torch.cat([past_kv[1], v], dim=2)
+        present_kv = (k, v) if use_cache else None
+
+        k_att = self._expand_kv(k)
+        v_att = self._expand_kv(v)
+
+        if q.device.type == "cuda" and (self.training or attn_mask is not None or past_kv is not None):
+            if attn_mask is not None:
+                ctx = (
+                    F.scaled_dot_product_attention(q, k_att, v_att, attn_mask=attn_mask, is_causal=False)
+                    .transpose(1, 2)
+                    .contiguous()
+                    .view(b, t, d)
+                )
+            else:
+                ctx = (
+                    F.scaled_dot_product_attention(
+                        q, k_att, v_att, is_causal=(t > 1 and past_kv is None)
+                    )
+                    .transpose(1, 2)
+                    .contiguous()
+                    .view(b, t, d)
+                )
         else:
-            scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-            if t > 1:
+            scores = torch.matmul(q, k_att.transpose(-2, -1)) / math.sqrt(self.head_dim)
+            if attn_mask is not None:
+                if attn_mask.dtype == torch.bool:
+                    scores = scores.masked_fill(~attn_mask, -1e9)
+                else:
+                    scores = scores + attn_mask.to(scores.dtype)
+            elif t > 1 and past_kv is None:
                 mask = torch.triu(
                     torch.full((t, t), -1e9, device=scores.device, dtype=scores.dtype),
                     diagonal=1,
@@ -161,15 +224,29 @@ class CognitiveBlock(nn.Module):
                 scores = scores + mask.view(1, 1, t, t)
 
             attn = F.softmax(scores, dim=-1)
-            ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(b, t, d)
+            ctx = torch.matmul(attn, v_att).transpose(1, 2).contiguous().view(b, t, d)
         attn_out = self.w_o(ctx)
 
-        cms_out = torch.sigmoid(self.cms_gate(h_norm)) * torch.tanh(self.cms_proj(h_norm))
-        x_mid = self.mhc1.mix_and_inject(x_streams, attn_out + cms_out)
+        if self.cms_proj is not None and self.cms_gate is not None:
+            cms_out = torch.sigmoid(self.cms_gate(h_norm)) * torch.tanh(self.cms_proj(h_norm))
+            delta1 = attn_out + cms_out
+        else:
+            delta1 = attn_out
 
-        f_in = self.norm2(self.mhc2.read_stream(x_mid))
-        f_out = self.ffn_down(F.silu(self.ffn_gate(f_in)) * self.ffn_up(f_in))
-        return self.mhc2.mix_and_inject(x_mid, f_out)
+        if self.mhc1 is not None and self.mhc2 is not None:
+            x_mid = self.mhc1.mix_and_inject(x_streams, delta1)
+            f_in = self.norm2(self.mhc2.read_stream(x_mid))
+            f_out = self.ffn_down(F.silu(self.ffn_gate(f_in)) * self.ffn_up(f_in))
+            x_out = self.mhc2.mix_and_inject(x_mid, f_out)
+        else:
+            x_mid = x_streams + delta1
+            f_in = self.norm2(x_mid)
+            f_out = self.ffn_down(F.silu(self.ffn_gate(f_in)) * self.ffn_up(f_in))
+            x_out = x_mid + f_out
+
+        if use_cache and present_kv is not None:
+            return x_out, present_kv
+        return x_out
 
 
 class AcousticDepthHead(nn.Module):
@@ -226,9 +303,45 @@ class ConsiderForOmniLM(_BaseModel):
         self.blocks = nn.ModuleList([CognitiveBlock(config) for _ in range(config.num_layers)])
         self.final_norm = RmsNorm(config.d_model)
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
+        if config.tie_word_embeddings:
+            self.lm_head.weight = self.text_embed.weight
         self.depth_head = AcousticDepthHead(config)
         self.duplex_head = nn.Linear(config.d_model, 3)
+        self.mtp_norm = RmsNorm(config.d_model) if config.use_mtp else None
+        self.mtp_proj = (
+            nn.Linear(config.d_model * 2, config.d_model, bias=False) if config.use_mtp else None
+        )
         self.use_grad_checkpointing = False
+        self._init_consider_weights()
+
+    def _init_consider_weights(self) -> None:
+        """GPT/Llama-style std=0.02 init with 1/sqrt(2*L) residual output scaling."""
+        std = 0.02
+        res_std = std / math.sqrt(max(1, 2 * self.config.num_layers))
+        for mod in self.modules():
+            if isinstance(mod, nn.Linear):
+                nn.init.normal_(mod.weight, mean=0.0, std=std)
+                if mod.bias is not None:
+                    nn.init.zeros_(mod.bias)
+            elif isinstance(mod, nn.Embedding):
+                nn.init.normal_(mod.weight, mean=0.0, std=std)
+        for blk in self.blocks:
+            nn.init.normal_(blk.w_o.weight, mean=0.0, std=res_std)
+            nn.init.normal_(blk.ffn_down.weight, mean=0.0, std=res_std)
+            if blk.cms_proj is not None:
+                nn.init.normal_(blk.cms_proj.weight, mean=0.0, std=res_std)
+        if self.config.tie_word_embeddings:
+            self.lm_head.weight = self.text_embed.weight
+
+    @staticmethod
+    def build_doc_causal_mask(input_ids: torch.Tensor, bos_id: int = 1) -> torch.Tensor:
+        """Builds a `[B, 1, T, T]` boolean causal mask blocking attention across BOS document boundaries."""
+        b, t = input_ids.shape
+        device = input_ids.device
+        doc_ids = torch.cumsum((input_ids == bos_id).long(), dim=1)
+        same_doc = doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)  # [B, T, T]
+        causal = torch.tril(torch.ones((t, t), dtype=torch.bool, device=device)).unsqueeze(0)
+        return (same_doc & causal).unsqueeze(1)
 
     def forward(
         self,
@@ -241,37 +354,77 @@ class ConsiderForOmniLM(_BaseModel):
         duplex_labels: torch.Tensor | None = None,
         tick_offset: int = 0,
         extra_rule_steps: int = 0,
+        attn_mask: torch.Tensor | None = None,
+        past_key_values: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        use_cache: bool = False,
+        compute_audio: bool = True,
+        mtp_next_ids: torch.Tensor | None = None,
         **_kwargs: Any,
     ) -> dict[str, Any]:
         text_e = self.text_embed(input_ids)
         fused = text_e
+        a_scale = self.config.audio_embed_scale
         if user_audio_ids is not None:
             for emb, ids in zip(self.user_audio_embeds, user_audio_ids):
-                fused = fused + emb(ids)
+                fused = fused + emb(ids) * a_scale
         if agent_audio_ids is not None:
             for emb, ids in zip(self.agent_audio_embeds, agent_audio_ids):
-                fused = fused + emb(ids)
+                fused = fused + emb(ids) * a_scale
         if vision_embeds is not None:
             fused = fused + vision_embeds
 
-        x_streams = fused.unsqueeze(1).expand(-1, self.config.mhc_streams, -1, -1).contiguous()
-        for blk in self.blocks:
-            if self.use_grad_checkpointing and self.training:
+        if self.config.mhc_streams > 1:
+            x_streams = fused.unsqueeze(1).expand(-1, self.config.mhc_streams, -1, -1).contiguous()
+        else:
+            x_streams = fused
+
+        present_kvs: list[tuple[torch.Tensor, torch.Tensor]] | None = [] if use_cache else None
+        for idx, blk in enumerate(self.blocks):
+            layer_past = past_key_values[idx] if past_key_values is not None else None
+            if self.use_grad_checkpointing and self.training and not use_cache:
                 x_streams = _grad_checkpoint(
-                    blk, x_streams, tick_offset, use_reentrant=False
+                    blk, x_streams, tick_offset, attn_mask, None, False, use_reentrant=False
                 )
             else:
-                x_streams = blk(x_streams, tick_offset=tick_offset)
-        if extra_rule_steps > 0 and len(self.blocks) > 0:
+                res = blk(
+                    x_streams,
+                    tick_offset=tick_offset,
+                    attn_mask=attn_mask,
+                    past_kv=layer_past,
+                    use_cache=use_cache,
+                )
+                if use_cache:
+                    x_streams, pkv = res  # type: ignore[misc]
+                    assert present_kvs is not None
+                    present_kvs.append(pkv)
+                else:
+                    x_streams = res  # type: ignore[assignment]
+
+        if extra_rule_steps > 0 and len(self.blocks) > 0 and not use_cache:
             last_blk = self.blocks[-1]
             for _ in range(extra_rule_steps):
-                x_streams = last_blk(x_streams, tick_offset=tick_offset)
+                x_streams = last_blk(x_streams, tick_offset=tick_offset, attn_mask=attn_mask)
 
-        hidden = self.final_norm(x_streams.mean(dim=1))
+        hidden = self.final_norm(x_streams.mean(dim=1) if self.config.mhc_streams > 1 else x_streams)
         text_logits = self.lm_head(hidden)
+        if self.config.logit_softcap > 0.0:
+            cap = self.config.logit_softcap
+            text_logits = cap * torch.tanh(text_logits / cap)
+
+        mtp_logits = None
+        if self.mtp_proj is not None and self.mtp_norm is not None and mtp_next_ids is not None:
+            next_e = self.text_embed(mtp_next_ids.clamp(min=0))
+            mtp_h = self.mtp_norm(self.mtp_proj(torch.cat([hidden, next_e], dim=-1)))
+            mtp_logits = self.lm_head(mtp_h)
+            if self.config.logit_softcap > 0.0:
+                cap = self.config.logit_softcap
+                mtp_logits = cap * torch.tanh(mtp_logits / cap)
+
         duplex_probs = torch.sigmoid(self.duplex_head(hidden))
-        cond_emb = text_e if audio_labels is not None else self.text_embed(text_logits.argmax(dim=-1))
-        audio_logits = self.depth_head(hidden, cond_emb, audio_labels)
+        audio_logits = None
+        if compute_audio or audio_labels is not None:
+            cond_emb = text_e if audio_labels is not None else self.text_embed(text_logits.argmax(dim=-1))
+            audio_logits = self.depth_head(hidden, cond_emb, audio_labels)
 
         loss = None
         if labels is not None:
@@ -280,7 +433,7 @@ class ConsiderForOmniLM(_BaseModel):
                 labels.reshape(-1),
                 ignore_index=-100,
             )
-            if audio_labels is not None:
+            if audio_labels is not None and audio_logits is not None:
                 a_loss = sum(
                     F.cross_entropy(lg.reshape(-1, self.config.audio_vocab_size), tg.reshape(-1))
                     for lg, tg in zip(audio_logits, audio_labels)
@@ -292,9 +445,11 @@ class ConsiderForOmniLM(_BaseModel):
         return {
             "loss": loss,
             "logits": text_logits,
+            "mtp_logits": mtp_logits,
             "audio_logits": audio_logits,
             "duplex_probs": duplex_probs,
             "hidden_states": hidden,
+            "past_key_values": present_kvs,
         }
 
 
@@ -446,20 +601,32 @@ def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) 
     for l, blk in enumerate(model.blocks):
         p = f"blocks.{l}"
         tensors[f"{p}.norm1.gamma"] = blk.norm1.gamma.detach().float().cpu().contiguous()
-        for nm in ("w_q", "w_k", "w_v", "w_o", "cms_proj", "cms_gate"):
+        for nm in ("w_q", "w_k", "w_v", "w_o"):
             _put_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
-        tensors[f"{p}.mhc1.h_res"] = blk.mhc1.h_res_logits.detach().float().cpu().contiguous()
-        tensors[f"{p}.mhc1.h_pre"] = blk.mhc1.h_pre_logits.detach().float().cpu().contiguous()
-        tensors[f"{p}.mhc1.h_post"] = blk.mhc1.h_post_logits.detach().float().cpu().contiguous()
+        if blk.q_norm is not None and blk.k_norm is not None:
+            tensors[f"{p}.q_norm.gamma"] = blk.q_norm.gamma.detach().float().cpu().contiguous()
+            tensors[f"{p}.k_norm.gamma"] = blk.k_norm.gamma.detach().float().cpu().contiguous()
+        if blk.cms_proj is not None and blk.cms_gate is not None:
+            _put_linear(tensors, f"{p}.cms_proj", blk.cms_proj)
+            _put_linear(tensors, f"{p}.cms_gate", blk.cms_gate)
+        if blk.mhc1 is not None:
+            tensors[f"{p}.mhc1.h_res"] = blk.mhc1.h_res_logits.detach().float().cpu().contiguous()
+            tensors[f"{p}.mhc1.h_pre"] = blk.mhc1.h_pre_logits.detach().float().cpu().contiguous()
+            tensors[f"{p}.mhc1.h_post"] = blk.mhc1.h_post_logits.detach().float().cpu().contiguous()
         tensors[f"{p}.norm2.gamma"] = blk.norm2.gamma.detach().float().cpu().contiguous()
         for nm in ("ffn_gate", "ffn_up", "ffn_down"):
             _put_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
-        tensors[f"{p}.mhc2.h_res"] = blk.mhc2.h_res_logits.detach().float().cpu().contiguous()
-        tensors[f"{p}.mhc2.h_pre"] = blk.mhc2.h_pre_logits.detach().float().cpu().contiguous()
-        tensors[f"{p}.mhc2.h_post"] = blk.mhc2.h_post_logits.detach().float().cpu().contiguous()
+        if blk.mhc2 is not None:
+            tensors[f"{p}.mhc2.h_res"] = blk.mhc2.h_res_logits.detach().float().cpu().contiguous()
+            tensors[f"{p}.mhc2.h_pre"] = blk.mhc2.h_pre_logits.detach().float().cpu().contiguous()
+            tensors[f"{p}.mhc2.h_post"] = blk.mhc2.h_post_logits.detach().float().cpu().contiguous()
 
     tensors["final_norm.gamma"] = model.final_norm.gamma.detach().float().cpu().contiguous()
-    _put_linear(tensors, "lm_head", model.lm_head)
+    if not model.config.tie_word_embeddings:
+        _put_linear(tensors, "lm_head", model.lm_head)
+    if model.mtp_proj is not None and model.mtp_norm is not None:
+        tensors["mtp_norm.gamma"] = model.mtp_norm.gamma.detach().float().cpu().contiguous()
+        _put_linear(tensors, "mtp_proj", model.mtp_proj)
     _put_linear(tensors, "depth.in_proj", model.depth_head.in_proj)
     for k in range(len(model.depth_head.stage_heads)):
         tensors[f"depth.embed.{k}.weight"] = (
@@ -498,20 +665,34 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
         for l, blk in enumerate(model.blocks):
             p = f"blocks.{l}"
             blk.norm1.gamma.copy_(tensors[f"{p}.norm1.gamma"])
-            for nm in ("w_q", "w_k", "w_v", "w_o", "cms_proj", "cms_gate"):
+            for nm in ("w_q", "w_k", "w_v", "w_o"):
                 _get_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
-            blk.mhc1.h_res_logits.copy_(tensors[f"{p}.mhc1.h_res"])
-            blk.mhc1.h_pre_logits.copy_(tensors[f"{p}.mhc1.h_pre"])
-            blk.mhc1.h_post_logits.copy_(tensors[f"{p}.mhc1.h_post"])
+            if blk.q_norm is not None and blk.k_norm is not None:
+                blk.q_norm.gamma.copy_(tensors[f"{p}.q_norm.gamma"])
+                blk.k_norm.gamma.copy_(tensors[f"{p}.k_norm.gamma"])
+            if blk.cms_proj is not None and blk.cms_gate is not None:
+                _get_linear(tensors, f"{p}.cms_proj", blk.cms_proj)
+                _get_linear(tensors, f"{p}.cms_gate", blk.cms_gate)
+            if blk.mhc1 is not None:
+                blk.mhc1.h_res_logits.copy_(tensors[f"{p}.mhc1.h_res"])
+                blk.mhc1.h_pre_logits.copy_(tensors[f"{p}.mhc1.h_pre"])
+                blk.mhc1.h_post_logits.copy_(tensors[f"{p}.mhc1.h_post"])
             blk.norm2.gamma.copy_(tensors[f"{p}.norm2.gamma"])
             for nm in ("ffn_gate", "ffn_up", "ffn_down"):
                 _get_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
-            blk.mhc2.h_res_logits.copy_(tensors[f"{p}.mhc2.h_res"])
-            blk.mhc2.h_pre_logits.copy_(tensors[f"{p}.mhc2.h_pre"])
-            blk.mhc2.h_post_logits.copy_(tensors[f"{p}.mhc2.h_post"])
+            if blk.mhc2 is not None:
+                blk.mhc2.h_res_logits.copy_(tensors[f"{p}.mhc2.h_res"])
+                blk.mhc2.h_pre_logits.copy_(tensors[f"{p}.mhc2.h_pre"])
+                blk.mhc2.h_post_logits.copy_(tensors[f"{p}.mhc2.h_post"])
 
         model.final_norm.gamma.copy_(tensors["final_norm.gamma"])
-        _get_linear(tensors, "lm_head", model.lm_head)
+        if not cfg.tie_word_embeddings and "lm_head.weight" in tensors:
+            _get_linear(tensors, "lm_head", model.lm_head)
+        elif cfg.tie_word_embeddings:
+            model.lm_head.weight = model.text_embed.weight
+        if model.mtp_proj is not None and model.mtp_norm is not None and "mtp_proj.weight" in tensors:
+            model.mtp_norm.gamma.copy_(tensors["mtp_norm.gamma"])
+            _get_linear(tensors, "mtp_proj", model.mtp_proj)
         _get_linear(tensors, "depth.in_proj", model.depth_head.in_proj)
         for k in range(len(model.depth_head.stage_heads)):
             model.depth_head.stage_embeds[k].weight.copy_(tensors[f"depth.embed.{k}.weight"])

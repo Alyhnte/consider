@@ -14,6 +14,7 @@ import argparse
 import json
 import math
 import sys
+import unicodedata
 import wave
 from pathlib import Path
 from typing import Any
@@ -29,14 +30,14 @@ FRAME_SAMPLES_16K = 1280
 
 
 class PyMorphBpeTokenizer:
-    """Exact Python mirror of Rust `cognitive-tokenizer` (`morphbpe-v1`) for evaluation."""
+    """Exact 1:1 Python mirror of Rust `cognitive-tokenizer` (`morphbpe-v1`) for evaluation & generation."""
 
     BYTE_OFFSET = 12
     BOS = 1
     EOS = 2
 
     def __init__(self, path: Path) -> None:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         self.vocab_size = int(data["vocab_size"])
         self.merges: list[tuple[int, int, int]] = [
             (int(a), int(b), int(c)) for a, b, c in data["merges"]
@@ -44,24 +45,54 @@ class PyMorphBpeTokenizer:
         self.merge_ranks: dict[tuple[int, int], tuple[int, int]] = {
             (a, b): (rank, merged) for rank, (a, b, merged) in enumerate(self.merges)
         }
+        self.specials: dict[int, str] = {int(i): s for i, s in data.get("special_tokens", [])}
+        self.id_to_bytes: dict[int, bytes] = {
+            self.BYTE_OFFSET + b: bytes([b]) for b in range(256)
+        }
+        for a, b, c in self.merges:
+            self.id_to_bytes[c] = self.id_to_bytes[a] + self.id_to_bytes[b]
 
-    def encode(self, text: str) -> list[int]:
-        out: list[int] = []
-        # Pre-tokenize preserving spaces/punctuation identically to Rust
+    @staticmethod
+    def _pretokenize_preserving_spaces(text: str) -> list[str]:
+        """Exact mirror of Rust `cognitive_tokenizer::bpe::pretokenize_preserving_spaces`."""
         chunks: list[str] = []
         cur: list[str] = []
-        for ch in text:
-            if ch.isalnum() or ch == "_":
-                cur.append(ch)
+        n = len(text)
+        i = 0
+        while i < n:
+            c = text[i]
+            i += 1
+            if c == " ":
+                if cur:
+                    chunks.append("".join(cur))
+                    cur.clear()
+                cur.append(" ")
+                if i < n and text[i].isalnum():
+                    while i < n and text[i].isalnum():
+                        cur.append(text[i])
+                        i += 1
+                chunks.append("".join(cur))
+                cur.clear()
+            elif c.isalnum():
+                cur.append(c)
+                while i < n and text[i].isalnum():
+                    cur.append(text[i])
+                    i += 1
+                chunks.append("".join(cur))
+                cur.clear()
             else:
                 if cur:
                     chunks.append("".join(cur))
                     cur.clear()
-                chunks.append(ch)
+                chunks.append(c)
         if cur:
             chunks.append("".join(cur))
+        return chunks
 
-        for chunk in chunks:
+    def encode(self, text: str) -> list[int]:
+        text = unicodedata.normalize("NFC", text)
+        out: list[int] = []
+        for chunk in self._pretokenize_preserving_spaces(text):
             ids = [self.BYTE_OFFSET + b for b in chunk.encode("utf-8")]
             while len(ids) >= 2:
                 best_rank = 1 << 30
@@ -88,20 +119,31 @@ class PyMorphBpeTokenizer:
             out.extend(ids)
         return out
 
+    def decode(self, ids: list[int], stop_at_eos: bool = True) -> str:
+        buf = bytearray()
+        for tid in ids:
+            if tid in self.specials:
+                if stop_at_eos and tid == self.EOS:
+                    break
+                continue
+            b = self.id_to_bytes.get(int(tid))
+            if b is not None:
+                buf.extend(b)
+        return buf.decode("utf-8", errors="replace")
+
 
 @torch.no_grad()
 def score_token_nll(model: torch.nn.Module, ids: list[int], max_len: int) -> tuple[float, int]:
-    """Returns `(sum_nll, token_count)` for autoregressive next-token prediction."""
+    """Returns `(sum_nll, token_count)` for autoregressive next-token prediction (text-only)."""
     if len(ids) < 2:
         return 0.0, 0
     seq = ids[:max_len]
-    inp = torch.tensor([seq[:-1]], dtype=torch.long)
-    tgt = torch.tensor([seq[1:]], dtype=torch.long)
+    device = next(model.parameters()).device
+    inp = torch.tensor([seq[:-1]], dtype=torch.long, device=device)
+    tgt = torch.tensor([seq[1:]], dtype=torch.long, device=device)
     t_len = inp.shape[1]
-    k_cb = model.config.num_audio_codebooks
-    zeros_a = [torch.zeros((1, t_len), dtype=torch.long) for _ in range(k_cb)]
-    out = model(input_ids=inp, user_audio_ids=zeros_a, agent_audio_ids=zeros_a)
-    logits = out["logits"][0]  # [T, V]
+    out = model(input_ids=inp, compute_audio=False)
+    logits = out["logits"][0].float()  # [T, V]
     nll = F.cross_entropy(logits, tgt[0], reduction="sum").item()
     return float(nll), t_len
 

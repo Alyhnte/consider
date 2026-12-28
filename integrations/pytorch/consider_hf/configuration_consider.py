@@ -33,6 +33,13 @@ class ConsiderConfig(_BaseConfig):
         mhc_streams: int = 4,
         depth_dim: int = 256,
         max_seq_len: int = 1024,
+        num_kv_heads: int | None = None,
+        use_qk_norm: bool = False,
+        tie_word_embeddings: bool = False,
+        use_cms: bool = True,
+        logit_softcap: float = 0.0,
+        use_mtp: bool = False,
+        audio_embed_scale: float = 1.0,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -42,13 +49,20 @@ class ConsiderConfig(_BaseConfig):
         self.d_model = int(d_model)
         self.num_layers = int(num_layers)
         self.num_heads = int(num_heads)
+        self.num_kv_heads = int(num_kv_heads) if num_kv_heads is not None else int(num_heads)
         self.ffn_dim = int(ffn_dim)
         self.mhc_streams = int(mhc_streams)
         self.depth_dim = int(depth_dim)
         self.max_seq_len = int(max_seq_len)
+        self.use_qk_norm = bool(use_qk_norm)
+        self.tie_word_embeddings = bool(tie_word_embeddings)
+        self.use_cms = bool(use_cms)
+        self.logit_softcap = float(logit_softcap)
+        self.use_mtp = bool(use_mtp)
+        self.audio_embed_scale = float(audio_embed_scale)
 
-    def to_rust_dict(self) -> dict[str, int]:
-        return {
+    def to_rust_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
             "vocab_size": self.vocab_size,
             "audio_vocab_size": self.audio_vocab_size,
             "num_audio_codebooks": self.num_audio_codebooks,
@@ -60,17 +74,57 @@ class ConsiderConfig(_BaseConfig):
             "depth_dim": self.depth_dim,
             "max_seq_len": self.max_seq_len,
         }
+        # Preserve v1 config.json byte-exact schema when all v2 options are at v1 defaults.
+        if (
+            self.num_kv_heads != self.num_heads
+            or self.use_qk_norm
+            or self.tie_word_embeddings
+            or not self.use_cms
+            or self.logit_softcap > 0.0
+            or self.use_mtp
+            or abs(self.audio_embed_scale - 1.0) > 1e-6
+        ):
+            out.update(
+                {
+                    "num_kv_heads": self.num_kv_heads,
+                    "use_qk_norm": self.use_qk_norm,
+                    "tie_word_embeddings": self.tie_word_embeddings,
+                    "use_cms": self.use_cms,
+                    "logit_softcap": self.logit_softcap,
+                    "use_mtp": self.use_mtp,
+                    "audio_embed_scale": self.audio_embed_scale,
+                }
+            )
+        return out
 
     @classmethod
     def from_rust_json(cls, path: str | Path) -> "ConsiderConfig":
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
         return cls(**data)
 
     @classmethod
     def preset(cls, name: str, vocab_size: int = 32_768) -> "ConsiderConfig":
-        presets: dict[str, dict[str, int]] = {
+        presets: dict[str, dict[str, Any]] = {
             "tiny": dict(d_model=64, num_layers=2, num_heads=4, ffn_dim=128, num_audio_codebooks=4, depth_dim=48, max_seq_len=128),
             "nano": dict(d_model=384, num_layers=6, num_heads=6, ffn_dim=1024, num_audio_codebooks=4, depth_dim=256, max_seq_len=1024),
+            "mini-v1": dict(
+                d_model=768, num_layers=10, num_heads=12, num_kv_heads=12, ffn_dim=2048,
+                mhc_streams=4, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=False, tie_word_embeddings=False, use_cms=True,
+                logit_softcap=0.0, use_mtp=False, audio_embed_scale=0.25,
+            ),
+            "mini-v2": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2048,
+                mhc_streams=4, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=True,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+            ),
+            "mini-lean": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+            ),
             "small": dict(d_model=768, num_layers=12, num_heads=12, ffn_dim=2048, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048),
             "medium": dict(d_model=1024, num_layers=20, num_heads=16, ffn_dim=3072, num_audio_codebooks=8, depth_dim=512, max_seq_len=4096),
             "1b": dict(d_model=1536, num_layers=26, num_heads=24, ffn_dim=4096, num_audio_codebooks=8, depth_dim=512, max_seq_len=4096),
