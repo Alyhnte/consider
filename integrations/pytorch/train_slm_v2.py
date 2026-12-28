@@ -331,6 +331,7 @@ def build_optimizers(
     muon_lr_mult: float,
     weight_decay: float,
     cautious_wd: bool = False,
+    muon_wd: float = 0.01,
 ) -> list[tuple[torch.optim.Optimizer, float]]:
     """Returns `[(optimizer, base_lr), ...]` supporting pure AdamW or Muon+AdamW hybrid.
 
@@ -414,7 +415,7 @@ def build_optimizers(
         muon_params,
         lr=muon_lr,
         momentum=0.95,
-        weight_decay=0.01,
+        weight_decay=muon_wd,
         ns_steps=5,
         cautious_wd=cautious_wd,
         polar_express=use_normuon,
@@ -632,6 +633,7 @@ def main() -> None:
     parser.add_argument("--seq-len", type=int, default=512)
     parser.add_argument("--lr", type=float, default=6e-4)
     parser.add_argument("--muon-lr-mult", type=float, default=8.0, help="Muon LR = lr * muon_lr_mult")
+    parser.add_argument("--muon-wd", type=float, default=0.01, help="Weight decay for Muon/NorMuon 2D hidden matrices")
     parser.add_argument("--weight-decay", type=float, default=0.1)
     parser.add_argument("--warmup-steps", type=int, default=100)
     parser.add_argument("--decay-frac", type=float, default=0.20)
@@ -752,6 +754,7 @@ def main() -> None:
         args.muon_lr_mult,
         args.weight_decay,
         cautious_wd=args.cautious_wd,
+        muon_wd=args.muon_wd,
     )
     ema_state: dict[str, torch.Tensor] | None = None
     ema_start_step = max(args.warmup_steps, int(args.steps * (1.0 - args.decay_frac)))

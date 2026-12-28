@@ -410,6 +410,8 @@ class CognitiveBlock(nn.Module):
         self.mhc1 = SinkhornMhcMixer(cfg.mhc_streams) if self.mhc_streams > 1 else None
 
         self.norm2 = RmsNorm(d, zero_centered=zc)
+        self.post_norm1 = RmsNorm(d, zero_centered=zc) if cfg.use_peri_ln else None
+        self.post_norm2 = RmsNorm(d, zero_centered=zc) if cfg.use_peri_ln else None
         self.ffn_act = str(cfg.ffn_act)
         self.ffn_gate = None if self.ffn_act == "relu2" else nn.Linear(d, cfg.ffn_dim, bias=False)
         self.ffn_up = nn.Linear(d, cfg.ffn_dim, bias=False)
@@ -555,6 +557,8 @@ class CognitiveBlock(nn.Module):
             delta1 = attn_out + cms_out
         else:
             delta1 = attn_out
+        if self.post_norm1 is not None:
+            delta1 = self.post_norm1(delta1)
 
         rs = residual_scale.to(delta1.dtype) if isinstance(residual_scale, torch.Tensor) else residual_scale
         if self.loop_cond is not None and loop_cond_vec is not None:
@@ -568,6 +572,8 @@ class CognitiveBlock(nn.Module):
                 f_out = self.ffn_down(F.silu(self.ffn_gate(f_in)) * self.ffn_up(f_in))
             if self.loop_cond is not None and loop_cond_vec is not None:
                 f_out = f_out + self.loop_cond.adapter_delta(f_in, loop_cond_vec)
+            if self.post_norm2 is not None:
+                f_out = self.post_norm2(f_out)
             x_out = self.mhc2.mix_and_inject(x_mid, f_out * rs)
         else:
             x_mid = x_streams + delta1 * rs
@@ -578,6 +584,8 @@ class CognitiveBlock(nn.Module):
                 f_out = self.ffn_down(F.silu(self.ffn_gate(f_in)) * self.ffn_up(f_in))
             if self.loop_cond is not None and loop_cond_vec is not None:
                 f_out = f_out + self.loop_cond.adapter_delta(f_in, loop_cond_vec)
+            if self.post_norm2 is not None:
+                f_out = self.post_norm2(f_out)
             x_out = x_mid + f_out * rs
 
         if return_kv:
@@ -755,6 +763,15 @@ class ConsiderForOmniLM(_BaseModel):
             if blk.attn_gate is not None:
                 nn.init.zeros_(blk.attn_gate.weight)
                 nn.init.constant_(blk.attn_gate.bias, 2.0)  # sigmoid(2) ~ 0.88 near identity at init
+            if blk.post_norm1 is not None and blk.post_norm2 is not None:
+                # Peri-LN (OLMo-2 / Gemma-3): bound every sublayer delta to O(1/sqrt(2*L))
+                pn_init = 1.0 / math.sqrt(max(1, 2 * self.config.num_layers))
+                if self.config.zero_centered_rmsnorm:
+                    nn.init.constant_(blk.post_norm1.gamma, pn_init - 1.0)
+                    nn.init.constant_(blk.post_norm2.gamma, pn_init - 1.0)
+                else:
+                    nn.init.constant_(blk.post_norm1.gamma, pn_init)
+                    nn.init.constant_(blk.post_norm2.gamma, pn_init)
             if blk.reslorb_up is not None:
                 # ResLorB exact step-0 identity: reslorb_down keeps std=0.02, ONLY reslorb_up=0
                 nn.init.zeros_(blk.reslorb_up.weight)
@@ -1404,6 +1421,10 @@ def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) 
             tensors[f"{p}.mhc1.h_pre"] = blk.mhc1.h_pre_logits.detach().float().cpu().contiguous()
             tensors[f"{p}.mhc1.h_post"] = blk.mhc1.h_post_logits.detach().float().cpu().contiguous()
         tensors[f"{p}.norm2.gamma"] = blk.norm2.gamma.detach().float().cpu().contiguous()
+        if blk.post_norm1 is not None:
+            tensors[f"{p}.post_norm1.gamma"] = blk.post_norm1.gamma.detach().float().cpu().contiguous()
+        if blk.post_norm2 is not None:
+            tensors[f"{p}.post_norm2.gamma"] = blk.post_norm2.gamma.detach().float().cpu().contiguous()
         for nm in ("ffn_gate", "ffn_up", "ffn_down"):
             lin = getattr(blk, nm)
             if lin is not None:
@@ -1515,6 +1536,10 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
                 blk.mhc1.h_pre_logits.copy_(tensors[f"{p}.mhc1.h_pre"])
                 blk.mhc1.h_post_logits.copy_(tensors[f"{p}.mhc1.h_post"])
             blk.norm2.gamma.copy_(tensors[f"{p}.norm2.gamma"])
+            if blk.post_norm1 is not None and f"{p}.post_norm1.gamma" in tensors:
+                blk.post_norm1.gamma.copy_(tensors[f"{p}.post_norm1.gamma"])
+            if blk.post_norm2 is not None and f"{p}.post_norm2.gamma" in tensors:
+                blk.post_norm2.gamma.copy_(tensors[f"{p}.post_norm2.gamma"])
             for nm in ("ffn_gate", "ffn_up", "ffn_down"):
                 lin = getattr(blk, nm)
                 if lin is not None:
@@ -1803,6 +1828,10 @@ def save_consider_vision_safetensors(model: ConsiderVisionEncoder, out_dir: str 
         for nm in ("w_q", "w_k", "w_v", "w_o"):
             _put_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
         tensors[f"{p}.norm2.gamma"] = blk.norm2.gamma.detach().float().cpu().contiguous()
+        if blk.post_norm1 is not None:
+            tensors[f"{p}.post_norm1.gamma"] = blk.post_norm1.gamma.detach().float().cpu().contiguous()
+        if blk.post_norm2 is not None:
+            tensors[f"{p}.post_norm2.gamma"] = blk.post_norm2.gamma.detach().float().cpu().contiguous()
         for nm in ("ffn_gate", "ffn_up", "ffn_down"):
             _put_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
     tensors["final_norm.gamma"] = model.final_norm.gamma.detach().float().cpu().contiguous()
@@ -1840,6 +1869,10 @@ def load_consider_vision_safetensors(in_dir: str | Path) -> ConsiderVisionEncode
             for nm in ("w_q", "w_k", "w_v", "w_o"):
                 _get_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
             blk.norm2.gamma.copy_(tensors[f"{p}.norm2.gamma"])
+            if blk.post_norm1 is not None and f"{p}.post_norm1.gamma" in tensors:
+                blk.post_norm1.gamma.copy_(tensors[f"{p}.post_norm1.gamma"])
+            if blk.post_norm2 is not None and f"{p}.post_norm2.gamma" in tensors:
+                blk.post_norm2.gamma.copy_(tensors[f"{p}.post_norm2.gamma"])
             for nm in ("ffn_gate", "ffn_up", "ffn_down"):
                 _get_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
         model.final_norm.gamma.copy_(tensors["final_norm.gamma"])
