@@ -223,12 +223,14 @@ class ConsiderV4PureDenseLM(nn.Module):
         causal = torch.tril(torch.ones((t, t), dtype=torch.bool, device=input_ids.device)).unsqueeze(0)
         return (same_doc & causal).unsqueeze(1)
 
-    def _execution_schedule(self) -> list[tuple[int, float, bool]]:
-        """Returns `(block_idx, residual_scale, is_loop_reentry)` across all effective passes."""
+    def _execution_schedule(self, num_core_loops: int | None = None) -> list[tuple[int, float, bool]]:
+        """Returns `(block_idx, residual_scale, is_loop_reentry)` across all effective passes.
+        Supports runtime toggling (`num_core_loops=1` fast mode vs `num_core_loops=2` deep mode)."""
+        loops = max(1, int(num_core_loops if num_core_loops is not None else self.config.core_loops))
         sched: list[tuple[int, float, bool]] = []
         for i in range(0, self.config.core_start):
             sched.append((i, 1.0, False))
-        for loop_idx in range(self.config.core_loops):
+        for loop_idx in range(loops):
             scale = 1.0 if loop_idx == 0 else 0.7
             for i in range(self.config.core_start, self.config.core_end):
                 sched.append((i, scale, loop_idx > 0 and i == self.config.core_start))
@@ -243,6 +245,7 @@ class ConsiderV4PureDenseLM(nn.Module):
         past_key_values: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
         use_cache: bool = False,
         mtp_next_ids: torch.Tensor | None = None,
+        num_core_loops: int | None = None,
         **_kwargs: Any,
     ) -> dict[str, Any]:
         emb = self.text_embed(input_ids)
@@ -250,7 +253,7 @@ class ConsiderV4PureDenseLM(nn.Module):
         v0: torch.Tensor | None = None
         present_kvs: list[tuple[torch.Tensor, torch.Tensor]] | None = [] if use_cache else None
 
-        for step_idx, (blk_idx, r_scale, is_reentry) in enumerate(self._execution_schedule()):
+        for step_idx, (blk_idx, r_scale, is_reentry) in enumerate(self._execution_schedule(num_core_loops)):
             if is_reentry:
                 alpha = torch.sigmoid(self.loop_mix_logit).to(x.dtype)
                 x = (1.0 - alpha) * x + alpha * emb

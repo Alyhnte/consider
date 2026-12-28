@@ -44,6 +44,9 @@ class ConsiderConfig(_BaseConfig):
         use_gated_attn: bool = False,
         engram_buckets: int = 0,
         engram_dim: int = 128,
+        core_start: int = 3,
+        core_end: int = 11,
+        core_loops: int = 1,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -68,6 +71,9 @@ class ConsiderConfig(_BaseConfig):
         self.use_gated_attn = bool(use_gated_attn)
         self.engram_buckets = int(engram_buckets)
         self.engram_dim = int(engram_dim)
+        self.core_start = int(core_start)
+        self.core_end = int(core_end)
+        self.core_loops = int(core_loops)
 
     def to_rust_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -106,13 +112,16 @@ class ConsiderConfig(_BaseConfig):
                     "audio_embed_scale": self.audio_embed_scale,
                 }
             )
-            if self.use_value_residual or self.use_gated_attn or self.engram_buckets > 0:
+            if self.use_value_residual or self.use_gated_attn or self.engram_buckets > 0 or self.core_loops > 1:
                 out.update(
                     {
                         "use_value_residual": self.use_value_residual,
                         "use_gated_attn": self.use_gated_attn,
                         "engram_buckets": self.engram_buckets,
                         "engram_dim": self.engram_dim,
+                        "core_start": self.core_start,
+                        "core_end": self.core_end,
+                        "core_loops": self.core_loops,
                     }
                 )
         return out
@@ -144,6 +153,13 @@ class ConsiderConfig(_BaseConfig):
                 mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
                 use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
                 logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+            ),
+            "mini-lean-vr": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=True, core_start=3, core_end=11, core_loops=1,
             ),
             "mini-v3": dict(
                 d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2432,

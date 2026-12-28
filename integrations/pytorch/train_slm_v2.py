@@ -369,6 +369,7 @@ def main() -> None:
     parser.add_argument("--decay-frac", type=float, default=0.20)
     parser.add_argument("--mtp-weight", type=float, default=0.25)
     parser.add_argument("--no-doc-mask", action="store_true")
+    parser.add_argument("--dual-loop-train", action="store_true", help="Alternate loops=1 and loops=2 across micro-batches so both runtime modes work natively")
     parser.add_argument("--grad-ckpt", action="store_true")
     parser.add_argument("--log-every", type=int, default=25)
     parser.add_argument("--eval-every", type=int, default=250)
@@ -552,12 +553,14 @@ def main() -> None:
                 mtp_tgt = torch.from_numpy(mtp_rows).to(device, non_blocking=True) if mtp_next is not None else None
 
             mask = ConsiderForOmniLM.build_doc_causal_mask(in_t, bos_id=1) if doc_mask else None
+            loop_override = (1 if (micro % 2 == 0) else 2) if args.dual_loop_train else None
             with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 out = model(
                     input_ids=in_t,
                     attn_mask=mask,
                     compute_audio=False,
                     mtp_next_ids=mtp_next,
+                    num_core_loops=loop_override,
                 )
                 ce_loss = F.cross_entropy(
                     out["logits"].reshape(-1, cfg.vocab_size),

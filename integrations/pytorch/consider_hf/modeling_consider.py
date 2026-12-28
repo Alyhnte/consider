@@ -220,6 +220,7 @@ class CognitiveBlock(nn.Module):
         use_cache: bool = False,
         v0: torch.Tensor | None = None,
         return_v: bool = False,
+        residual_scale: float = 1.0,
     ) -> Any:
         h_in = self.mhc1.read_stream(x_streams) if self.mhc1 is not None else x_streams
         h_norm = self.norm1(h_in)
@@ -288,15 +289,15 @@ class CognitiveBlock(nn.Module):
             delta1 = attn_out
 
         if self.mhc1 is not None and self.mhc2 is not None:
-            x_mid = self.mhc1.mix_and_inject(x_streams, delta1)
+            x_mid = self.mhc1.mix_and_inject(x_streams, delta1 * residual_scale)
             f_in = self.norm2(self.mhc2.read_stream(x_mid))
             f_out = self.ffn_down(F.silu(self.ffn_gate(f_in)) * self.ffn_up(f_in))
-            x_out = self.mhc2.mix_and_inject(x_mid, f_out)
+            x_out = self.mhc2.mix_and_inject(x_mid, f_out * residual_scale)
         else:
-            x_mid = x_streams + delta1
+            x_mid = x_streams + delta1 * residual_scale
             f_in = self.norm2(x_mid)
             f_out = self.ffn_down(F.silu(self.ffn_gate(f_in)) * self.ffn_up(f_in))
-            x_out = x_mid + f_out
+            x_out = x_mid + f_out * residual_scale
 
         if return_v and use_cache and present_kv is not None:
             return x_out, present_kv, v_raw
@@ -359,6 +360,7 @@ class ConsiderForOmniLM(_BaseModel):
             [nn.Embedding(config.audio_vocab_size, config.d_model) for _ in range(config.num_audio_codebooks)]
         )
         self.blocks = nn.ModuleList([CognitiveBlock(config, layer_idx=i) for i in range(config.num_layers)])
+        self.loop_mix_logit = nn.Parameter(torch.tensor(-1.0)) if config.use_value_residual or config.core_loops > 1 else None
         self.engram = (
             HashEngramTable(config.engram_buckets, config.engram_dim, config.d_model)
             if config.engram_buckets > 0
@@ -429,6 +431,7 @@ class ConsiderForOmniLM(_BaseModel):
         use_cache: bool = False,
         compute_audio: bool = True,
         mtp_next_ids: torch.Tensor | None = None,
+        num_core_loops: int | None = None,
         **_kwargs: Any,
     ) -> dict[str, Any]:
         text_e = self.text_embed(input_ids)
@@ -443,8 +446,25 @@ class ConsiderForOmniLM(_BaseModel):
         if vision_embeds is not None:
             fused = fused + vision_embeds
 
+        # Determine execution schedule for runtime-toggleable 1-pass (fast) vs N-pass (deep) loop
+        eff_loops = max(1, int(num_core_loops if num_core_loops is not None else self.config.core_loops))
+        c_start = min(self.config.core_start, len(self.blocks))
+        c_end = min(max(self.config.core_end, c_start), len(self.blocks))
+        if eff_loops > 1 and c_end > c_start:
+            exec_sched: list[tuple[int, float, bool]] = []
+            for i in range(0, c_start):
+                exec_sched.append((i, 1.0, False))
+            for lp in range(eff_loops):
+                sc = 1.0 if lp == 0 else 0.7
+                for i in range(c_start, c_end):
+                    exec_sched.append((i, sc, lp > 0 and i == c_start))
+            for i in range(c_end, len(self.blocks)):
+                exec_sched.append((i, 1.0, False))
+        else:
+            exec_sched = [(i, 1.0, False) for i in range(len(self.blocks))]
+
         engram_prev = None
-        if past_key_values is not None and len(past_key_values) > len(self.blocks):
+        if past_key_values is not None and len(past_key_values) > len(exec_sched):
             engram_prev = past_key_values[-1][0]  # [B, 2] last two token ids
         if self.engram is not None:
             fused = self.engram(input_ids, fused, prev_ids=engram_prev)
@@ -453,16 +473,21 @@ class ConsiderForOmniLM(_BaseModel):
             x_streams = fused.unsqueeze(1).expand(-1, self.config.mhc_streams, -1, -1).contiguous()
         else:
             x_streams = fused
+        anchor_streams = x_streams
 
         present_kvs: list[tuple[torch.Tensor, torch.Tensor]] | None = [] if use_cache else None
         v0: torch.Tensor | None = None
         need_v0 = self.config.use_value_residual
-        for idx, blk in enumerate(self.blocks):
-            layer_past = past_key_values[idx] if past_key_values is not None else None
-            ret_v = need_v0 and idx == 0
+        for step_idx, (blk_idx, r_scale, is_reentry) in enumerate(exec_sched):
+            if is_reentry and self.loop_mix_logit is not None:
+                alpha = torch.sigmoid(self.loop_mix_logit).to(x_streams.dtype)
+                x_streams = (1.0 - alpha) * x_streams + alpha * anchor_streams
+            blk = self.blocks[blk_idx]
+            layer_past = past_key_values[step_idx] if past_key_values is not None else None
+            ret_v = need_v0 and step_idx == 0
             if self.use_grad_checkpointing and self.training and not use_cache:
                 res = _grad_checkpoint(
-                    blk, x_streams, tick_offset, attn_mask, None, False, v0, ret_v, use_reentrant=False
+                    blk, x_streams, tick_offset, attn_mask, None, False, v0, ret_v, r_scale, use_reentrant=False
                 )
                 if ret_v:
                     x_streams, v0 = res
@@ -475,8 +500,9 @@ class ConsiderForOmniLM(_BaseModel):
                     attn_mask=attn_mask,
                     past_kv=layer_past,
                     use_cache=use_cache,
-                    v0=v0 if idx > 0 else None,
+                    v0=v0 if step_idx > 0 else None,
                     return_v=ret_v,
+                    residual_scale=r_scale,
                 )
                 if ret_v and use_cache:
                     x_streams, pkv, v0 = res
@@ -727,6 +753,8 @@ def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) 
             tensors[f"{p}.mhc2.h_post"] = blk.mhc2.h_post_logits.detach().float().cpu().contiguous()
 
     tensors["final_norm.gamma"] = model.final_norm.gamma.detach().float().cpu().contiguous()
+    if model.loop_mix_logit is not None:
+        tensors["loop_mix_logit"] = model.loop_mix_logit.detach().float().cpu().contiguous()
     if model.engram is not None:
         tensors["engram.table.weight"] = model.engram.table.weight.detach().float().cpu().contiguous()
         _put_linear(tensors, "engram.proj", model.engram.proj)
@@ -800,6 +828,8 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
                 blk.mhc2.h_post_logits.copy_(tensors[f"{p}.mhc2.h_post"])
 
         model.final_norm.gamma.copy_(tensors["final_norm.gamma"])
+        if model.loop_mix_logit is not None and "loop_mix_logit" in tensors:
+            model.loop_mix_logit.copy_(tensors["loop_mix_logit"])
         if model.engram is not None and "engram.table.weight" in tensors:
             model.engram.table.weight.copy_(tensors["engram.table.weight"])
             _get_linear(tensors, "engram.proj", model.engram.proj)
@@ -1047,6 +1077,8 @@ def save_consider_vision_safetensors(model: ConsiderVisionEncoder, out_dir: str 
         for nm in ("ffn_gate", "ffn_up", "ffn_down"):
             _put_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
     tensors["final_norm.gamma"] = model.final_norm.gamma.detach().float().cpu().contiguous()
+    if model.loop_mix_logit is not None:
+        tensors["loop_mix_logit"] = model.loop_mix_logit.detach().float().cpu().contiguous()
     if model.engram is not None:
         tensors["engram.table.weight"] = model.engram.table.weight.detach().float().cpu().contiguous()
         _put_linear(tensors, "engram.proj", model.engram.proj)
@@ -1089,6 +1121,8 @@ def load_consider_vision_safetensors(in_dir: str | Path) -> ConsiderVisionEncode
             for nm in ("ffn_gate", "ffn_up", "ffn_down"):
                 _get_linear(tensors, f"{p}.{nm}", getattr(blk, nm))
         model.final_norm.gamma.copy_(tensors["final_norm.gamma"])
+        if model.loop_mix_logit is not None and "loop_mix_logit" in tensors:
+            model.loop_mix_logit.copy_(tensors["loop_mix_logit"])
         if model.engram is not None and "engram.table.weight" in tensors:
             model.engram.table.weight.copy_(tensors["engram.table.weight"])
             _get_linear(tensors, "engram.proj", model.engram.proj)
