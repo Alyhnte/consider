@@ -141,23 +141,25 @@ class Muon(torch.optim.Optimizer):
                 upd = g.lerp(buf, beta) if nesterov else buf
                 orth = zeropower_via_newtonschulz5(upd, steps=ns_steps, polar_express=polar)
                 if use_normuon:
-                    # NorMuon (ICLR 2026 Spotlight): row-wise 2nd-moment normalization + Frobenius preservation
+                    # NorMuon (ICLR 2026 Spotlight): average over INPUT dim (dim=-1 on PyTorch [d_out, d_in])
+                    # for per-output-neuron 2nd-moment normalization + NaN-safe Frobenius norm preservation:
+                    # O_hat = O_raw * ||O||_F / (||O_raw||_F + eps) -> exact 0 when O == 0 (e.g. step-0 W_down).
                     o_f = orth.float()
-                    orig_norm = o_f.norm().clamp(min=1e-8)
+                    orig_norm = o_f.norm()
                     row_v = o_f.pow(2).mean(dim=-1, keepdim=True)
                     if "v_row" not in state:
                         state["v_row"] = row_v.clone()
                     else:
                         state["v_row"].lerp_(row_v, 1.0 - beta2)
                     o_normed = o_f * torch.rsqrt(state["v_row"] + 1e-10)
-                    orth = (o_normed * (orig_norm / o_normed.norm().clamp(min=1e-8))).to(p.dtype)
+                    orth = (o_normed * (orig_norm / (o_normed.norm() + 1e-8))).to(p.dtype)
                 else:
                     orth = orth.to(p.dtype)
                 # Moonlight RMS scaling matches AdamW effective update scale across shapes
                 rms_scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
                 if wd > 0.0:
                     if cautious:
-                        mask = (orth * p) >= 0
+                        mask = (orth * p) > 0
                         p.sub_(p * mask.to(p.dtype), alpha=lr * wd)
                     else:
                         p.mul_(1.0 - lr * wd)
@@ -208,7 +210,7 @@ class CautiousAdamW(torch.optim.Optimizer):
                 upd = (m / bc1) / ((v / bc2).sqrt() + eps)
                 if wd > 0.0:
                     if cautious:
-                        mask = (upd * p.float()) >= 0
+                        mask = (upd * p.float()) > 0
                         p.sub_(p * mask.to(p.dtype), alpha=lr * wd)
                     else:
                         p.mul_(1.0 - lr * wd)
@@ -998,8 +1000,10 @@ def main() -> None:
             eta_min = ((args.steps - step - 1) * toks_per_step) / max(1.0, tok_s) / 60.0
             cur_lr = args.lr * mult
             mtp_str = f" mtp={step_mtp:.4f}" if cfg.use_mtp and args.sft_jsonl is None else ""
+            ar_rms = getattr(model, "last_attnres_rms", None)
+            rms_str = f" ar_rms_max={max(ar_rms):.2f}" if ar_rms else ""
             print(
-                f"[train_slm_v2] step {step+1}/{args.steps} ce={step_ce:.4f}{mtp_str} "
+                f"[train_slm_v2] step {step+1}/{args.steps} ce={step_ce:.4f}{mtp_str}{rms_str} "
                 f"lr={cur_lr:.2e} | {tok_s:,.0f} tok/s | VRAM={vram_gb:.1f}/{peak_gb:.1f}GB | ETA={eta_min:.1f}m",
                 flush=True,
             )

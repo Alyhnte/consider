@@ -415,6 +415,10 @@ class CognitiveBlock(nn.Module):
         self.ffn_up = nn.Linear(d, cfg.ffn_dim, bias=False)
         self.ffn_down = nn.Linear(cfg.ffn_dim, d, bias=False)
         self.mhc2 = SinkhornMhcMixer(cfg.mhc_streams) if self.mhc_streams > 1 else None
+        # ResLorB (arXiv:2612.25762): nonlinear low-rank residual branch at block input
+        self.reslorb_rank = int(cfg.reslorb_rank)
+        self.reslorb_down = nn.Linear(d, self.reslorb_rank, bias=False) if self.reslorb_rank > 0 else None
+        self.reslorb_up = nn.Linear(self.reslorb_rank, d, bias=False) if self.reslorb_rank > 0 else None
         # Dory 2.0: apply loop_conditioning to BOTH Core (core_start..core_end-1) AND Output (core_end..L-1)
         self.loop_cond = (
             DoryLayerLoopConditioning(d, cond_dim=cfg.loop_cond_dim, adapter_rank=cfg.loop_adapter_rank)
@@ -444,6 +448,10 @@ class CognitiveBlock(nn.Module):
         is_flex_mask: bool = False,
         loop_cond_vec: torch.Tensor | None = None,
     ) -> Any:
+        if self.reslorb_down is not None and self.reslorb_up is not None and self.mhc1 is None:
+            # Weightless RMSNorm keeps ResLorB scale-invariant with zero extra gamma params
+            x_rms = x_streams * torch.rsqrt(x_streams.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6).to(x_streams.dtype)
+            x_streams = x_streams + self.reslorb_up(F.silu(self.reslorb_down(x_rms)))
         h_in = self.mhc1.read_stream(x_streams) if self.mhc1 is not None else x_streams
         h_norm = self.norm1(h_in)
         if self.loop_cond is not None and loop_cond_vec is not None:
@@ -747,14 +755,18 @@ class ConsiderForOmniLM(_BaseModel):
             if blk.attn_gate is not None:
                 nn.init.zeros_(blk.attn_gate.weight)
                 nn.init.constant_(blk.attn_gate.bias, 2.0)  # sigmoid(2) ~ 0.88 near identity at init
+            if blk.reslorb_up is not None:
+                # ResLorB exact step-0 identity: reslorb_down keeps std=0.02, ONLY reslorb_up=0
+                nn.init.zeros_(blk.reslorb_up.weight)
             if blk.loop_cond is not None:
-                # Dory 2.0 identity initialization (zero disruption at k=1 step 0)
+                # Dory 2.0 identity initialization: keep down_proj & up_proj at std=0.02,
+                # zero-init ONLY adapter_gate (plus gamma/beta/gate heads) so the adapter branch
+                # is exact 0 at step 0 AND receives live gradients (never dead double-zero!).
                 for z_lin in (
                     blk.loop_cond.gamma_head,
                     blk.loop_cond.beta_head,
                     blk.loop_cond.gate_head,
                     blk.loop_cond.adapter_gate,
-                    blk.loop_cond.up_proj,
                 ):
                     nn.init.zeros_(z_lin.weight)
                     if z_lin.bias is not None:
@@ -973,6 +985,7 @@ class ConsiderForOmniLM(_BaseModel):
         )
         block_states: list[torch.Tensor] = [x_streams] if (is_delta_res or is_legacy_res) else []
         block_start: torch.Tensor = x_streams
+        attnres_rms_log: list[float] = []
         kv_reuse_set = set(self.config.kv_reuse_layers)
 
         present_kvs: list[tuple[torch.Tensor, torch.Tensor] | None] | None = (
@@ -1032,6 +1045,7 @@ class ConsiderForOmniLM(_BaseModel):
                 if is_delta_res:
                     block_states.append(x_streams - block_start)
                     x_streams = self.attn_res_mixers[boundary_to_mixer[blk_idx]](block_states)
+                    attnres_rms_log.append(float(x_streams.detach().float().pow(2).mean().sqrt().item()))
                     block_start = x_streams
                 elif is_legacy_res:
                     block_states.append(x_streams)
@@ -1144,10 +1158,12 @@ class ConsiderForOmniLM(_BaseModel):
             assert self.attn_res_mixers is not None
             block_states.append(x_streams - block_start)
             x_streams = self.attn_res_mixers[-1](block_states)
+            attnres_rms_log.append(float(x_streams.detach().float().pow(2).mean().sqrt().item()))
         elif is_legacy_res:
             assert self.attn_res_mixers is not None
             block_states.append(x_streams)
             x_streams = self.attn_res_mixers[-1](block_states)
+        self.last_attnres_rms = attnres_rms_log
 
         if use_cache and present_kvs is not None and self.engram is not None:
             if engram_prev is not None:
@@ -1395,6 +1411,9 @@ def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) 
         if blk.loop_cond is not None:
             for nm in ("gamma_head", "beta_head", "gate_head", "adapter_gate", "down_proj", "up_proj"):
                 _put_linear(tensors, f"{p}.loop_cond.{nm}", getattr(blk.loop_cond, nm))
+        if blk.reslorb_down is not None and blk.reslorb_up is not None:
+            _put_linear(tensors, f"{p}.reslorb_down", blk.reslorb_down)
+            _put_linear(tensors, f"{p}.reslorb_up", blk.reslorb_up)
         if blk.mhc2 is not None:
             tensors[f"{p}.mhc2.h_res"] = blk.mhc2.h_res_logits.detach().float().cpu().contiguous()
             tensors[f"{p}.mhc2.h_pre"] = blk.mhc2.h_pre_logits.detach().float().cpu().contiguous()
@@ -1503,6 +1522,9 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
             if blk.loop_cond is not None and f"{p}.loop_cond.gamma_head.weight" in tensors:
                 for nm in ("gamma_head", "beta_head", "gate_head", "adapter_gate", "down_proj", "up_proj"):
                     _get_linear(tensors, f"{p}.loop_cond.{nm}", getattr(blk.loop_cond, nm))
+            if blk.reslorb_down is not None and blk.reslorb_up is not None and f"{p}.reslorb_down.weight" in tensors:
+                _get_linear(tensors, f"{p}.reslorb_down", blk.reslorb_down)
+                _get_linear(tensors, f"{p}.reslorb_up", blk.reslorb_up)
             if blk.mhc2 is not None:
                 blk.mhc2.h_res_logits.copy_(tensors[f"{p}.mhc2.h_res"])
                 blk.mhc2.h_pre_logits.copy_(tensors[f"{p}.mhc2.h_pre"])

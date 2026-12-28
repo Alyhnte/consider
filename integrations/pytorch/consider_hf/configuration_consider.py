@@ -64,6 +64,7 @@ class ConsiderConfig(_BaseConfig):
         loop_adapter_rank: int = 64,
         loop_max_budget: int = 4,
         kv_cache_mode: str = "per_loop",
+        reslorb_rank: int = 0,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -108,6 +109,7 @@ class ConsiderConfig(_BaseConfig):
         self.loop_adapter_rank = int(loop_adapter_rank)
         self.loop_max_budget = int(loop_max_budget)
         self.kv_cache_mode = str(kv_cache_mode)
+        self.reslorb_rank = int(reslorb_rank)
 
     def to_rust_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -148,6 +150,7 @@ class ConsiderConfig(_BaseConfig):
             or self.ffn_act != "swiglu"
             or self.use_dory_elr
             or self.kv_cache_mode != "per_loop"
+            or self.reslorb_rank > 0
         ):
             out.update(
                 {
@@ -206,6 +209,7 @@ class ConsiderConfig(_BaseConfig):
                         "loop_adapter_rank": self.loop_adapter_rank,
                         "loop_max_budget": self.loop_max_budget,
                         "kv_cache_mode": self.kv_cache_mode,
+                        "reslorb_rank": self.reslorb_rank,
                     }
                 )
         return out
@@ -318,6 +322,30 @@ class ConsiderConfig(_BaseConfig):
                 attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
                 nope_every=4, sliding_window=256, mtp_swiglu=True,
             ),
+            "v8-apex-r48": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+                reslorb_rank=48,
+            ),
+            "v8-apex-r96": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+                reslorb_rank=96,
+            ),
             "v7-relu2": dict(
                 d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=3840,
                 ffn_act="relu2", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
@@ -337,7 +365,7 @@ class ConsiderConfig(_BaseConfig):
                 use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
                 core_start=4, core_end=10, core_loops=2, learnable_loop_scales=True,
                 use_dory_elr=True, loop_cond_dim=128, loop_adapter_rank=64, loop_max_budget=4,
-                kv_cache_mode="last_loop",
+                kv_cache_mode="per_loop",
                 rope_theta=500_000.0, zero_centered_rmsnorm=False,
                 attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
                 nope_every=4, sliding_window=256, mtp_swiglu=True,
@@ -350,7 +378,7 @@ class ConsiderConfig(_BaseConfig):
                 use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
                 core_start=8, core_end=20, core_loops=2, learnable_loop_scales=True,
                 use_dory_elr=True, loop_cond_dim=128, loop_adapter_rank=64, loop_max_budget=4,
-                kv_cache_mode="last_loop",
+                kv_cache_mode="per_loop",
                 rope_theta=500_000.0, zero_centered_rmsnorm=False,
                 attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
                 nope_every=4, sliding_window=256, mtp_swiglu=True,

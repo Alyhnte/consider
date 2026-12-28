@@ -84,7 +84,7 @@ def _top_p_probs(logits: torch.Tensor, temperature: float = 0.8, top_p: float = 
     return probs
 
 
-def _draft_mtp_token(model: torch.nn.Module, last_h: torch.Tensor, t1_id: int, device: torch.device) -> int:
+def _draft_mtp_logits(model: torch.nn.Module, last_h: torch.Tensor, t1_id: int, device: torch.device) -> torch.Tensor:
     t1_t = torch.tensor([[t1_id]], dtype=torch.long, device=device)
     with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
         next_e = model.text_embed(t1_t)
@@ -97,7 +97,11 @@ def _draft_mtp_token(model: torch.nn.Module, last_h: torch.Tensor, t1_id: int, d
         if model.config.logit_softcap > 0.0:
             cap = model.config.logit_softcap
             mtp_logits = cap * torch.tanh(mtp_logits / cap)
-    return int(torch.argmax(mtp_logits[0, -1]).item())
+    return mtp_logits[0, -1]
+
+
+def _draft_mtp_token(model: torch.nn.Module, last_h: torch.Tensor, t1_id: int, device: torch.device) -> int:
+    return int(torch.argmax(_draft_mtp_logits(model, last_h, t1_id, device)).item())
 
 
 @torch.no_grad()
@@ -201,11 +205,13 @@ def eval_mtp_speculative_sampling(
     max_new: int = 80,
     runtime_loops: int | None = None,
     seed: int = 123,
+    draft_mode: str = "sampled",
 ) -> dict[str, Any]:
-    """Benchmarks EXACT lossless speculative sampling (temperature + top-p):
-      p = softmax(z^(1)_{t+1} / T) after top-p
-      Accept draft u_hat with probability p(u_hat);
-      on rejection, sample y != u_hat from p(y) / (1 - p(u_hat)).
+    """Benchmarks EXACT lossless speculative sampling (temperature + top-p) + zero-cost Risk = 1 - p(u_hat):
+      - draft_mode='sampled' (default, Leviathan/Chen): sample u_hat ~ q = top_p(z_mtp/T),
+        accept w.p. min(1, p(u_hat) / q(u_hat)), else sample from norm(max(0, p - q)).
+      - draft_mode='greedy': u_hat = argmax z_mtp, accept w.p. p(u_hat), else p(y)/(1-p(u_hat)) for y != u_hat.
+      - Zero-cost continuous uncertainty metric: Risk(t) = 1 - p(u_hat).
     """
     prompts = [
         "Explain photosynthesis in simple terms:\n",
@@ -240,10 +246,14 @@ def eval_mtp_speculative_sampling(
         base_toks += len(gen)
         base_sec += time.perf_counter() - t0
 
-    # 2. Lossless MTP Speculative Sampling (exact rejection sampling for 1-hot draft u_hat)
+    # 2. Lossless MTP Speculative Sampling + continuous Risk = 1 - p(u_hat)
     g_rng.manual_seed(seed)
     spec_toks, spec_sec = 0, 0.0
     accepted_drafts, total_drafts = 0, 0
+    risk_sum = 0.0
+    risk_acc_sum, risk_rej_sum = 0.0, 0.0
+    ent_list: list[float] = []
+    risk_list: list[float] = []
     for pr in prompts:
         p_ids = [tok.BOS] + tok.encode(pr)
         inp = torch.tensor([p_ids], dtype=torch.long, device=device)
@@ -256,17 +266,36 @@ def eval_mtp_speculative_sampling(
         t1 = int(torch.multinomial(p0, 1, generator=g_rng).item())
         gen = [t1]
         while len(gen) < max_new and t1 != tok.EOS:
-            u_hat = _draft_mtp_token(model, last_h, t1, device)
+            q_logits = _draft_mtp_logits(model, last_h, t1, device)
+            if draft_mode == "sampled":
+                q_dist = _top_p_probs(q_logits, temperature, top_p)
+                u_hat = int(torch.multinomial(q_dist, 1, generator=g_rng).item())
+            else:
+                q_dist = None
+                u_hat = int(torch.argmax(q_logits).item())
             total_drafts += 1
 
             pair_t = torch.tensor([[t1, u_hat]], dtype=torch.long, device=device)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 v_out = model(input_ids=pair_t, past_key_values=pkv, use_cache=True, compute_audio=False, num_core_loops=runtime_loops)
             p_t2 = _top_p_probs(v_out["logits"][0, 0], temperature, top_p)
-            accept_prob = float(p_t2[u_hat].item())
+            p_u = float(p_t2[u_hat].item())
+            risk = 1.0 - p_u
+            risk_sum += risk
+            risk_list.append(risk)
+            p_nz = p_t2[p_t2 > 0]
+            ent_list.append(float(-(p_nz * p_nz.log()).sum().item()))
+
+            if draft_mode == "sampled" and q_dist is not None:
+                q_u = max(float(q_dist[u_hat].item()), 1e-12)
+                accept_prob = min(1.0, p_u / q_u)
+            else:
+                accept_prob = p_u
+
             u_rand = float(torch.rand((), device=device, generator=g_rng).item())
             if u_rand < accept_prob:
                 accepted_drafts += 1
+                risk_acc_sum += risk
                 gen.append(u_hat)
                 pkv = v_out["past_key_values"]
                 if u_hat == tok.EOS or len(gen) >= max_new:
@@ -277,9 +306,12 @@ def eval_mtp_speculative_sampling(
                 last_h = v_out["hidden_states"][:, 1:2, :]
                 t1 = t3
             else:
-                # Residual distribution: p(y) / (1 - p(u_hat)) for y != u_hat
-                p_res = p_t2.clone()
-                p_res[u_hat] = 0.0
+                risk_rej_sum += risk
+                if draft_mode == "sampled" and q_dist is not None:
+                    p_res = torch.clamp(p_t2 - q_dist, min=0.0)
+                else:
+                    p_res = p_t2.clone()
+                    p_res[u_hat] = 0.0
                 denom = float(p_res.sum().item())
                 if denom <= 1e-12:
                     t2 = u_hat
@@ -295,7 +327,16 @@ def eval_mtp_speculative_sampling(
         spec_sec += time.perf_counter() - t0
 
     acc_rate = accepted_drafts / max(1, total_drafts)
+    rej_cnt = max(1, total_drafts - accepted_drafts)
+    risk_ent_corr = 0.0
+    if len(risk_list) >= 3:
+        r_t = torch.tensor(risk_list, dtype=torch.float64)
+        e_t = torch.tensor(ent_list, dtype=torch.float64)
+        r_std, e_std = float(r_t.std().item()), float(e_t.std().item())
+        if r_std > 1e-9 and e_std > 1e-9:
+            risk_ent_corr = float(((r_t - r_t.mean()) * (e_t - e_t.mean())).mean().item() / (r_std * e_std))
     return {
+        "draft_mode": draft_mode,
         "temp": temperature,
         "top_p": top_p,
         "sample_base_tok_s": round(base_toks / max(base_sec, 1e-4), 1),
@@ -303,6 +344,10 @@ def eval_mtp_speculative_sampling(
         "sample_spec_speedup": round((spec_toks / max(spec_sec, 1e-4)) / max(1e-4, base_toks / max(base_sec, 1e-4)), 2),
         "sample_accept_pct": round(100.0 * acc_rate, 1),
         "theoretical_ceiling_x": round(1.0 + acc_rate, 2),
+        "mean_risk_1_minus_p": round(risk_sum / max(1, total_drafts), 4),
+        "risk_on_accept": round(risk_acc_sum / max(1, accepted_drafts), 4),
+        "risk_on_reject": round(risk_rej_sum / rej_cnt, 4),
+        "risk_entropy_corr": round(risk_ent_corr, 3),
     }
 
 
