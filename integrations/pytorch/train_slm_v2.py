@@ -121,25 +121,21 @@ class Muon(torch.optim.Optimizer):
 
 
 @torch.no_grad()
-def apply_qk_clip(model: nn.Module, tau: float = 100.0) -> int:
-    """Kimi K2 MuonClip-style spectral safeguard on Q/K projection weight norms."""
-    clipped = 0
+def apply_qk_clip(model: nn.Module, tau: float = 100.0) -> None:
+    """Zero-CPU-sync tensor-side Kimi K2 MuonClip safeguard on Q/K projection weight norms."""
     if tau <= 0.0:
-        return 0
+        return
     for blk in getattr(model, "blocks", []):
         wq = getattr(blk, "w_q", None)
         wk = getattr(blk, "w_k", None)
         if wq is None or wk is None:
             continue
-        q_rms = float(wq.weight.float().pow(2).mean().sqrt().item())
-        k_rms = float(wk.weight.float().pow(2).mean().sqrt().item())
+        q_rms = wq.weight.detach().float().pow(2).mean().sqrt()
+        k_rms = wk.weight.detach().float().pow(2).mean().sqrt()
         prod = q_rms * k_rms * float(wq.weight.shape[1])
-        if prod > tau:
-            scale = math.sqrt(tau / max(prod, 1e-8))
-            wq.weight.mul_(scale)
-            wk.weight.mul_(scale)
-            clipped += 1
-    return clipped
+        scale = torch.clamp(torch.sqrt(tau / prod.clamp(min=1e-8)), max=1.0).to(wq.weight.dtype)
+        wq.weight.mul_(scale)
+        wk.weight.mul_(scale)
 
 
 def build_optimizers(
@@ -623,7 +619,7 @@ def main() -> None:
                 )
                 loss = ce_loss
                 if args.z_loss > 0.0:
-                    lse = torch.logsumexp(out["logits"].float(), dim=-1)
+                    lse = torch.logsumexp(out["logits"], dim=-1).float()
                     valid_m = (tgt_t != -100)
                     z_pen = (lse[valid_m].pow(2).mean()) if valid_m.any() else lse.pow(2).mean()
                     loss = loss + args.z_loss * z_pen

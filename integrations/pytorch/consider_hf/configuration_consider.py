@@ -204,6 +204,15 @@ class ConsiderConfig(_BaseConfig):
                 use_value_residual=False, core_start=3, core_end=11, core_loops=1,
                 rope_theta=500_000.0, zero_centered_rmsnorm=False, attn_res_blocks=4,
             ),
+            "mini-v5-pro": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, core_start=3, core_end=11, core_loops=1,
+                rope_theta=500_000.0, zero_centered_rmsnorm=False, attn_res_blocks=4,
+                nope_every=4, mtp_swiglu=True,
+            ),
             "mini-v6-math": dict(
                 d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2528,
                 mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,

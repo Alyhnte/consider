@@ -59,7 +59,8 @@ class RmsNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w = (1.0 + self.gamma) if self.zero_centered else self.gamma
         if hasattr(F, "rms_norm"):
-            return F.rms_norm(x.float(), (self.dim,), w.float(), self.eps).to(x.dtype)
+            # Native fused F.rms_norm accumulates variance in FP32 internally without allocating a full FP32 copy.
+            return F.rms_norm(x, (self.dim,), w.to(x.dtype), self.eps)
         xf = x.float()
         rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return (xf * rms * w.float()).to(x.dtype)
