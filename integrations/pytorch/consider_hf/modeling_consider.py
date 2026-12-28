@@ -417,10 +417,16 @@ class CognitiveBlock(nn.Module):
         self.ffn_up = nn.Linear(d, cfg.ffn_dim, bias=False)
         self.ffn_down = nn.Linear(cfg.ffn_dim, d, bias=False)
         self.mhc2 = SinkhornMhcMixer(cfg.mhc_streams) if self.mhc_streams > 1 else None
-        # ResLorB (arXiv:2612.25762): nonlinear low-rank residual branch at block input
+        # ResLorB (arXiv:2612.25762): nonlinear low-rank residual branch at block/FFN input
         self.reslorb_rank = int(cfg.reslorb_rank)
         self.reslorb_down = nn.Linear(d, self.reslorb_rank, bias=False) if self.reslorb_rank > 0 else None
         self.reslorb_up = nn.Linear(self.reslorb_rank, d, bias=False) if self.reslorb_rank > 0 else None
+        self.reslorb_ffn_rank = int(cfg.reslorb_ffn_rank)
+        self.reslorb_ffn_down = nn.Linear(d, self.reslorb_ffn_rank, bias=False) if self.reslorb_ffn_rank > 0 else None
+        self.reslorb_ffn_up = nn.Linear(self.reslorb_ffn_rank, d, bias=False) if self.reslorb_ffn_rank > 0 else None
+        # Learnable per-head Attention Sink (gpt-oss / 2026 Quiet Attention): 1 scalar per head
+        # Adds e^{s_h} to softmax denominator with zero value vector so heads can smoothly attend to "nothing".
+        self.attn_sink = nn.Parameter(torch.zeros(self.num_heads)) if cfg.use_attn_sink else None
         # Dory 2.0: apply loop_conditioning to BOTH Core (core_start..core_end-1) AND Output (core_end..L-1)
         self.loop_cond = (
             DoryLayerLoopConditioning(d, cond_dim=cfg.loop_cond_dim, adapter_rank=cfg.loop_adapter_rank)
@@ -511,10 +517,31 @@ class CognitiveBlock(nn.Module):
                 k_rel = torch.arange(0, k_tot, device=q.device).unsqueeze(0)
                 layer_mask = ((k_rel <= q_rel) & ((q_rel - k_rel) < w)).unsqueeze(0).unsqueeze(0)
 
-        if is_flex_mask and layer_mask is not None and past_kv is None:
+        if is_flex_mask and layer_mask is not None and past_kv is None and self.attn_sink is None:
             flex_fn = _get_compiled_flex_attention()
             assert flex_fn is not None
             ctx_h = flex_fn(q, k, v, block_mask=layer_mask, enable_gqa=(self.kv_groups > 1))
+        elif self.attn_sink is not None:
+            # Exact per-head learnable attention sink (gpt-oss):
+            # softmax([q @ k^T / sqrt(d_h), s_h]) applied to [v, 0] -> exact, zero KV cache overhead!
+            k_att = self._expand_kv(k)
+            v_att = self._expand_kv(v)
+            scores = torch.matmul(q, k_att.transpose(-2, -1)) * (1.0 / math.sqrt(self.head_dim))
+            if layer_mask is not None:
+                if layer_mask.dtype == torch.bool:
+                    scores = scores.masked_fill(~layer_mask, -1e9)
+                else:
+                    scores = scores + layer_mask.to(scores.dtype)
+            elif t > 1 and is_prefill_or_full:
+                c_mask = torch.triu(
+                    torch.full((t, t), -1e9, device=scores.device, dtype=scores.dtype),
+                    diagonal=1,
+                )
+                scores = scores + c_mask.view(1, 1, t, t)
+            sink_col = self.attn_sink.to(scores.dtype).view(1, self.num_heads, 1, 1).expand(b, self.num_heads, t, 1)
+            scores_aug = torch.cat([scores, sink_col], dim=-1)
+            attn_aug = F.softmax(scores_aug.float(), dim=-1).to(v_att.dtype)
+            ctx_h = torch.matmul(attn_aug[..., :-1], v_att)
         else:
             k_att = self._expand_kv(k)
             v_att = self._expand_kv(v)
@@ -577,6 +604,9 @@ class CognitiveBlock(nn.Module):
             x_out = self.mhc2.mix_and_inject(x_mid, f_out * rs)
         else:
             x_mid = x_streams + delta1 * rs
+            if self.reslorb_ffn_down is not None and self.reslorb_ffn_up is not None:
+                xm_rms = x_mid * torch.rsqrt(x_mid.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6).to(x_mid.dtype)
+                x_mid = x_mid + self.reslorb_ffn_up(F.silu(self.reslorb_ffn_down(xm_rms)))
             f_in = self.norm2(x_mid)
             if self.ffn_gate is None:
                 f_out = self.ffn_down(F.relu(self.ffn_up(f_in)).square())
@@ -764,8 +794,12 @@ class ConsiderForOmniLM(_BaseModel):
                 nn.init.zeros_(blk.attn_gate.weight)
                 nn.init.constant_(blk.attn_gate.bias, 2.0)  # sigmoid(2) ~ 0.88 near identity at init
             if blk.post_norm1 is not None and blk.post_norm2 is not None:
-                # Peri-LN (OLMo-2 / Gemma-3): bound every sublayer delta to O(1/sqrt(2*L))
-                pn_init = 1.0 / math.sqrt(max(1, 2 * self.config.num_layers))
+                # Peri-LN (OLMo-2 / Gemma-3): bound every sublayer delta to O(1/sqrt(2*L)) or explicit peri_ln_init
+                pn_init = (
+                    float(self.config.peri_ln_init)
+                    if self.config.peri_ln_init > 0.0
+                    else (1.0 / math.sqrt(max(1, 2 * self.config.num_layers)))
+                )
                 if self.config.zero_centered_rmsnorm:
                     nn.init.constant_(blk.post_norm1.gamma, pn_init - 1.0)
                     nn.init.constant_(blk.post_norm2.gamma, pn_init - 1.0)
@@ -775,6 +809,8 @@ class ConsiderForOmniLM(_BaseModel):
             if blk.reslorb_up is not None:
                 # ResLorB exact step-0 identity: reslorb_down keeps std=0.02, ONLY reslorb_up=0
                 nn.init.zeros_(blk.reslorb_up.weight)
+            if blk.reslorb_ffn_up is not None:
+                nn.init.zeros_(blk.reslorb_ffn_up.weight)
             if blk.loop_cond is not None:
                 # Dory 2.0 identity initialization: keep down_proj & up_proj at std=0.02,
                 # zero-init ONLY adapter_gate (plus gamma/beta/gate heads) so the adapter branch
@@ -895,7 +931,7 @@ class ConsiderForOmniLM(_BaseModel):
         **_kwargs: Any,
     ) -> dict[str, Any]:
         text_e = self.text_embed(input_ids)
-        fused = text_e
+        fused = text_e * math.sqrt(float(self.config.d_model)) if self.config.use_embed_scale else text_e
         a_scale = self.config.audio_embed_scale
         if user_audio_ids is not None:
             for emb, ids in zip(self.user_audio_embeds, user_audio_ids):
@@ -1435,6 +1471,11 @@ def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) 
         if blk.reslorb_down is not None and blk.reslorb_up is not None:
             _put_linear(tensors, f"{p}.reslorb_down", blk.reslorb_down)
             _put_linear(tensors, f"{p}.reslorb_up", blk.reslorb_up)
+        if blk.reslorb_ffn_down is not None and blk.reslorb_ffn_up is not None:
+            _put_linear(tensors, f"{p}.reslorb_ffn_down", blk.reslorb_ffn_down)
+            _put_linear(tensors, f"{p}.reslorb_ffn_up", blk.reslorb_ffn_up)
+        if blk.attn_sink is not None:
+            tensors[f"{p}.attn_sink"] = blk.attn_sink.detach().float().cpu().contiguous()
         if blk.mhc2 is not None:
             tensors[f"{p}.mhc2.h_res"] = blk.mhc2.h_res_logits.detach().float().cpu().contiguous()
             tensors[f"{p}.mhc2.h_pre"] = blk.mhc2.h_pre_logits.detach().float().cpu().contiguous()
@@ -1550,6 +1591,11 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
             if blk.reslorb_down is not None and blk.reslorb_up is not None and f"{p}.reslorb_down.weight" in tensors:
                 _get_linear(tensors, f"{p}.reslorb_down", blk.reslorb_down)
                 _get_linear(tensors, f"{p}.reslorb_up", blk.reslorb_up)
+            if blk.reslorb_ffn_down is not None and blk.reslorb_ffn_up is not None and f"{p}.reslorb_ffn_down.weight" in tensors:
+                _get_linear(tensors, f"{p}.reslorb_ffn_down", blk.reslorb_ffn_down)
+                _get_linear(tensors, f"{p}.reslorb_ffn_up", blk.reslorb_ffn_up)
+            if blk.attn_sink is not None and f"{p}.attn_sink" in tensors:
+                blk.attn_sink.copy_(tensors[f"{p}.attn_sink"])
             if blk.mhc2 is not None:
                 blk.mhc2.h_res_logits.copy_(tensors[f"{p}.mhc2.h_res"])
                 blk.mhc2.h_pre_logits.copy_(tensors[f"{p}.mhc2.h_pre"])

@@ -65,7 +65,11 @@ class ConsiderConfig(_BaseConfig):
         loop_max_budget: int = 4,
         kv_cache_mode: str = "per_loop",
         reslorb_rank: int = 0,
+        reslorb_ffn_rank: int = 0,
         use_peri_ln: bool = False,
+        peri_ln_init: float = 0.0,
+        use_embed_scale: bool = False,
+        use_attn_sink: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -111,7 +115,11 @@ class ConsiderConfig(_BaseConfig):
         self.loop_max_budget = int(loop_max_budget)
         self.kv_cache_mode = str(kv_cache_mode)
         self.reslorb_rank = int(reslorb_rank)
+        self.reslorb_ffn_rank = int(reslorb_ffn_rank)
         self.use_peri_ln = bool(use_peri_ln)
+        self.peri_ln_init = float(peri_ln_init)
+        self.use_embed_scale = bool(use_embed_scale)
+        self.use_attn_sink = bool(use_attn_sink)
 
     def to_rust_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -153,7 +161,11 @@ class ConsiderConfig(_BaseConfig):
             or self.use_dory_elr
             or self.kv_cache_mode != "per_loop"
             or self.reslorb_rank > 0
+            or self.reslorb_ffn_rank > 0
             or self.use_peri_ln
+            or self.peri_ln_init > 0.0
+            or self.use_embed_scale
+            or self.use_attn_sink
         ):
             out.update(
                 {
@@ -213,7 +225,11 @@ class ConsiderConfig(_BaseConfig):
                         "loop_max_budget": self.loop_max_budget,
                         "kv_cache_mode": self.kv_cache_mode,
                         "reslorb_rank": self.reslorb_rank,
+                        "reslorb_ffn_rank": self.reslorb_ffn_rank,
                         "use_peri_ln": self.use_peri_ln,
+                        "peri_ln_init": self.peri_ln_init,
+                        "use_embed_scale": self.use_embed_scale,
+                        "use_attn_sink": self.use_attn_sink,
                     }
                 )
         return out
@@ -361,6 +377,54 @@ class ConsiderConfig(_BaseConfig):
                 attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
                 nope_every=4, sliding_window=256, mtp_swiglu=True,
                 reslorb_rank=96, use_peri_ln=True,
+            ),
+            "v9-a-embscale": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+                reslorb_rank=96, use_peri_ln=True, use_embed_scale=True,
+            ),
+            "v9-b-pn05": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+                reslorb_rank=96, use_peri_ln=True, peri_ln_init=0.5, use_embed_scale=True,
+            ),
+            "v9-c-split-reslorb": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+                reslorb_rank=48, reslorb_ffn_rank=48, use_peri_ln=True, use_embed_scale=True,
+            ),
+            "v9-d-attnsink": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=False, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+                reslorb_rank=96, use_peri_ln=True, use_embed_scale=True, use_attn_sink=True,
             ),
             "v8-super-e": dict(
                 d_model=768, num_layers=28, num_heads=12, num_kv_heads=4, ffn_dim=2560,
