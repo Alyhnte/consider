@@ -30,6 +30,7 @@ fn morphbpe_lossless_roundtrip_across_seven_scripts_and_special_tokens() {
             vocab_size: 640,
             min_frequency: 2,
             use_morph_constraints: true,
+            ..MorphBpeConfig::default()
         },
     )
     .expect("train morphbpe");
@@ -91,6 +92,7 @@ fn morphbpe_preserves_turkish_and_english_morpheme_boundaries_better_than_vanill
             vocab_size: 400,
             min_frequency: 2,
             use_morph_constraints: true,
+            ..MorphBpeConfig::default()
         },
     )
     .expect("morph bpe");
@@ -101,6 +103,7 @@ fn morphbpe_preserves_turkish_and_english_morpheme_boundaries_better_than_vanill
             vocab_size: 400,
             min_frequency: 2,
             use_morph_constraints: false,
+            ..MorphBpeConfig::default()
         },
     )
     .expect("vanilla bpe");
@@ -136,6 +139,7 @@ fn tokenizer_json_blake3_persistence_and_tamper_rejection() {
             vocab_size: 420,
             min_frequency: 2,
             use_morph_constraints: true,
+            ..MorphBpeConfig::default()
         },
     )
     .expect("train");
@@ -153,4 +157,47 @@ fn tokenizer_json_blake3_persistence_and_tamper_rejection() {
     raw = raw.replacen("true", "false", 1);
     std::fs::write(&path, raw).expect("write tampered");
     assert!(MorphBpeTokenizer::load_json(&path).is_err());
+}
+
+#[test]
+fn single_digit_numbers_isolates_digits_and_roundtrips_losslessly() {
+    let math_corpus = [
+        "345 + 789 = 1134 and 345 + 789 = 1134 and 345 + 789 = 1134",
+        "Janet has 16 eggs and 16 eggs and 16 eggs minus 3 equals 13.",
+        "Solve 3x + 4 = 19 -> 3x = 15 -> x = 5. #### 5",
+        "2026 2026 2026 1000 1000 1000 999 999 999",
+    ];
+    let tok = MorphBpeTokenizer::train(
+        &math_corpus,
+        MorphBpeConfig {
+            vocab_size: 420,
+            min_frequency: 2,
+            use_morph_constraints: true,
+            single_digit_numbers: true,
+        },
+    )
+    .expect("train single-digit morphbpe");
+    assert!(tok.single_digit_numbers());
+
+    // Every digit in "345 + 789 = 1134" must be its exact raw ASCII byte token (never merged!)
+    let ids = tok.encode("345 + 789 = 1134");
+    let pieces: Vec<String> = ids.iter().map(|&i| tok.decode(&[i]).unwrap()).collect();
+    assert_eq!(
+        pieces,
+        vec!["3", "4", "5", " ", "+", " ", "7", "8", "9", " ", "=", " ", "1", "1", "3", "4"]
+    );
+    assert_eq!(tok.decode(&ids).unwrap(), "345 + 789 = 1134");
+
+    // Algebra: "3x" and " 16" must NEVER fuse letters or spaces onto digits
+    let alg = tok.encode("3x + 16");
+    let alg_p: Vec<String> = alg.iter().map(|&i| tok.decode(&[i]).unwrap()).collect();
+    assert_eq!(alg_p, vec!["3", "x", " ", "+", " ", "1", "6"]);
+
+    // Persistence roundtrip preserves single_digit_numbers=true and BLAKE3 integrity
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("tokenizer_sd.json");
+    tok.save_json(&path).expect("save sd json");
+    let loaded = MorphBpeTokenizer::load_json(&path).expect("load sd json");
+    assert!(loaded.single_digit_numbers());
+    assert_eq!(loaded.encode("345 + 789 = 1134"), ids);
 }

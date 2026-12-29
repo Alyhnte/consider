@@ -112,6 +112,10 @@ pub struct MorphBpeConfig {
     pub min_frequency: usize,
     /// When `true` (default), enforces MorphBPE morphological boundary constraints during training.
     pub use_morph_constraints: bool,
+    /// When `true`, splits every ASCII digit (`0`-`9`) into an isolated single-character chunk
+    /// and never fuses leading spaces or letters onto digits (Qwen/DeepSeek/Gemma math standard).
+    #[serde(default)]
+    pub single_digit_numbers: bool,
 }
 
 impl Default for MorphBpeConfig {
@@ -120,6 +124,7 @@ impl Default for MorphBpeConfig {
             vocab_size: 32_768,
             min_frequency: 2,
             use_morph_constraints: true,
+            single_digit_numbers: false,
         }
     }
 }
@@ -138,6 +143,8 @@ struct SerializedTokenizer {
     format_version: String,
     vocab_size: usize,
     use_morph_constraints: bool,
+    #[serde(default)]
+    single_digit_numbers: bool,
     special_tokens: Vec<(u32, String)>,
     merges: Vec<(u32, u32, u32)>,
     blake3_hex: String,
@@ -148,6 +155,7 @@ struct SerializedTokenizer {
 pub struct MorphBpeTokenizer {
     vocab_size: usize,
     use_morph_constraints: bool,
+    single_digit_numbers: bool,
     /// Ordered merges `(left_id, right_id, merged_id)` in priority rank order.
     merges: Vec<(u32, u32, u32)>,
     /// Fast lookup `(left_id, right_id) -> (rank, merged_id)`.
@@ -173,7 +181,7 @@ impl MorphBpeTokenizer {
         let mut word_freqs: HashMap<Vec<u32>, usize> = HashMap::new();
         for &doc in corpus {
             let nfc: String = doc.nfc().collect();
-            for chunk in pretokenize_preserving_spaces(&nfc) {
+            for chunk in pretokenize_preserving_spaces(&nfc, config.single_digit_numbers) {
                 let segments = if config.use_morph_constraints {
                     split_morpheme_boundaries(&chunk)
                 } else {
@@ -278,13 +286,26 @@ impl MorphBpeTokenizer {
             }
         }
 
-        Self::from_merges(merges, config.use_morph_constraints)
+        Self::from_merges_with_options(
+            merges,
+            config.use_morph_constraints,
+            config.single_digit_numbers,
+        )
     }
 
-    /// Reconstructs a `MorphBpeTokenizer` from an ordered merge table.
+    /// Reconstructs a `MorphBpeTokenizer` from an ordered merge table (legacy `single_digit_numbers = false`).
     pub fn from_merges(
         merges: Vec<(u32, u32, u32)>,
         use_morph_constraints: bool,
+    ) -> Result<Self, CoreError> {
+        Self::from_merges_with_options(merges, use_morph_constraints, false)
+    }
+
+    /// Reconstructs a `MorphBpeTokenizer` from an ordered merge table with explicit pre-tokenization options.
+    pub fn from_merges_with_options(
+        merges: Vec<(u32, u32, u32)>,
+        use_morph_constraints: bool,
+        single_digit_numbers: bool,
     ) -> Result<Self, CoreError> {
         let base_size = SpecialTokens::MERGE_OFFSET as usize;
         let vocab_size = base_size + merges.len();
@@ -319,6 +340,7 @@ impl MorphBpeTokenizer {
         Ok(Self {
             vocab_size,
             use_morph_constraints,
+            single_digit_numbers,
             merges,
             merge_ranks,
             id_to_bytes,
@@ -334,6 +356,66 @@ impl MorphBpeTokenizer {
     #[must_use]
     pub fn use_morph_constraints(&self) -> bool {
         self.use_morph_constraints
+    }
+
+    #[must_use]
+    pub fn single_digit_numbers(&self) -> bool {
+        self.single_digit_numbers
+    }
+
+    /// Fast raw byte decode for streaming `.tokbin` retokenization (lossy UTF-8 safe).
+    #[must_use]
+    pub fn decode_lossy(&self, ids: &[u32]) -> String {
+        let mut bytes = Vec::with_capacity(ids.len() * 2);
+        for &id in ids {
+            if let Some(tok_bytes) = self.id_to_bytes.get(id as usize)
+                && id >= SpecialTokens::BYTE_OFFSET
+            {
+                bytes.extend_from_slice(tok_bytes);
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Encodes a single pre-tokenized chunk with an external memoization cache (10-30x faster for bulk retokenization).
+    pub fn encode_cached_into(
+        &self,
+        text: &str,
+        cache: &mut HashMap<String, Vec<u32>>,
+        out: &mut Vec<u32>,
+    ) {
+        let nfc: String = text.nfc().collect();
+        for chunk in pretokenize_preserving_spaces(&nfc, self.single_digit_numbers) {
+            if let Some(cached) = cache.get(&chunk) {
+                out.extend_from_slice(cached);
+                continue;
+            }
+            let mut ids: Vec<u32> = chunk
+                .as_bytes()
+                .iter()
+                .map(|&b| SpecialTokens::BYTE_OFFSET + u32::from(b))
+                .collect();
+            while ids.len() >= 2 {
+                let mut best_rank = usize::MAX;
+                let mut best_pair = None;
+                for w in ids.windows(2) {
+                    if let Some(&(rank, merged)) = self.merge_ranks.get(&(w[0], w[1]))
+                        && rank < best_rank
+                    {
+                        best_rank = rank;
+                        best_pair = Some((w[0], w[1], merged));
+                    }
+                }
+                let Some((l, r, m)) = best_pair else {
+                    break;
+                };
+                apply_single_merge_in_place(&mut ids, l, r, m);
+            }
+            out.extend_from_slice(&ids);
+            if cache.len() < 300_000 {
+                cache.insert(chunk, ids);
+            }
+        }
     }
 
     /// Encodes text while recognizing explicit `<|...|>` special control tokens inline.
@@ -428,12 +510,22 @@ impl MorphBpeTokenizer {
             .into_iter()
             .map(|sp| (sp.id(), sp.as_str().to_string()))
             .collect();
-        let blake3_hex = compute_merges_blake3(self.vocab_size, self.use_morph_constraints, &self.merges);
+        let blake3_hex = compute_merges_blake3(
+            self.vocab_size,
+            self.use_morph_constraints,
+            self.single_digit_numbers,
+            &self.merges,
+        );
 
         let payload = SerializedTokenizer {
-            format_version: "morphbpe-v1".into(),
+            format_version: if self.single_digit_numbers {
+                "morphbpe-v2".into()
+            } else {
+                "morphbpe-v1".into()
+            },
             vocab_size: self.vocab_size,
             use_morph_constraints: self.use_morph_constraints,
+            single_digit_numbers: self.single_digit_numbers,
             special_tokens,
             merges: self.merges.clone(),
             blake3_hex,
@@ -453,6 +545,7 @@ impl MorphBpeTokenizer {
         let expected_hash = compute_merges_blake3(
             parsed.vocab_size,
             parsed.use_morph_constraints,
+            parsed.single_digit_numbers,
             &parsed.merges,
         );
         if expected_hash != parsed.blake3_hex {
@@ -460,12 +553,16 @@ impl MorphBpeTokenizer {
                 "tokenizer.json BLAKE3 integrity verification failed".into(),
             ));
         }
-        Self::from_merges(parsed.merges, parsed.use_morph_constraints)
+        Self::from_merges_with_options(
+            parsed.merges,
+            parsed.use_morph_constraints,
+            parsed.single_digit_numbers,
+        )
     }
 
     fn encode_plain_into(&self, text: &str, out: &mut Vec<u32>) {
         // Pure standard Byte-Level BPE inference — ZERO runtime morphological overhead!
-        for chunk in pretokenize_preserving_spaces(text) {
+        for chunk in pretokenize_preserving_spaces(text, self.single_digit_numbers) {
             let mut ids: Vec<u32> = chunk
                 .as_bytes()
                 .iter()
@@ -523,10 +620,23 @@ impl Tokenizer for MorphBpeTokenizer {
 
 /// Lossless GPT-style pre-tokenizer splitting words while attaching a single leading space
 /// to the following word chunk so `chunks.concat() == text`.
-fn pretokenize_preserving_spaces(text: &str) -> Vec<String> {
+///
+/// When `single_digit_numbers == true` (`morphbpe-v2`):
+/// - Every ASCII digit (`'0'..='9'`) is emitted as an isolated 1-char chunk.
+/// - Leading spaces ONLY attach to alphabetic runs (`is_alphabetic`), never to digits.
+/// - Alphabetic runs stop at digits (e.g., `"3x"` -> `["3", "x"]`, `" 789"` -> `[" ", "7", "8", "9"]`).
+fn pretokenize_preserving_spaces(text: &str, single_digit_numbers: bool) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut cur = String::new();
     let mut chars = text.chars().peekable();
+
+    let is_word_char = |ch: char| -> bool {
+        if single_digit_numbers {
+            ch.is_alphabetic()
+        } else {
+            ch.is_alphanumeric()
+        }
+    };
 
     while let Some(c) = chars.next() {
         if c == ' ' {
@@ -534,10 +644,10 @@ fn pretokenize_preserving_spaces(text: &str) -> Vec<String> {
                 chunks.push(std::mem::take(&mut cur));
             }
             cur.push(' ');
-            // Attach following alphanumeric run to the leading space.
-            if chars.peek().is_some_and(|n| n.is_alphanumeric()) {
+            // Attach following word run (letters only when single_digit_numbers=true).
+            if chars.peek().is_some_and(|&n| is_word_char(n)) {
                 while let Some(&n) = chars.peek() {
-                    if n.is_alphanumeric() {
+                    if is_word_char(n) {
                         cur.push(n);
                         chars.next();
                     } else {
@@ -548,10 +658,15 @@ fn pretokenize_preserving_spaces(text: &str) -> Vec<String> {
             } else {
                 chunks.push(std::mem::take(&mut cur));
             }
-        } else if c.is_alphanumeric() {
+        } else if single_digit_numbers && c.is_ascii_digit() {
+            if !cur.is_empty() {
+                chunks.push(std::mem::take(&mut cur));
+            }
+            chunks.push(c.to_string());
+        } else if is_word_char(c) {
             cur.push(c);
             while let Some(&n) = chars.peek() {
-                if n.is_alphanumeric() {
+                if is_word_char(n) {
                     cur.push(n);
                     chars.next();
                 } else {
@@ -593,12 +708,20 @@ fn apply_single_merge_in_place(seq: &mut Vec<u32>, left: u32, right: u32, new_id
 fn compute_merges_blake3(
     vocab_size: usize,
     use_morph_constraints: bool,
+    single_digit_numbers: bool,
     merges: &[(u32, u32, u32)],
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"consider::morphbpe-v1");
+    if single_digit_numbers {
+        hasher.update(b"consider::morphbpe-v2");
+    } else {
+        hasher.update(b"consider::morphbpe-v1");
+    }
     hasher.update(&(vocab_size as u64).to_le_bytes());
     hasher.update(&[u8::from(use_morph_constraints)]);
+    if single_digit_numbers {
+        hasher.update(&[1_u8]);
+    }
     for &(l, r, m) in merges {
         hasher.update(&l.to_le_bytes());
         hasher.update(&r.to_le_bytes());

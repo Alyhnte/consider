@@ -39,6 +39,7 @@ class PyMorphBpeTokenizer:
     def __init__(self, path: Path) -> None:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         self.vocab_size = int(data["vocab_size"])
+        self.single_digit_numbers = bool(data.get("single_digit_numbers", False))
         self.merges: list[tuple[int, int, int]] = [
             (int(a), int(b), int(c)) for a, b, c in data["merges"]
         ]
@@ -53,12 +54,16 @@ class PyMorphBpeTokenizer:
             self.id_to_bytes[c] = self.id_to_bytes[a] + self.id_to_bytes[b]
 
     @staticmethod
-    def _pretokenize_preserving_spaces(text: str) -> list[str]:
+    def _pretokenize_preserving_spaces(text: str, single_digit_numbers: bool = False) -> list[str]:
         """Exact mirror of Rust `cognitive_tokenizer::bpe::pretokenize_preserving_spaces`."""
         chunks: list[str] = []
         cur: list[str] = []
         n = len(text)
         i = 0
+
+        def _is_word_char(ch: str) -> bool:
+            return ch.isalpha() if single_digit_numbers else ch.isalnum()
+
         while i < n:
             c = text[i]
             i += 1
@@ -67,15 +72,20 @@ class PyMorphBpeTokenizer:
                     chunks.append("".join(cur))
                     cur.clear()
                 cur.append(" ")
-                if i < n and text[i].isalnum():
-                    while i < n and text[i].isalnum():
+                if i < n and _is_word_char(text[i]):
+                    while i < n and _is_word_char(text[i]):
                         cur.append(text[i])
                         i += 1
                 chunks.append("".join(cur))
                 cur.clear()
-            elif c.isalnum():
+            elif single_digit_numbers and ("0" <= c <= "9"):
+                if cur:
+                    chunks.append("".join(cur))
+                    cur.clear()
+                chunks.append(c)
+            elif _is_word_char(c):
                 cur.append(c)
-                while i < n and text[i].isalnum():
+                while i < n and _is_word_char(text[i]):
                     cur.append(text[i])
                     i += 1
                 chunks.append("".join(cur))
@@ -92,7 +102,7 @@ class PyMorphBpeTokenizer:
     def encode(self, text: str) -> list[int]:
         text = unicodedata.normalize("NFC", text)
         out: list[int] = []
-        for chunk in self._pretokenize_preserving_spaces(text):
+        for chunk in self._pretokenize_preserving_spaces(text, self.single_digit_numbers):
             ids = [self.BYTE_OFFSET + b for b in chunk.encode("utf-8")]
             while len(ids) >= 2:
                 best_rank = 1 << 30

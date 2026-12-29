@@ -114,6 +114,8 @@ fn run_cli() -> Result<(), CoreError> {
 
     match args[0].as_str() {
         "train-tokenizer" => cmd_train_tokenizer(&args[1..]),
+        "train-tokenizer-from-tokbin" => cmd_train_tokenizer_from_tokbin(&args[1..]),
+        "retokenize-tokbin" => cmd_retokenize_tokbin(&args[1..]),
         "train-codec" => cmd_train_codec(&args[1..]),
         "train-vision" => cmd_train_vision(&args[1..]),
         "train-lm" => cmd_train_lm(&args[1..]),
@@ -183,6 +185,7 @@ fn cmd_train_tokenizer(args: &[String]) -> Result<(), CoreError> {
     let max_docs = flag_val(args, "--max-docs")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0_usize);
+    let single_digit = args.iter().any(|a| a == "--single-digit-numbers");
 
     let t0 = Instant::now();
     let mut docs = data::load_text_corpus(&data_path)?;
@@ -198,6 +201,7 @@ fn cmd_train_tokenizer(args: &[String]) -> Result<(), CoreError> {
             vocab_size,
             min_frequency,
             use_morph_constraints: true,
+            single_digit_numbers: single_digit,
         },
     )?;
     if let Some(parent) = Path::new(&out_path).parent()
@@ -208,10 +212,244 @@ fn cmd_train_tokenizer(args: &[String]) -> Result<(), CoreError> {
     }
     tok.save_json(&out_path)?;
     println!(
-        "[cognitive-train] MorphBPE saved to `{out_path}` (docs={}, vocab_size={}, merges={}, elapsed={:.2}s)",
+        "[cognitive-train] MorphBPE saved to `{out_path}` (docs={}, vocab_size={}, merges={}, single_digit={}, elapsed={:.2}s)",
         docs.len(),
         tok.vocab_size(),
         tok.num_merges(),
+        tok.single_digit_numbers(),
+        t0.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+/// Decodes a balanced document sample from one or more comma-separated `.tokbin` caches using
+/// `--old-tok` and trains a fresh `MorphBpeTokenizer` (with `--single-digit-numbers` support).
+fn cmd_train_tokenizer_from_tokbin(args: &[String]) -> Result<(), CoreError> {
+    use std::io::{BufReader, Read};
+
+    let old_tok_path = flag_val(args, "--old-tok")
+        .ok_or_else(|| CoreError::InvalidConfig("missing --old-tok <old.json>".into()))?;
+    let inputs_str = flag_val(args, "--in")
+        .ok_or_else(|| CoreError::InvalidConfig("missing --in <a.tokbin[,b.tokbin]>".into()))?;
+    let out_path = flag_val(args, "--out")
+        .ok_or_else(|| CoreError::InvalidConfig("missing --out <new.json>".into()))?;
+    let vocab_size: usize = flag_val(args, "--vocab-size").and_then(|s| s.parse().ok()).unwrap_or(32_768);
+    let min_frequency: usize = flag_val(args, "--min-freq").and_then(|s| s.parse().ok()).unwrap_or(2);
+    let max_docs_per_file: usize = flag_val(args, "--max-docs-per-file").and_then(|s| s.parse().ok()).unwrap_or(40_000);
+    let stride_docs: usize = flag_val(args, "--stride-docs").and_then(|s| s.parse().ok()).unwrap_or(4).max(1);
+    let single_digit = args.iter().any(|a| a == "--single-digit-numbers");
+
+    let t0 = Instant::now();
+    let old_tok = MorphBpeTokenizer::load_json(&old_tok_path)?;
+    let mut docs: Vec<String> = Vec::new();
+
+    for path in inputs_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let f = fs::File::open(path)
+            .map_err(|e| CoreError::Io(format!("open `{path}` failed: {e}")))?;
+        let mut reader = BufReader::with_capacity(8 * 1024 * 1024, f);
+        let mut buf = vec![0_u8; 4 * 1024 * 1024];
+        let mut cur_ids: Vec<u32> = Vec::with_capacity(1024);
+        let mut seen_docs = 0_usize;
+        let mut kept_docs = 0_usize;
+
+        'file_loop: loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| CoreError::Io(format!("read `{path}` failed: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            for ch in buf[..n].chunks_exact(4) {
+                let id = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                if id == SpecialTokens::BOS {
+                    cur_ids.clear();
+                } else if id == SpecialTokens::EOS {
+                    if !cur_ids.is_empty() {
+                        if seen_docs.is_multiple_of(stride_docs) {
+                            let s = old_tok.decode_lossy(&cur_ids);
+                            if s.len() >= 16 {
+                                // Cap per-doc length for tokenizer training speed & domain balance
+                                let capped = if s.len() > 4096 {
+                                    let mut end = 4096;
+                                    while end > 0 && !s.is_char_boundary(end) {
+                                        end -= 1;
+                                    }
+                                    s[..end].to_string()
+                                } else {
+                                    s
+                                };
+                                docs.push(capped);
+                                kept_docs += 1;
+                            }
+                        }
+                        seen_docs += 1;
+                        cur_ids.clear();
+                        if kept_docs >= max_docs_per_file {
+                            break 'file_loop;
+                        }
+                    }
+                } else if id >= SpecialTokens::BYTE_OFFSET {
+                    cur_ids.push(id);
+                }
+            }
+        }
+        println!(
+            "[train-tokenizer-from-tokbin] sampled {kept_docs} docs (scanned {seen_docs}) from `{path}`"
+        );
+    }
+
+    let refs: Vec<&str> = docs.iter().map(String::as_str).collect();
+    let new_tok = MorphBpeTokenizer::train(
+        &refs,
+        MorphBpeConfig {
+            vocab_size,
+            min_frequency,
+            use_morph_constraints: true,
+            single_digit_numbers: single_digit,
+        },
+    )?;
+    if let Some(parent) = Path::new(&out_path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| CoreError::Io(format!("create tokenizer dir failed: {e}")))?;
+    }
+    new_tok.save_json(&out_path)?;
+    println!(
+        "[train-tokenizer-from-tokbin] Saved `{out_path}` (docs={}, vocab_size={}, merges={}, single_digit={}, elapsed={:.2}s)",
+        docs.len(),
+        new_tok.vocab_size(),
+        new_tok.num_merges(),
+        new_tok.single_digit_numbers(),
+        t0.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+/// Streaming Pure-Rust `.tokbin` retokenizer preserving exact `BOS`/`EOS` document boundaries.
+fn cmd_retokenize_tokbin(args: &[String]) -> Result<(), CoreError> {
+    use std::collections::HashMap;
+    use std::io::{BufReader, BufWriter, Read, Write};
+
+    let old_tok_path = flag_val(args, "--old-tok")
+        .ok_or_else(|| CoreError::InvalidConfig("missing --old-tok <old.json>".into()))?;
+    let new_tok_path = flag_val(args, "--new-tok")
+        .ok_or_else(|| CoreError::InvalidConfig("missing --new-tok <new.json>".into()))?;
+    let in_path = flag_val(args, "--in")
+        .ok_or_else(|| CoreError::InvalidConfig("missing --in <old.tokbin>".into()))?;
+    let out_path = flag_val(args, "--out")
+        .ok_or_else(|| CoreError::InvalidConfig("missing --out <new.tokbin>".into()))?;
+
+    let t0 = Instant::now();
+    let old_tok = MorphBpeTokenizer::load_json(&old_tok_path)?;
+    let new_tok = MorphBpeTokenizer::load_json(&new_tok_path)?;
+
+    let in_file = fs::File::open(&in_path)
+        .map_err(|e| CoreError::Io(format!("open `{in_path}` failed: {e}")))?;
+    if let Some(parent) = Path::new(&out_path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| CoreError::Io(format!("create out dir failed: {e}")))?;
+    }
+    let out_file = fs::File::create(&out_path)
+        .map_err(|e| CoreError::Io(format!("create `{out_path}` failed: {e}")))?;
+
+    let mut reader = BufReader::with_capacity(8 * 1024 * 1024, in_file);
+    let mut writer = BufWriter::with_capacity(8 * 1024 * 1024, out_file);
+    let mut buf = vec![0_u8; 4 * 1024 * 1024];
+    let mut cur_ids: Vec<u32> = Vec::with_capacity(4096);
+    let mut enc_ids: Vec<u32> = Vec::with_capacity(4096);
+    let mut out_bytes: Vec<u8> = Vec::with_capacity(16384);
+    let mut cache: HashMap<String, Vec<u32>> = HashMap::with_capacity(65_536);
+
+    let mut docs = 0_u64;
+    let mut in_tokens = 0_u64;
+    let mut out_tokens = 0_u64;
+
+    let flush_doc = |cur_ids: &mut Vec<u32>,
+                     enc_ids: &mut Vec<u32>,
+                     out_bytes: &mut Vec<u8>,
+                     cache: &mut HashMap<String, Vec<u32>>,
+                     writer: &mut BufWriter<fs::File>,
+                     docs: &mut u64,
+                     out_tokens: &mut u64|
+     -> Result<(), CoreError> {
+        if cur_ids.is_empty() {
+            return Ok(());
+        }
+        let text = old_tok.decode_lossy(cur_ids);
+        enc_ids.clear();
+        enc_ids.push(SpecialTokens::BOS);
+        new_tok.encode_cached_into(&text, cache, enc_ids);
+        enc_ids.push(SpecialTokens::EOS);
+
+        out_bytes.clear();
+        out_bytes.reserve(enc_ids.len() * 4);
+        for &tid in enc_ids.iter() {
+            out_bytes.extend_from_slice(&tid.to_le_bytes());
+        }
+        writer
+            .write_all(out_bytes)
+            .map_err(|e| CoreError::Io(format!("write `{out_path}` failed: {e}")))?;
+        *out_tokens += enc_ids.len() as u64;
+        *docs += 1;
+        cur_ids.clear();
+        Ok(())
+    };
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| CoreError::Io(format!("read `{in_path}` failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        for ch in buf[..n].chunks_exact(4) {
+            let id = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            in_tokens += 1;
+            if id == SpecialTokens::BOS {
+                flush_doc(
+                    &mut cur_ids,
+                    &mut enc_ids,
+                    &mut out_bytes,
+                    &mut cache,
+                    &mut writer,
+                    &mut docs,
+                    &mut out_tokens,
+                )?;
+            } else if id == SpecialTokens::EOS {
+                flush_doc(
+                    &mut cur_ids,
+                    &mut enc_ids,
+                    &mut out_bytes,
+                    &mut cache,
+                    &mut writer,
+                    &mut docs,
+                    &mut out_tokens,
+                )?;
+            } else if id >= SpecialTokens::BYTE_OFFSET {
+                cur_ids.push(id);
+            }
+        }
+    }
+    flush_doc(
+        &mut cur_ids,
+        &mut enc_ids,
+        &mut out_bytes,
+        &mut cache,
+        &mut writer,
+        &mut docs,
+        &mut out_tokens,
+    )?;
+    writer
+        .flush()
+        .map_err(|e| CoreError::Io(format!("flush `{out_path}` failed: {e}")))?;
+
+    let ratio = (out_tokens as f64) / (in_tokens.max(1) as f64);
+    println!(
+        "[retokenize-tokbin] `{in_path}` -> `{out_path}` | docs={docs} | in_toks={in_tokens} -> out_toks={out_tokens} (ratio={ratio:.4}x) | cache={} | elapsed={:.2}s",
+        cache.len(),
         t0.elapsed().as_secs_f32()
     );
     Ok(())

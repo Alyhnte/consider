@@ -95,6 +95,7 @@ fn multilingual_omni_lm_trains_jointly_emits_native_tts_pcm_and_roundtrips_safet
             vocab_size: 360,
             min_frequency: 2,
             use_morph_constraints: true,
+            ..MorphBpeConfig::default()
         },
     )
     .expect("train tokenizer");
@@ -195,6 +196,7 @@ fn consider_nano_cognitive_lm_trains_natively_on_vulkan_gpu() {
             vocab_size: 512,
             min_frequency: 2,
             use_morph_constraints: true,
+            ..MorphBpeConfig::default()
         },
     )
     .expect("train tok");
