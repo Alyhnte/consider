@@ -56,6 +56,7 @@ class PyMorphBpeTokenizer:
         }
         for a, b, c in self.merges:
             self.id_to_bytes[c] = self.id_to_bytes[a] + self.id_to_bytes[b]
+        self._chunk_cache: dict[str, list[int]] = {}
 
     @staticmethod
     def _pretokenize_preserving_spaces(text: str, single_digit_numbers: bool = False) -> list[str]:
@@ -106,14 +107,21 @@ class PyMorphBpeTokenizer:
     def encode(self, text: str) -> list[int]:
         text = unicodedata.normalize("NFC", text)
         out: list[int] = []
+        cache = self._chunk_cache
+        ranks = self.merge_ranks
+        bo = self.BYTE_OFFSET
         for chunk in self._pretokenize_preserving_spaces(text, self.single_digit_numbers):
-            ids = [self.BYTE_OFFSET + b for b in chunk.encode("utf-8")]
+            cached = cache.get(chunk)
+            if cached is not None:
+                out.extend(cached)
+                continue
+            ids = [bo + b for b in chunk.encode("utf-8")]
             while len(ids) >= 2:
                 best_rank = 1 << 30
                 best_pair: tuple[int, int, int] | None = None
                 for i in range(len(ids) - 1):
                     pair = (ids[i], ids[i + 1])
-                    hit = self.merge_ranks.get(pair)
+                    hit = ranks.get(pair)
                     if hit is not None and hit[0] < best_rank:
                         best_rank = hit[0]
                         best_pair = (pair[0], pair[1], hit[1])
@@ -122,14 +130,17 @@ class PyMorphBpeTokenizer:
                 l_id, r_id, m_id = best_pair
                 nxt: list[int] = []
                 i = 0
-                while i < len(ids):
-                    if i + 1 < len(ids) and ids[i] == l_id and ids[i + 1] == r_id:
+                n_ids = len(ids)
+                while i < n_ids:
+                    if i + 1 < n_ids and ids[i] == l_id and ids[i + 1] == r_id:
                         nxt.append(m_id)
                         i += 2
                     else:
                         nxt.append(ids[i])
                         i += 1
                 ids = nxt
+            if len(cache) < 262_144:
+                cache[chunk] = ids
             out.extend(ids)
         return out
 

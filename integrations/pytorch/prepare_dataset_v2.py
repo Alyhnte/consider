@@ -247,8 +247,8 @@ STAGE1_ORGANIC_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
         "json",
         _hf_urls(
             "allenai/dolma3_mix-150B-1025",
-            [f"data/olmocr_science_pdfs-science_math_and_technology/shard_{i:08d}.jsonl.zst" for i in range(1, 7)]
-            + [f"data/olmocr_science_pdfs-education_and_jobs/shard_{i:08d}.jsonl.zst" for i in range(1, 5)],
+            [f"data/olmocr_science_pdfs-science_math_and_technology/shard_{i:08d}.jsonl.zst" for i in range(1, 13)]
+            + [f"data/olmocr_science_pdfs-education_and_jobs/shard_{i:08d}.jsonl.zst" for i in range(1, 9)],
         ),
         "organic_science_pdf",
         0.10,
@@ -351,7 +351,7 @@ STAGE2_ANNEAL_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
     (
         "allenai/dolma3_olmocr_stem_s2",
         "json",
-        _hf_urls("allenai/dolma3_mix-150B-1025", [f"data/olmocr_science_pdfs-science_math_and_technology/shard_{i:08d}.jsonl.zst" for i in range(7, 13)]),
+        _hf_urls("allenai/dolma3_mix-150B-1025", [f"data/olmocr_science_pdfs-science_math_and_technology/shard_{i:08d}.jsonl.zst" for i in range(13, 21)]),
         "anneal_science_pdf",
         0.10,
         "text_strict",
@@ -426,7 +426,7 @@ STAGE2_ANNEAL_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
     (
         "arqa39/proofwriter-owa_s2",
         "parquet",
-        _hf_urls("arqa39/proofwriter-cut", ["owa-att-neg-d3/train.parquet", "owa-rel-neg-d3/train.parquet"]),
+        _hf_urls("arqa39/proofwriter-cut", ["owa-att-neg-d2/train.parquet", "owa-att-neg-d3/train.parquet", "owa-rel-neg-d3/train.parquet"]),
         "anneal_logic_proofwriter",
         0.05,
         "proofwriter_owa",
@@ -579,7 +579,7 @@ STAGE3_SFT_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
     (
         "arqa39/proofwriter-owa_sft",
         "parquet",
-        _hf_urls("arqa39/proofwriter-cut", ["owa-att-neg-d3/train.parquet", "owa-rel-neg-d3/train.parquet"]),
+        _hf_urls("arqa39/proofwriter-cut", ["owa-att-neg-d5/train.parquet", "owa-rel-neg-d5/train.parquet"]),
         "sft_logic_proofwriter",
         0.03,
         "proofwriter_owa",
@@ -1849,11 +1849,22 @@ def extract_v2_record(
         if lang not in ("en", "eng", "english"):
             return None, None, False, False
         ctx = str(row.get("context") or row.get("passage") or "").strip()
+        if not ctx and isinstance(row.get("documents"), list):
+            doc_parts = []
+            for d in row["documents"]:
+                if isinstance(d, dict):
+                    t_d = str(d.get("title") or "").strip()
+                    b_d = str(d.get("text") or "").strip()
+                    if b_d:
+                        doc_parts.append(f"[{t_d}]\n{b_d}" if t_d else b_d)
+                elif isinstance(d, str) and d.strip():
+                    doc_parts.append(d.strip())
+            ctx = "\n\n".join(doc_parts)
         q = str(row.get("question") or row.get("query") or "").strip()
-        ans = str(row.get("reference_answer") or row.get("chosen") or "").strip()
-        if not q or not ans:
+        ans = str(row.get("chosen") or row.get("reference_answer") or "").strip()
+        if not q or not ans or not ctx or len(ctx) > 4800:
             return None, None, False, False
-        prompt = f"Context:\n{ctx}\n\nQuestion: {q}" if ctx else q
+        prompt = f"Context:\n{ctx}\n\nQuestion: {q}\nAnswer using only the provided context. If the documents do not contain the answer, state that explicitly."
         txt, turns = format_sft_pair(prompt, ans)
         return txt, turns, False, False
 
@@ -1933,7 +1944,10 @@ def collect_stage(
             "agentnet_step_verified",
             "text_to_terminal_v2",
         )
-        max_scan = max(quota * 45, 80_000 if kind in grouped_kinds else 3_000)
+        max_scan = max(
+            quota * (200 if kind == "nemotron_math_v2_low" else 45),
+            450_000 if kind == "nemotron_math_v2_low" else (80_000 if kind in grouped_kinds else 3_000),
+        )
         fetch_quota = int(math.ceil(quota * 1.12)) if quota >= 20 else quota
         src_rows: list[dict[str, Any]] = []
         last_err: Exception | None = None
@@ -1974,8 +1988,9 @@ def collect_stage(
                         rec["turns"] = turns
                     src_rows.append(rec)
                     got += 1
-                    if got % 2000 == 0:
-                        print(f"[prepare_v2.2][{stage_name}] {tag}: {got}/{quota} (scanned={scanned})...", flush=True)
+                    log_step = 10_000 if quota >= 20_000 else 2_000
+                    if got % log_step == 0:
+                        print(f"[prepare_v2.2][{stage_name}] {tag}: {got:,}/{quota:,} (scanned={scanned:,})...", flush=True)
                 last_err = None
                 break
             except Exception as exc:
@@ -2009,7 +2024,7 @@ def collect_stage(
     for spec in sources:
         tag = spec[0]
         quota = max(2, int(round(target_docs * spec[4])))
-        rows, st = fetched_map[tag]
+        rows, st = fetched_map.pop(tag)
         kept_cnt = 0
         for rec in rows:
             if kept_cnt >= quota:
@@ -2022,6 +2037,10 @@ def collect_stage(
             kept_cnt += 1
         st["kept_after_dedup"] = kept_cnt
         stats_by_src[tag] = st
+        print(
+            f"[prepare_v2.2][dedup][{stage_name}] {tag}: kept={kept_cnt:,}/{quota:,} (total_stage={len(collected):,})",
+            flush=True,
+        )
 
     return collected, stats_by_src
 
@@ -2029,6 +2048,8 @@ def collect_stage(
 def pack_jsonl_to_tokbin(jsonl_path: Path, tok_path: Path, out_bin: Path) -> int:
     tok = PyMorphBpeTokenizer(tok_path)
     total_toks = 0
+    docs = 0
+    t0 = time.perf_counter()
     out_bin.parent.mkdir(parents=True, exist_ok=True)
     buf: list[int] = []
     with jsonl_path.open("r", encoding="utf-8") as fin, out_bin.open("wb") as fout:
@@ -2041,12 +2062,23 @@ def pack_jsonl_to_tokbin(jsonl_path: Path, tok_path: Path, out_bin: Path) -> int
             ids = [tok.BOS] + tok.encode(txt) + [tok.EOS]
             buf.extend(ids)
             total_toks += len(ids)
+            docs += 1
             if len(buf) >= 262_144:
                 fout.write(struct.pack(f"<{len(buf)}i", *buf))
                 buf.clear()
+            if docs % 50_000 == 0:
+                dt = max(1e-6, time.perf_counter() - t0)
+                print(
+                    f"[prepare_v2.2][pack] {jsonl_path.name}: {docs:,} docs, {total_toks:,} toks ({total_toks/dt:,.0f} tok/s)",
+                    flush=True,
+                )
         if buf:
             fout.write(struct.pack(f"<{len(buf)}i", *buf))
-    print(f"[prepare_v2.2][pack] {jsonl_path.name} -> {out_bin} ({total_toks:,} tokens)", flush=True)
+    dt = max(1e-6, time.perf_counter() - t0)
+    print(
+        f"[prepare_v2.2][pack] {jsonl_path.name} -> {out_bin} ({total_toks:,} tokens, {docs:,} docs in {dt:.1f}s = {total_toks/dt:,.0f} tok/s)",
+        flush=True,
+    )
     return total_toks
 
 
@@ -2059,6 +2091,7 @@ def main() -> None:
     ap.add_argument("--stage1-docs", type=int, default=0)
     ap.add_argument("--stage2-docs", type=int, default=0)
     ap.add_argument("--stage3-docs", type=int, default=0)
+    ap.add_argument("--skip-stage1", action="store_true")
     ap.add_argument("--skip-stage2", action="store_true")
     ap.add_argument("--skip-stage3", action="store_true")
     ap.add_argument("--pack-tokenizer", type=Path, default=None)
@@ -2067,7 +2100,7 @@ def main() -> None:
     args = ap.parse_args()
 
     prof = PROFILES[args.profile]
-    s1_n = args.stage1_docs or prof["stage1_docs"]
+    s1_n = 0 if args.skip_stage1 else (args.stage1_docs or prof["stage1_docs"])
     s2_n = 0 if args.skip_stage2 else (args.stage2_docs or prof["stage2_docs"])
     s3_n = 0 if args.skip_stage3 else (args.stage3_docs or prof["stage3_docs"])
 
@@ -2095,54 +2128,64 @@ def main() -> None:
             for idx in order:
                 f.write(json.dumps(rows[int(idx)], ensure_ascii=False) + "\n")
 
-    s1_rows, s1_stats = collect_stage(
-        STAGE1_ORGANIC_SOURCES, s1_n, "stage1_organic", dedup, decon, is_sft=False, cache_dir=cache_dir, workers=args.workers
-    )
-    _shuffle_and_write(s1_rows, text_dir / "stage1_organic.jsonl")
+    s1_cnt, s1_stats = 0, {}
+    if s1_n > 0:
+        s1_rows, s1_stats = collect_stage(
+            STAGE1_ORGANIC_SOURCES, s1_n, "stage1_organic", dedup, decon, is_sft=False, cache_dir=cache_dir, workers=args.workers
+        )
+        s1_cnt = len(s1_rows)
+        _shuffle_and_write(s1_rows, text_dir / "stage1_organic.jsonl")
+        s1_rows.clear()
 
-    s2_rows, s2_stats = ([], {})
+    s2_cnt, s2_stats = 0, {}
     if s2_n > 0:
         s2_rows, s2_stats = collect_stage(
             STAGE2_ANNEAL_SOURCES, s2_n, "stage2_anneal", dedup, decon, is_sft=False, cache_dir=cache_dir, workers=args.workers
         )
+        s2_cnt = len(s2_rows)
         _shuffle_and_write(s2_rows, text_dir / "stage2_anneal.jsonl")
+        s2_rows.clear()
 
-    s3_rows, s3_stats = ([], {})
+    s3_cnt, s3_stats = 0, {}
     if s3_n > 0:
         s3_rows, s3_stats = collect_stage(
             STAGE3_SFT_SOURCES, s3_n, "stage3_sft_clean", dedup, decon, is_sft=True, cache_dir=cache_dir, workers=args.workers
         )
+        s3_cnt = len(s3_rows)
         _shuffle_and_write(s3_rows, text_dir / "stage3_sft_clean.jsonl")
+        s3_rows.clear()
 
     packed_toks: dict[str, int] = {}
     if args.pack_tokenizer is not None:
-        if s1_rows:
+        if s1_cnt > 0:
             packed_toks["stage1_v22_sd.tokbin"] = pack_jsonl_to_tokbin(
                 text_dir / "stage1_organic.jsonl", args.pack_tokenizer, args.out_dir / "stage1_v22_sd.tokbin"
             )
-        if s2_rows:
+        if s2_cnt > 0:
             packed_toks["stage2_v22_sd.tokbin"] = pack_jsonl_to_tokbin(
                 text_dir / "stage2_anneal.jsonl", args.pack_tokenizer, args.out_dir / "stage2_v22_sd.tokbin"
             )
 
+    summary_path = args.out_dir / "dataset_v22_summary.json"
+    prev_summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
+    merged_packed = dict(prev_summary.get("packed_tokens", {}))
+    merged_packed.update(packed_toks)
     summary = {
         "version": "v2.2-high-iq-agentic",
         "profile": args.profile,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
-        "stage1_docs": len(s1_rows),
-        "stage2_docs": len(s2_rows),
-        "stage3_docs": len(s3_rows),
+        "stage1_docs": s1_cnt or prev_summary.get("stage1_docs", 0),
+        "stage2_docs": s2_cnt or prev_summary.get("stage2_docs", 0),
+        "stage3_docs": s3_cnt or prev_summary.get("stage3_docs", 0),
         "dedup_stats": dedup.stats,
         "decon_dropped": decon.dropped,
-        "packed_tokens": packed_toks,
-        "stage1_sources": s1_stats,
-        "stage2_sources": s2_stats,
-        "stage3_sources": s3_stats,
+        "packed_tokens": merged_packed,
+        "stage1_sources": s1_stats or prev_summary.get("stage1_sources", {}),
+        "stage2_sources": s2_stats or prev_summary.get("stage2_sources", {}),
+        "stage3_sources": s3_stats or prev_summary.get("stage3_sources", {}),
     }
-    (args.out_dir / "dataset_v22_summary.json").write_text(
-        json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
-    print(f"[prepare_v2.2] COMPLETE in {summary['elapsed_sec']}s -> {args.out_dir / 'dataset_v22_summary.json'}", flush=True)
+    summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"[prepare_v2.2] COMPLETE in {summary['elapsed_sec']}s -> {summary_path}", flush=True)
 
 
 if __name__ == "__main__":
