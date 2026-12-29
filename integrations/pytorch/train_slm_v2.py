@@ -759,7 +759,8 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda"
-    if use_bf16 and getattr(torch.version, "hip", None):
+    # Windows ROCm lacks Triton/AOTriton flash kernels; Linux/WSL2 ROCm 10.3+ supports FlexAttention & Flash SDP natively.
+    if use_bf16 and getattr(torch.version, "hip", None) and sys.platform == "win32":
         torch.backends.cuda.enable_flash_sdp(False)
         torch.backends.cuda.enable_mem_efficient_sdp(False)
         torch.backends.cuda.enable_math_sdp(True)

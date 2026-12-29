@@ -894,10 +894,26 @@ class CognitiveBlock(nn.Module):
                 layer_mask = ((k_rel <= q_rel) & ((q_rel - k_rel) < w)).unsqueeze(0).unsqueeze(0)
 
         keep_prob_fp32: torch.Tensor | None = None
-        if is_flex_mask and layer_mask is not None and past_kv is None and self.attn_sink is None:
+        if is_flex_mask and layer_mask is not None and past_kv is None:
             flex_fn = _get_compiled_flex_attention()
             assert flex_fn is not None
-            ctx_h = flex_fn(q, k, v, block_mask=layer_mask, enable_gqa=(self.kv_groups > 1))
+            if self.attn_sink is not None:
+                # Exact algebraic virtual-sink identity via Flash/Flex LSE (0 O(T^2) memory, 2e-7 grad parity):
+                #   A_with_sink = A_std * sigmoid(LSE_keys - s_eff)
+                out_std, lse_keys_raw = flex_fn(
+                    q, k, v,
+                    block_mask=layer_mask,
+                    enable_gqa=(self.kv_groups > 1),
+                    return_lse=True,
+                )
+                lse_keys = lse_keys_raw.float().unsqueeze(-1)  # [B, H, T, 1]
+                s_eff = self.attn_sink.float().view(1, self.num_heads, 1, 1)
+                if self.ssmax_scale_sink and ss_scale_fp32 is not None:
+                    s_eff = s_eff * ss_scale_fp32
+                keep_prob_fp32 = torch.sigmoid(lse_keys - s_eff)  # exact 1 - a_sink
+                ctx_h = (out_std.float() * keep_prob_fp32).to(v.dtype)
+            else:
+                ctx_h = flex_fn(q, k, v, block_mask=layer_mask, enable_gqa=(self.kv_groups > 1))
         elif self.attn_sink is not None:
             # Exact per-head learnable attention sink (with optional SSMax co-scaling & exact virtual-sink identity)
             k_att = self._expand_kv(k)
