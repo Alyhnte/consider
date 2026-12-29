@@ -97,6 +97,7 @@ class ConsiderConfig(_BaseConfig):
         use_canon_a: bool = False,
         canon_kernel: int = 4,
         activity_periln_eps: float = 1e-6,
+        enable_audio_heads: bool = True,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -174,6 +175,7 @@ class ConsiderConfig(_BaseConfig):
         self.use_canon_a = bool(use_canon_a)
         self.canon_kernel = int(canon_kernel)
         self.activity_periln_eps = float(activity_periln_eps)
+        self.enable_audio_heads = bool(enable_audio_heads)
 
     def to_rust_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -363,6 +365,8 @@ class ConsiderConfig(_BaseConfig):
                             "canon_kernel": self.canon_kernel,
                         }
                     )
+        if not self.enable_audio_heads:
+            out["enable_audio_heads"] = False
         return out
 
     @classmethod
@@ -771,7 +775,7 @@ class ConsiderConfig(_BaseConfig):
                 reslorb_rank=96, use_peri_ln=True, peri_ln_init=0.0,
                 use_embed_scale=False, use_attn_sink=True, use_ssmax=True,
             ),
-            # Locked Stage-3 Blind-Holdout Champion (+7.1 sigma): 163.31M (14L x d=768)
+            # Locked Stage-3 Blind-Holdout Champion (+7.1 sigma): 163.31M omni / 143.09M active text
             "v10-final": dict(
                 d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
                 ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
@@ -784,6 +788,36 @@ class ConsiderConfig(_BaseConfig):
                 nope_every=4, sliding_window=256, mtp_swiglu=True,
                 reslorb_rank=96, use_peri_ln=True, peri_ln_init=0.0,
                 use_embed_scale=False, use_attn_sink=True, use_ssmax=True,
+            ),
+            # Text-only v10-final (143.09M: drops 20.22M dead audio/omni params during text pretraining!)
+            "v10-final-text": dict(
+                d_model=768, num_layers=14, num_heads=12, num_kv_heads=4, ffn_dim=2560,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=384, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=True, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=4, core_end=10, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, rope_theta_local=10_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+                reslorb_rank=96, use_peri_ln=True, peri_ln_init=0.0,
+                use_embed_scale=False, use_attn_sink=True, use_ssmax=True,
+                enable_audio_heads=False,
+            ),
+            # Text-only Deep-and-Thin v10-si1 (60.84M active text, ideal for 4B-6B tok local super-dense run!)
+            "v10-si1-text": dict(
+                d_model=512, num_layers=20, num_heads=8, num_kv_heads=2, ffn_dim=1408,
+                ffn_act="swiglu", mhc_streams=1, num_audio_codebooks=8, depth_dim=256, max_seq_len=2048,
+                use_qk_norm=True, tie_word_embeddings=True, use_cms=False,
+                logit_softcap=30.0, use_mtp=True, audio_embed_scale=0.25,
+                use_value_residual=True, use_gated_attn=True, gated_attn_mode="elementwise",
+                core_start=5, core_end=15, core_loops=1, learnable_loop_scales=True,
+                rope_theta=500_000.0, rope_theta_local=10_000.0, zero_centered_rmsnorm=False,
+                attn_res_blocks=4, attn_res_mode="delta", attn_res_key_dim=0,
+                nope_every=4, sliding_window=256, mtp_swiglu=True,
+                reslorb_rank=64, use_peri_ln=True, peri_ln_init=0.0,
+                use_embed_scale=False, use_attn_sink=True, use_ssmax=True,
+                enable_audio_heads=False,
             ),
             # Superintelligence-1 Deep-and-Thin Reasoning Geometry (20L x d=512, 81.06M) + ALL v10-final upgrades
             "v10-si1": dict(

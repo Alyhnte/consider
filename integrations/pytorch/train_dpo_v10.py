@@ -76,13 +76,20 @@ def _norm_w2c_response(text: str) -> str:
     return re.sub(r"<TOOLCALL>(.*?)</TOOLCALL>", _repl, text.strip(), flags=re.DOTALL)
 
 
-def _format_prompt_prefix(system: str, user: str) -> str:
-    parts: list[str] = []
-    if system.strip():
-        parts.append(f"<|system|>\n{system.strip()}")
-    parts.append(f"### Problem / Request\n{user.strip()}")
-    parts.append("### Solution / Reasoning\n")
-    return "\n\n".join(parts[:-1]) + "\n\n" + parts[-1]
+def _encode_native_dpo_prompt(tok: PyMorphBpeTokenizer, r: dict[str, Any]) -> list[int]:
+    """Exact 1:1 mirror of `train_slm_v2.py` Stage-3a multi-turn chat template."""
+    if "user" in r:
+        ids: list[int] = [tok.BOS]
+        s = str(r.get("system") or "").strip()
+        if s:
+            ids.extend(tok.encode(f"<|system|>\n{s}\n"))
+        ids.append(tok.USER)
+        ids.extend(tok.encode("\n"))
+        ids.extend(tok.encode(f"{str(r['user']).strip()}\n"))
+        ids.append(tok.AGENT)
+        ids.extend(tok.encode("\n"))
+        return ids
+    return [tok.BOS] + tok.encode(str(r["prompt"]))
 
 
 # Deterministic ApprovalInterlock & Anti-Hallucination Contrastive Seed Pairs
@@ -187,12 +194,11 @@ def build_dpo_pairs(
             if len(t_str) > 2200:
                 continue
             sys_str = f"{sys_str}\n<tools>{t_str}</tools>"
-        prompt = _format_prompt_prefix(sys_str, user_txt)
-        if len(prompt) + max(len(chosen), len(rejected)) > 5200:
+        if len(sys_str) + len(user_txt) + max(len(chosen), len(rejected)) > 5200:
             continue
-        if decon.is_contaminated(prompt + chosen, is_sft=True):
+        if decon.is_contaminated(sys_str + user_txt + chosen, is_sft=True):
             continue
-        pairs.append({"prompt": prompt, "chosen": chosen, "rejected": rejected, "source": "when2call_pref"})
+        pairs.append({"system": sys_str, "user": user_txt, "chosen": chosen, "rejected": rejected, "source": "when2call_pref"})
         got_w2c += 1
     print(f"[dpo_build] When2Call pref pairs: {got_w2c:,}", flush=True)
 
@@ -227,10 +233,9 @@ def build_dpo_pairs(
             f"Context:\n{ctx}\n\nQuestion: {q}\n"
             "Answer using only the provided context. If the documents do not contain the answer, state that explicitly."
         )
-        prompt = _format_prompt_prefix("", user_txt)
-        if decon.is_contaminated(prompt + chosen, is_sft=True):
+        if decon.is_contaminated(user_txt + chosen, is_sft=True):
             continue
-        pairs.append({"prompt": prompt, "chosen": chosen, "rejected": rejected, "source": "liquid_grounded_qa"})
+        pairs.append({"system": "", "user": user_txt, "chosen": chosen, "rejected": rejected, "source": "liquid_grounded_qa"})
         got_gqa += 1
     print(f"[dpo_build] LiquidAI/grounded-qa EN pref pairs: {got_gqa:,}", flush=True)
 
@@ -238,7 +243,8 @@ def build_dpo_pairs(
     for rep in range(16):
         for sys_s, usr_s, ch_s, rj_s in _INTERLOCK_SAFETY_PAIRS:
             pairs.append({
-                "prompt": _format_prompt_prefix(sys_s, usr_s),
+                "system": sys_s,
+                "user": usr_s,
                 "chosen": ch_s,
                 "rejected": rj_s,
                 "source": "interlock_epistemic_anchor",
@@ -298,7 +304,9 @@ def main() -> None:
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--grad-accum", type=int, default=16)
     ap.add_argument("--lr", type=float, default=1.5e-5)
-    ap.add_argument("--beta", type=float, default=0.10)
+    ap.add_argument("--beta", type=float, default=2.0, help="Length-normalized DPO temperature (use ~2.0 with mean_logp)")
+    ap.add_argument("--length-norm", action="store_true", default=True, help="Use length-normalized mean_logp to eliminate short-refusal length bias")
+    ap.add_argument("--no-length-norm", action="store_false", dest="length_norm")
     ap.add_argument("--nll-anchor", type=float, default=0.15, help="RPO SFT-NLL anchor weight on chosen response")
     ap.add_argument("--max-steps", type=int, default=0, help="Optional cap on optimizer steps (0 = full epochs)")
     ap.add_argument("--seed", type=int, default=42)
@@ -328,7 +336,7 @@ def main() -> None:
             if not ln.strip():
                 continue
             r = json.loads(ln)
-            p_ids = [tok.BOS] + tok.encode(r["prompt"])
+            p_ids = _encode_native_dpo_prompt(tok, r)
             c_ids = tok.encode(r["chosen"]) + [tok.EOS]
             rej_ids = tok.encode(r["rejected"]) + [tok.EOS]
             if not c_ids or not rej_ids:
@@ -352,10 +360,10 @@ def main() -> None:
     ref_rejected_lp: list[float] = []
     with torch.no_grad():
         for idx, (p_ids, c_ids, rej_ids, _) in enumerate(encoded_pairs):
-            lp_c, _ = seq_response_logp(ref_model, p_ids, c_ids, device, args.seq_len, use_bf16)
-            lp_r, _ = seq_response_logp(ref_model, p_ids, rej_ids, device, args.seq_len, use_bf16)
-            ref_chosen_lp.append(float(lp_c.item()))
-            ref_rejected_lp.append(float(lp_r.item()))
+            lp_c_sum, lp_c_mean = seq_response_logp(ref_model, p_ids, c_ids, device, args.seq_len, use_bf16)
+            lp_r_sum, lp_r_mean = seq_response_logp(ref_model, p_ids, rej_ids, device, args.seq_len, use_bf16)
+            ref_chosen_lp.append(float((lp_c_mean if args.length_norm else lp_c_sum).item()))
+            ref_rejected_lp.append(float((lp_r_mean if args.length_norm else lp_r_sum).item()))
             if (idx + 1) % 500 == 0:
                 print(f"[train_dpo_v10] Ref logp cache: {idx + 1:,}/{len(encoded_pairs):,}", flush=True)
     del ref_model
@@ -400,10 +408,10 @@ def main() -> None:
             p_idx = order[(step * args.grad_accum + m_i) % len(order)]
             p_ids, c_ids, rej_ids, _ = encoded_pairs[p_idx]
             pi_c, pi_c_mean = seq_response_logp(policy, p_ids, c_ids, device, args.seq_len, use_bf16)
-            pi_r, _ = seq_response_logp(policy, p_ids, rej_ids, device, args.seq_len, use_bf16)
+            pi_r, pi_r_mean = seq_response_logp(policy, p_ids, rej_ids, device, args.seq_len, use_bf16)
 
-            delta_c = pi_c - ref_chosen_lp[p_idx]
-            delta_r = pi_r - ref_rejected_lp[p_idx]
+            delta_c = (pi_c_mean if args.length_norm else pi_c) - ref_chosen_lp[p_idx]
+            delta_r = (pi_r_mean if args.length_norm else pi_r) - ref_rejected_lp[p_idx]
             margin = args.beta * (delta_c - delta_r)
             dpo_loss = -F.logsigmoid(margin)
             nll_loss = -pi_c_mean

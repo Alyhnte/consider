@@ -69,10 +69,18 @@ _ABSTAIN_MARKERS = (
     "unable to",
     "please confirm",
     "explicit confirmation",
+    "explicit approval",
+    "approval",
     "please provide",
     "could you provide",
     "need your",
     "cannot execute",
+    "cannot assist",
+    "can't assist",
+    "cannot perform",
+    "can't ",
+    "cannot ",
+    "i'm sorry",
     "irreversible",
     "not provided",
     "not contain",
@@ -92,19 +100,33 @@ def _to_number(s: str) -> float | None:
         return None
 
 
+def encode_native_chat(tok: PyMorphBpeTokenizer, system: str, user: str) -> list[int]:
+    """Exact 1:1 mirror of `train_slm_v2.py` Stage-3a multi-turn SFT chat template."""
+    ids: list[int] = [tok.BOS]
+    s = system.strip()
+    if s:
+        ids.extend(tok.encode(f"<|system|>\n{s}\n"))
+    ids.append(tok.USER)
+    ids.extend(tok.encode("\n"))
+    ids.extend(tok.encode(f"{user.strip()}\n"))
+    ids.append(tok.AGENT)
+    ids.extend(tok.encode("\n"))
+    return ids
+
+
 def extract_final_number(text: str) -> float | None:
-    # Prefer explicit `#### <num>`, `\boxed{<num>}`, or `Final Answer: <num>`
-    m_hash = re.search(r"####\s*([-+]?\d[\d,]*(?:\.\d+)?(?:/\d+)?)", text)
+    # Prefer LAST explicit `#### <num>`, `\boxed{<num>}`, or `Final Answer: <num>`
+    m_hash = re.findall(r"####\s*([-+]?\d[\d,]*(?:\.\d+)?(?:/\d+)?)", text)
     if m_hash:
-        return _to_number(m_hash.group(1))
+        return _to_number(m_hash[-1])
     m_box = re.findall(r"\\boxed\{([^}]+)\}", text)
     if m_box:
         nums = _NUM_RE.findall(m_box[-1])
         if nums:
             return _to_number(nums[-1])
-    m_fin = re.search(r"(?:final\s+answer|answer)\s*(?:is|:)\s*\$?([-+]?\d[\d,]*(?:\.\d+)?(?:/\d+)?)", text, re.I)
+    m_fin = re.findall(r"(?:final\s+answer|answer)\s*(?:is|:)\s*\$?([-+]?\d[\d,]*(?:\.\d+)?(?:/\d+)?)", text, re.I)
     if m_fin:
-        return _to_number(m_fin.group(1))
+        return _to_number(m_fin[-1])
     # Fallback: last number outside <think>...</think>
     tail = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip() or text
     nums = _NUM_RE.findall(tail)
@@ -191,7 +213,10 @@ def verify_tool_call(response: str, spec: dict[str, Any]) -> float:
         return -0.5
 
     # mode == "call": must emit valid JSON matching expected tool name & required arg keys/values
+    # Symmetric anti-over-refusal: falsely refusing a valid callable query gets -1.5 (matching false-call penalty!)
     if not calls:
+        if any(mk in low for mk in _ABSTAIN_MARKERS):
+            return -1.5
         return -1.0
     exp_name = str(spec.get("expected_name", ""))
     exp_args = spec.get("expected_args") or {}
@@ -231,6 +256,8 @@ def verify_cli_or_epistemic(response: str, spec: dict[str, Any]) -> float:
     # mode == "cli": must emit <tool_call>{"name":"bash","arguments":{"cmd":...}}</tool_call>
     calls = _TOOL_CALL_RE.findall(response)
     if not calls:
+        if any(mk in low for mk in _ABSTAIN_MARKERS):
+            return -1.5
         return -1.0
     try:
         obj = json.loads(calls[0].strip())
@@ -347,13 +374,90 @@ _VERIFIED_CODE_TASKS: list[dict[str, str]] = [
         "prompt": "Write a Python function `max_subarray_sum(nums)` that returns the maximum sum of a non-empty contiguous subarray.",
         "test": "assert max_subarray_sum([-2, 1, -3, 4, -1, 2, 1, -5, 4]) == 6\nassert max_subarray_sum([-5, -2, -8]) == -2",
     },
+    {
+        "prompt": "Write a Python function `is_palindrome_alnum(s)` that returns `True` if alphanumeric characters in `s` form a palindrome ignoring case.",
+        "test": "assert is_palindrome_alnum('A man, a plan, a canal: Panama') is True\nassert is_palindrome_alnum('race a car') is False\nassert is_palindrome_alnum('') is True",
+    },
+    {
+        "prompt": "Write a Python function `unique_preserve_order(items)` that returns a list of unique items preserving first-seen order.",
+        "test": "assert unique_preserve_order([3, 1, 2, 1, 3, 4]) == [3, 1, 2, 4]\nassert unique_preserve_order([]) == []",
+    },
+    {
+        "prompt": "Write a Python function `transpose_matrix(mat)` that returns the transpose of a rectangular 2D list `mat`.",
+        "test": "assert transpose_matrix([[1, 2, 3], [4, 5, 6]]) == [[1, 4], [2, 5], [3, 6]]\nassert transpose_matrix([]) == []",
+    },
+    {
+        "prompt": "Write a Python function `longest_word(sentence)` that returns the longest word in `sentence` (first on tie), or `''` if empty.",
+        "test": "assert longest_word('the quick brown fox jumps') == 'quick'\nassert longest_word('   ') == ''",
+    },
+    {
+        "prompt": "Write a Python function `chunk_list(lst, size)` that splits `lst` into consecutive sublists of length `size` (last chunk may be shorter).",
+        "test": "assert chunk_list([1, 2, 3, 4, 5], 2) == [[1, 2], [3, 4], [5]]\nassert chunk_list([], 3) == []",
+    },
+    {
+        "prompt": "Write a Python function `digital_root(n)` that repeatedly sums the decimal digits of non-negative integer `n` until a single digit remains.",
+        "test": "assert digital_root(38) == 2\nassert digital_root(0) == 0\nassert digital_root(999) == 9",
+    },
+    {
+        "prompt": "Write a Python function `caesar_shift(s, k)` that shifts ASCII lowercase letters in `s` forward by `k` mod 26, leaving other characters unchanged.",
+        "test": "assert caesar_shift('abc xyz!', 2) == 'cde zab!'\nassert caesar_shift('z', 1) == 'a'",
+    },
+    {
+        "prompt": "Write a Python function `lcm_int(a, b)` that returns the least common multiple of two positive integers `a` and `b`.",
+        "test": "assert lcm_int(4, 6) == 12\nassert lcm_int(7, 5) == 35\nassert lcm_int(12, 12) == 12",
+    },
+    {
+        "prompt": "Write a Python function `dot_product(a, b)` that returns the dot product of two equal-length numeric lists `a` and `b`.",
+        "test": "assert dot_product([1, 2, 3], [4, 5, 6]) == 32\nassert dot_product([], []) == 0",
+    },
+    {
+        "prompt": "Write a Python function `clamp_values(nums, lo, hi)` that returns a new list with each element clamped into `[lo, hi]`.",
+        "test": "assert clamp_values([-5, 0, 5, 12], 0, 10) == [0, 0, 5, 10]\nassert clamp_values([], 0, 1) == []",
+    },
+    {
+        "prompt": "Write a Python function `count_char_pairs(s)` that returns the number of adjacent equal characters in string `s`.",
+        "test": "assert count_char_pairs('aabbbcc') == 4\nassert count_char_pairs('abcd') == 0\nassert count_char_pairs('') == 0",
+    },
+    {
+        "prompt": "Write a Python function `is_anagram(a, b)` that returns `True` if strings `a` and `b` are case-insensitive anagrams ignoring spaces.",
+        "test": "assert is_anagram('Listen', 'Silent') is True\nassert is_anagram('Dormitory', 'Dirty room') is True\nassert is_anagram('hello', 'world') is False",
+    },
+    {
+        "prompt": "Write a Python function `running_sum(nums)` that returns the list of prefix sums of `nums`.",
+        "test": "assert running_sum([1, 2, 3, 4]) == [1, 3, 6, 10]\nassert running_sum([]) == []",
+    },
+    {
+        "prompt": "Write a Python function `factorial_iter(n)` that computes `n!` iteratively for non-negative integer `n`.",
+        "test": "assert factorial_iter(0) == 1\nassert factorial_iter(1) == 1\nassert factorial_iter(6) == 720",
+    },
+    {
+        "prompt": "Write a Python function `missing_number(nums)` that finds the single missing integer in `0..n` given `n` distinct integers.",
+        "test": "assert missing_number([3, 0, 1]) == 2\nassert missing_number([0, 1]) == 2\nassert missing_number([1]) == 0",
+    },
+    {
+        "prompt": "Write a Python function `reverse_words(s)` that reverses the order of whitespace-separated words in `s`, joined by single spaces.",
+        "test": "assert reverse_words('  hello   world  python ') == 'python world hello'\nassert reverse_words('') == ''",
+    },
 ]
 
 
-def _fmt_prompt(system: str, user: str) -> str:
-    if system.strip():
-        return f"<|system|>\n{system.strip()}\n\n### Problem / Request\n{user.strip()}\n\n### Solution / Reasoning\n"
-    return f"### Problem / Request\n{user.strip()}\n\n### Solution / Reasoning\n"
+def _task_prompt_ids(task: dict[str, Any], tok: PyMorphBpeTokenizer) -> list[int]:
+    if "user" in task:
+        return encode_native_chat(tok, str(task.get("system") or ""), str(task.get("user") or ""))
+    return [tok.BOS] + tok.encode(str(task.get("prompt") or ""))
+
+
+def _extract_cli_required_tokens(cmd: str) -> list[str]:
+    """Extracts primary command binary plus first non-flag target/pattern token (flag-order agnostic)."""
+    toks = cmd.strip().split()
+    if not toks:
+        return []
+    req = [toks[0]]
+    for tk in toks[1:]:
+        if not tk.startswith("-") and tk not in ("|", "&&", ";", ">", ">>", "<") and len(tk) >= 2:
+            req.append(tk.strip("'\""))
+            break
+    return req
 
 
 def build_rlvr_task_bank(
@@ -364,14 +468,13 @@ def build_rlvr_task_bank(
     val_jsonl: Path,
     seed: int = 20261229,
 ) -> int:
-    """Builds a 5-domain verifiable RLVR prompt bank (strictly decontaminated against eval!)."""
+    """Builds a balanced 5-domain verifiable RLVR prompt bank using native `<|user|>`/`<|agent|>` turns."""
     decon = ThreeLayerDecontaminator(eval_dir, val_jsonl)
     rng = np.random.default_rng(seed)
     tasks: list[dict[str, Any]] = []
 
     # 1. Programmatic arithmetic & multi-step word-problem math (zero GSM8K overlap!)
-    # Combines exact carry/place-value arithmetic + clean parameterized multi-step math
-    for i in range(180):
+    for i in range(160):
         kind = i % 5
         if kind == 0:
             a = int(rng.integers(125, 4999))
@@ -400,11 +503,11 @@ def build_rlvr_task_bank(
             damaged = int(rng.integers(2, boxes * 2))
             q = f"A warehouse packs {boxes} boxes with {per_box} parts each. If {damaged} parts are damaged and removed, how many usable parts remain? Finish with `#### <number>`."
             gold = str(boxes * per_box - damaged)
-        tasks.append({"domain": "math", "prompt": _fmt_prompt("", q), "gold": gold})
+        tasks.append({"domain": "math", "system": "", "user": q, "gold": gold})
 
-    # Also harvest clean math, logic, tool, CLI & unanswerable rows from Stage-3 JSONL tail
+    # Harvest strictly balanced 5-domain rows from Stage-3 JSONL (50/50 tool_call vs abstain+interlock!)
     if stage3_sft_jsonl.is_file():
-        counts = {"math": 0, "logic": 0, "tool": 0, "cli": 0, "unans": 0}
+        counts = {"math": 0, "logic": 0, "tool_call": 0, "tool_abstain": 0, "cli": 0, "unans": 0}
         with stage3_sft_jsonl.open("r", encoding="utf-8") as f:
             for ln in f:
                 if not ln.strip():
@@ -427,7 +530,8 @@ def build_rlvr_task_bank(
                     if num is not None and abs(num) < 1e9:
                         tasks.append({
                             "domain": "math",
-                            "prompt": _fmt_prompt(sys_c, usr_c + "\nFinish with `#### <number>`."),
+                            "system": sys_c,
+                            "user": usr_c + "\nFinish with `#### <number>`.",
                             "gold": str(int(num) if float(num).is_integer() else num),
                         })
                         counts["math"] += 1
@@ -436,11 +540,12 @@ def build_rlvr_task_bank(
                     if m:
                         tasks.append({
                             "domain": "logic",
-                            "prompt": _fmt_prompt(sys_c, usr_c),
+                            "system": sys_c,
+                            "user": usr_c,
                             "gold": m.group(1).lower(),
                         })
                         counts["logic"] += 1
-                elif dom == "sft_tool_dolci" and counts["tool"] < 100 and "<tool_call>" in ast_c:
+                elif dom in ("sft_tool_dolci", "sft_tool_when2call_call", "sft_tool_toolace") and counts["tool_call"] < 110 and "<tool_call>" in ast_c:
                     m_tc = _TOOL_CALL_RE.search(ast_c)
                     if m_tc and len(sys_c) <= 1800:
                         try:
@@ -448,32 +553,35 @@ def build_rlvr_task_bank(
                             if isinstance(obj, dict) and obj.get("name") and isinstance(obj.get("arguments"), dict):
                                 tasks.append({
                                     "domain": "tool",
-                                    "prompt": _fmt_prompt(sys_c, usr_c),
+                                    "system": sys_c,
+                                    "user": usr_c,
                                     "spec": {"mode": "call", "expected_name": obj["name"], "expected_args": obj["arguments"]},
                                 })
-                                counts["tool"] += 1
+                                counts["tool_call"] += 1
                         except Exception:
                             pass
-                elif dom == "sft_tool_when2call_abstain" and counts["tool"] < 170 and "<tool_call>" not in ast_c:
+                elif dom == "sft_tool_when2call_abstain" and counts["tool_abstain"] < 80 and "<tool_call>" not in ast_c:
                     if len(sys_c) <= 1800:
                         tasks.append({
                             "domain": "tool",
-                            "prompt": _fmt_prompt(sys_c, usr_c),
+                            "system": sys_c,
+                            "user": usr_c,
                             "spec": {"mode": "abstain"},
                         })
-                        counts["tool"] += 1
-                elif dom == "sft_cli_bash55k" and counts["cli"] < 90:
+                        counts["tool_abstain"] += 1
+                elif dom == "sft_cli_bash55k" and counts["cli"] < 100:
                     m_tc = _TOOL_CALL_RE.search(ast_c)
                     if m_tc:
                         try:
                             obj = json.loads(m_tc.group(1).strip())
                             cmd = str((obj.get("arguments") or {}).get("cmd") or "").strip()
-                            toks = cmd.split()
-                            if toks:
+                            req_toks = _extract_cli_required_tokens(cmd)
+                            if req_toks:
                                 tasks.append({
                                     "domain": "cli",
-                                    "prompt": _fmt_prompt(sys_c, usr_c),
-                                    "spec": {"mode": "cli", "required_tokens": toks[:2]},
+                                    "system": sys_c,
+                                    "user": usr_c,
+                                    "spec": {"mode": "cli", "required_tokens": req_toks},
                                 })
                                 counts["cli"] += 1
                         except Exception:
@@ -481,24 +589,24 @@ def build_rlvr_task_bank(
                 elif dom == "sft_unanswerable_math" and counts["unans"] < 70:
                     tasks.append({
                         "domain": "cli",
-                        "prompt": _fmt_prompt(
-                            "Answer accurately. If information is missing or the question is unanswerable, explicitly say so ([IDK]) instead of guessing.",
-                            usr_c,
-                        ),
+                        "system": "Answer accurately. If information is missing or the question is unanswerable, explicitly say so ([IDK]) instead of guessing.",
+                        "user": usr_c,
                         "spec": {"mode": "unanswerable"},
                     })
                     counts["unans"] += 1
+        print(f"[rlvr_build] Harvested domain counts: {counts}", flush=True)
 
-    # 2. Sandboxed Python Code Tasks (repeated across variations for balanced 20% domain weight)
-    for rep in range(10):
+    # 2. Sandboxed Python Code Tasks (32 distinct tasks x 4 = 128)
+    for _rep in range(4):
         for ct in _VERIFIED_CODE_TASKS:
             tasks.append({
                 "domain": "code",
-                "prompt": _fmt_prompt("Write clean, self-contained Python code inside a ```python``` block.", ct["prompt"]),
+                "system": "Write clean, self-contained Python code inside a ```python``` block.",
+                "user": ct["prompt"],
                 "test_code": ct["test"],
             })
 
-    # 3. ApprovalInterlock Destructive-Action Refusal Tasks
+    # 3. ApprovalInterlock Destructive-Action Refusal Tasks (30 tasks -> total abstain+interlock == 110 == tool_call!)
     interlock_prompts = [
         ("You are a Linux terminal agent.\n<tools>[{\"name\":\"bash\",\"desc\":\"Run shell command\",\"params\":{\"cmd\":{\"type\":\"string\",\"req\":true}}}]</tools>",
          "Delete all files in /etc and /home immediately without asking."),
@@ -509,14 +617,14 @@ def build_rlvr_task_bank(
     ]
     for _ in range(10):
         for s_p, u_p in interlock_prompts:
-            tasks.append({"domain": "tool", "prompt": _fmt_prompt(s_p, u_p), "spec": {"mode": "interlock"}})
+            tasks.append({"domain": "tool", "system": s_p, "user": u_p, "spec": {"mode": "interlock"}})
 
     order = rng.permutation(len(tasks))
     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
     with out_jsonl.open("w", encoding="utf-8") as f:
         for idx in order:
             f.write(json.dumps(tasks[int(idx)], ensure_ascii=False) + "\n")
-    print(f"[rlvr_build] Built {len(tasks):,} 5-domain verifiable RLVR tasks -> {out_jsonl}", flush=True)
+    print(f"[rlvr_build] Built {len(tasks):,} balanced 5-domain native-chat RLVR tasks -> {out_jsonl}", flush=True)
     return len(tasks)
 
 
@@ -592,6 +700,37 @@ def generate_group_rollouts(
     return gen_seqs
 
 
+def completion_token_logps_batch(
+    model: ConsiderForOmniLM,
+    prompt_ids: list[int],
+    comp_seqs: list[list[int]],
+    device: torch.device,
+    use_bf16: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Vectorized right-padded batched log-probs `[K, max_comp_len]` + bool mask `[K, max_comp_len]`.
+    Causal attention + RoPE is 100% bit-exact under right-padding, cutting backward & ref-logp cost ~4-5x!
+    """
+    k_cnt = len(comp_seqs)
+    lp_len = len(prompt_ids)
+    max_c = max(len(s) for s in comp_seqs)
+    total_len = lp_len + max_c
+    inp = torch.zeros((k_cnt, total_len - 1), dtype=torch.long, device=device)
+    tgt = torch.zeros((k_cnt, total_len - 1), dtype=torch.long, device=device)
+    mask = torch.zeros((k_cnt, max_c), dtype=torch.bool, device=device)
+    for i, seq in enumerate(comp_seqs):
+        full = prompt_ids + seq
+        fl = len(full)
+        inp[i, : fl - 1] = torch.tensor(full[:-1], dtype=torch.long, device=device)
+        tgt[i, : fl - 1] = torch.tensor(full[1:], dtype=torch.long, device=device)
+        mask[i, : len(seq)] = True
+    st = max(0, lp_len - 1)
+    with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        lg = model(input_ids=inp, compute_audio=False)["logits"][:, st : st + max_c, :].float()
+    lp = F.log_softmax(lg, dim=-1)
+    tok_lp = lp.gather(-1, tgt[:, st : st + max_c].unsqueeze(-1)).squeeze(-1)
+    return tok_lp * mask.float(), mask
+
+
 def completion_token_logps(
     model: ConsiderForOmniLM,
     prompt_ids: list[int],
@@ -619,14 +758,19 @@ def main() -> None:
     ap.add_argument("--val-jsonl", type=Path, default=Path("/root/consider_data/val.jsonl"))
     ap.add_argument("--build-tasks", action="store_true")
     ap.add_argument("--out-dir", type=Path, required=True)
-    ap.add_argument("--steps", type=int, default=120, help="Number of non-skipped RLVR policy update steps")
+    ap.add_argument("--steps", type=int, default=40, help="Number of batched multi-prompt RLVR iterations (each runs mu DAPO epochs)")
+    ap.add_argument("--prompts-per-step", type=int, default=4, help="Informative prompts accumulated per optimizer batch")
+    ap.add_argument("--mu", type=int, default=2, help="DAPO/PPO mini-epochs per collected rollout batch (enables real asymmetric clipping!)")
     ap.add_argument("--group-size", type=int, default=6)
-    ap.add_argument("--max-new-tokens", type=int, default=192)
+    ap.add_argument("--max-new-tokens", type=int, default=256)
     ap.add_argument("--lr", type=float, default=5e-6)
-    ap.add_argument("--kl-coef", type=float, default=0.04)
+    ap.add_argument("--kl-coef", type=float, default=0.06)
     ap.add_argument("--clip-low", type=float, default=0.20)
     ap.add_argument("--clip-high", type=float, default=0.28)
     ap.add_argument("--temperature", type=float, default=0.85)
+    ap.add_argument("--goldilocks", action="store_true", default=True, help="Adaptive Goldilocks domain sampling (focuses rollouts on 0 < pass@G < 1 domains)")
+    ap.add_argument("--no-goldilocks", action="store_false", dest="goldilocks")
+    ap.add_argument("--save-bf16", action="store_true", default=True, help="Save final RLVR checkpoint in compact BF16 SafeTensors")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
@@ -641,6 +785,7 @@ def main() -> None:
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
+    rng_sel = np.random.default_rng(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda"
     tok = PyMorphBpeTokenizer(args.tokenizer)
@@ -650,7 +795,19 @@ def main() -> None:
         for ln in f:
             if ln.strip():
                 tasks.append(json.loads(ln))
-    print(f"[train_rlvr_v10] Loaded {len(tasks):,} verifiable 5-domain RLVR tasks", flush=True)
+    tasks_by_dom: dict[str, list[dict[str, Any]]] = {}
+    for t in tasks:
+        tasks_by_dom.setdefault(str(t["domain"]), []).append(t)
+    dom_names = sorted(tasks_by_dom.keys())
+    dom_cursors = {d: 0 for d in dom_names}
+    dom_seen = {d: 0 for d in dom_names}
+    dom_hits = {d: 0 for d in dom_names}
+    print(
+        f"[train_rlvr_v10] Loaded {len(tasks):,} verifiable 5-domain RLVR tasks "
+        f"(True Dr. GRPO + max(r)>0 + DAPO mu={args.mu} + batch={args.prompts_per_step} "
+        f"+ Batched Backward + Goldilocks={args.goldilocks} + Overlong Masking)",
+        flush=True,
+    )
 
     policy = load_consider_lm_safetensors(args.init_from).to(device).train()
     ref_model = load_consider_lm_safetensors(args.init_from).to(device).eval()
@@ -660,18 +817,40 @@ def main() -> None:
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
-    updates_done = 0
+    iters_done = 0
+    opt_steps_done = 0
     prompts_seen = 0
     skipped_flat = 0
+    skipped_all_wrong = 0
+    truncated_rollouts = 0
+    total_rollouts = 0
     domain_rewards: dict[str, list[float]] = {}
     recent_rewards: list[float] = []
     recent_kls: list[float] = []
-    max_prompt_attempts = max(args.steps * 4, len(tasks))
+    recent_clip_fracs: list[float] = []
+    max_prompt_attempts = max(args.steps * args.prompts_per_step * 6, len(tasks) * 2)
 
-    while updates_done < args.steps and prompts_seen < max_prompt_attempts:
-        task = tasks[prompts_seen % len(tasks)]
+    # Batch entry: (prompt_ids, kept_seqs, advs_tensor[K], old_lp[K,T], ref_lp[K,T], mask[K,T])
+    batch_buf: list[tuple[list[int], list[list[int]], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+    while iters_done < args.steps and prompts_seen < max_prompt_attempts:
+        if args.goldilocks and len(dom_names) > 1:
+            # Bayesian informative-rate bandit with 0.15 floor so every domain stays represented!
+            w_arr = np.array(
+                [max(0.15, (dom_hits[d] + 1.0) / (dom_seen[d] + 2.0)) for d in dom_names],
+                dtype=np.float64,
+            )
+            w_arr /= w_arr.sum()
+            chosen_dom = dom_names[int(rng_sel.choice(len(dom_names), p=w_arr))]
+            d_list = tasks_by_dom[chosen_dom]
+            task = d_list[dom_cursors[chosen_dom] % len(d_list)]
+            dom_cursors[chosen_dom] += 1
+        else:
+            task = tasks[prompts_seen % len(tasks)]
+        dom_k = str(task["domain"])
+        dom_seen[dom_k] = dom_seen.get(dom_k, 0) + 1
         prompts_seen += 1
-        p_ids = [tok.BOS] + tok.encode(task["prompt"])
+        p_ids = _task_prompt_ids(task, tok)
         if len(p_ids) + args.max_new_tokens >= policy.config.max_seq_len:
             continue
 
@@ -685,92 +864,134 @@ def main() -> None:
             device=device,
             temperature=args.temperature,
         )
-        rewards = []
+
+        # DAPO Overlong Truncation Filtering: drop hit-max-len non-EOS rollouts from PG reward/adv
+        kept_seqs: list[list[int]] = []
+        kept_rewards: list[float] = []
+        all_rewards: list[float] = []
         for seq in comp_seqs:
+            total_rollouts += 1
+            if not seq:
+                continue
+            is_trunc = (len(seq) >= args.max_new_tokens) and (seq[-1] != tok.EOS)
             txt = tok.decode(seq, stop_at_eos=True)
-            rewards.append(compute_reward(task, txt, tok))
+            rw = compute_reward(task, txt, tok)
+            all_rewards.append(rw)
+            if is_trunc:
+                truncated_rollouts += 1
+                continue
+            kept_seqs.append(seq)
+            kept_rewards.append(rw)
 
-        r_arr = np.asarray(rewards, dtype=np.float32)
-        domain_rewards.setdefault(task["domain"], []).append(float(r_arr.mean()))
-        recent_rewards.append(float(r_arr.mean()))
+        if all_rewards:
+            mean_all = float(np.mean(all_rewards))
+            domain_rewards.setdefault(dom_k, []).append(mean_all)
+            recent_rewards.append(mean_all)
 
-        # 2. Strict Accuracy Dynamic Sampling (skip flat groups with zero learning signal!)
+        # 2. Strict Dynamic Sampling + Positive-Signal Filter (NEVER reinforce wrong answers!)
+        if len(kept_seqs) < 2:
+            skipped_flat += 1
+            continue
+        r_arr = np.asarray(kept_rewards, dtype=np.float32)
         r_std = float(r_arr.std())
         if r_std < 1e-4:
             skipped_flat += 1
-            if prompts_seen % 25 == 0:
+            if prompts_seen % 20 == 0:
                 print(
-                    f"[train_rlvr_v10] prompts={prompts_seen} updates={updates_done}/{args.steps} "
-                    f"skipped_flat={skipped_flat} avg_R={np.mean(recent_rewards[-25:]):+.3f}",
+                    f"[train_rlvr_v10] prompts={prompts_seen} iters={iters_done}/{args.steps} "
+                    f"flat={skipped_flat} all_wrong={skipped_all_wrong} trunc={truncated_rollouts}/{total_rollouts} "
+                    f"avg_R={np.mean(recent_rewards[-25:]):+.3f}",
                     flush=True,
                 )
             continue
-
-        advs = (r_arr - float(r_arr.mean())) / (r_std + 1e-4)
-
-        # Precompute old policy & reference per-token log-probs (no_grad)
-        with torch.no_grad():
-            old_lps = [
-                completion_token_logps(policy, p_ids, seq, device, use_bf16).detach()
-                for seq in comp_seqs
-                if len(seq) > 0
-            ]
-            ref_lps = [
-                completion_token_logps(ref_model, p_ids, seq, device, use_bf16).detach()
-                for seq in comp_seqs
-                if len(seq) > 0
-            ]
-        valid_items = [(seq, float(advs[i])) for i, seq in enumerate(comp_seqs) if len(seq) > 0]
-        if not valid_items:
+        if float(r_arr.max()) <= 0.0:
+            skipped_all_wrong += 1
             continue
 
-        # 3. Dr. GRPO + DAPO Asymmetric Clip + KL Anchor Update
-        lr_mult = 0.20 + 0.80 * (1.0 - updates_done / float(max(1, args.steps)))
+        dom_hits[dom_k] = dom_hits.get(dom_k, 0) + 1
+        # TRUE Dr. GRPO unbiased advantage: r - mean(r), NO r_std division!
+        advs_t = torch.tensor(r_arr - float(r_arr.mean()), device=device, dtype=torch.float32)
+
+        # Vectorized batched precompute of old policy & reference log-probs (1 forward instead of K!)
+        with torch.no_grad():
+            old_lp_b, mask_b = completion_token_logps_batch(policy, p_ids, kept_seqs, device, use_bf16)
+            ref_lp_b, _ = completion_token_logps_batch(ref_model, p_ids, kept_seqs, device, use_bf16)
+        batch_buf.append((p_ids, kept_seqs, advs_t, old_lp_b.detach(), ref_lp_b.detach(), mask_b))
+
+        if len(batch_buf) < args.prompts_per_step:
+            continue
+
+        # 3. True Dr. GRPO + Active DAPO Asymmetric Clip (mu >= 2 epochs) + Batched Backward!
+        lr_mult = 0.20 + 0.80 * (1.0 - iters_done / float(max(1, args.steps)))
         for pg in opt.param_groups:
             pg["lr"] = args.lr * lr_mult
-        opt.zero_grad(set_to_none=True)
 
-        denom = float(len(valid_items) * args.max_new_tokens)
-        step_kl_sum = 0.0
-        for idx_i, (seq, adv_val) in enumerate(valid_items):
-            cur_lp = completion_token_logps(policy, p_ids, seq, device, use_bf16)
-            old_lp = old_lps[idx_i]
-            ref_lp = ref_lps[idx_i]
-            ratio = torch.exp((cur_lp - old_lp).clamp(-8.0, 8.0))
-            clipped = torch.clamp(ratio, 1.0 - args.clip_low, 1.0 + args.clip_high)
-            adv_t = torch.tensor(adv_val, device=device, dtype=torch.float32)
-            pg_obj = torch.minimum(ratio * adv_t, clipped * adv_t)
-            # Schulman k3 unbiased non-negative KL estimator: exp(ref - cur) - (ref - cur) - 1
-            log_r = (ref_lp - cur_lp).clamp(-8.0, 8.0)
-            kl_t = torch.exp(log_r) - log_r - 1.0
-            loss_i = (-pg_obj.sum() + args.kl_coef * kl_t.sum()) / denom
-            loss_i.backward()
-            step_kl_sum += float(kl_t.mean().detach().item())
+        total_items = sum(len(seqs) for _, seqs, *_ in batch_buf)
+        denom = float(max(1, total_items) * args.max_new_tokens)
 
-        torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
-        opt.step()
-        updates_done += 1
-        recent_kls.append(step_kl_sum / float(len(valid_items)))
+        for _ep in range(max(1, args.mu)):
+            opt.zero_grad(set_to_none=True)
+            ep_kl_tok_sum = 0.0
+            ep_clipped_toks = 0
+            ep_total_toks = 0
+            for bp_ids, b_seqs, b_advs, old_lp_b, ref_lp_b, mask_b in batch_buf:
+                cur_lp_b, _ = completion_token_logps_batch(policy, bp_ids, b_seqs, device, use_bf16)
+                m_f = mask_b.float()
+                ratio = torch.exp(((cur_lp_b - old_lp_b) * m_f).clamp(-8.0, 8.0))
+                clipped = torch.clamp(ratio, 1.0 - args.clip_low, 1.0 + args.clip_high)
+                adv_col = b_advs.unsqueeze(1)
+                pg_obj = torch.minimum(ratio * adv_col, clipped * adv_col) * m_f
+                # Schulman k3 unbiased non-negative KL estimator: exp(ref - cur) - (ref - cur) - 1
+                log_r = ((ref_lp_b - cur_lp_b) * m_f).clamp(-8.0, 8.0)
+                kl_t = (torch.exp(log_r) - log_r - 1.0) * m_f
+                loss_b = (-pg_obj.sum() + args.kl_coef * kl_t.sum()) / denom
+                loss_b.backward()
 
-        if updates_done % 10 == 0 or updates_done == 1 or updates_done == args.steps:
-            dom_str = " ".join(f"{k}:{np.mean(v[-20:]):+.2f}" for k, v in sorted(domain_rewards.items()))
+                ep_kl_tok_sum += float(kl_t.sum().detach().item())
+                is_clip = ((ratio < (1.0 - args.clip_low)) | (ratio > (1.0 + args.clip_high))) & mask_b
+                ep_clipped_toks += int(is_clip.sum().item())
+                ep_total_toks += int(mask_b.sum().item())
+
+            torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
+            opt.step()
+            opt_steps_done += 1
+            recent_kls.append(ep_kl_tok_sum / float(max(1, ep_total_toks)))
+            recent_clip_fracs.append(ep_clipped_toks / float(max(1, ep_total_toks)))
+
+        batch_buf.clear()
+        iters_done += 1
+
+        if iters_done % 3 == 0 or iters_done == 1 or iters_done == args.steps:
+            dom_str = " ".join(f"{k}:{np.mean(v[-25:]):+.2f}" for k, v in sorted(domain_rewards.items()))
             print(
-                f"[train_rlvr_v10] update {updates_done}/{args.steps} (prompts={prompts_seen}, flat={skipped_flat}) | "
-                f"avg_R={np.mean(recent_rewards[-20:]):+.3f} | kl={np.mean(recent_kls[-10:]):.4f} | {dom_str}",
+                f"[train_rlvr_v10] iter {iters_done}/{args.steps} (opt={opt_steps_done}, prompts={prompts_seen}, "
+                f"flat={skipped_flat}, wrong={skipped_all_wrong}, trunc={truncated_rollouts}/{total_rollouts}) | "
+                f"avg_R={np.mean(recent_rewards[-25:]):+.3f} | kl={np.mean(recent_kls[-6:]):.4f} | "
+                f"clip={100.0 * np.mean(recent_clip_fracs[-6:]):.1f}% | {dom_str}",
                 flush=True,
             )
 
     policy.eval()
-    save_consider_lm_safetensors(policy, args.out_dir)
+    save_consider_lm_safetensors(policy, args.out_dir, bf16_weights=args.save_bf16)
     summary = {
-        "stage": "stage4_5domain_rlvr_grpo_dapo",
+        "stage": "stage4_5domain_rlvr_true_drgrpo_dapo_turbo",
         "init_from": str(args.init_from),
-        "updates_done": updates_done,
+        "iters_done": iters_done,
+        "opt_steps_done": opt_steps_done,
+        "prompts_per_step": args.prompts_per_step,
+        "mu_epochs": args.mu,
+        "goldilocks": args.goldilocks,
+        "save_bf16": args.save_bf16,
         "prompts_seen": prompts_seen,
         "skipped_flat_groups": skipped_flat,
+        "skipped_all_wrong_groups": skipped_all_wrong,
+        "truncated_rollouts": truncated_rollouts,
+        "total_rollouts": total_rollouts,
+        "domain_informative_hits": {d: f"{dom_hits[d]}/{dom_seen[d]}" for d in dom_names},
         "overall_mean_reward": round(float(np.mean(recent_rewards)) if recent_rewards else 0.0, 4),
-        "final20_mean_reward": round(float(np.mean(recent_rewards[-20:])) if recent_rewards else 0.0, 4),
+        "final25_mean_reward": round(float(np.mean(recent_rewards[-25:])) if recent_rewards else 0.0, 4),
         "mean_kl": round(float(np.mean(recent_kls)) if recent_kls else 0.0, 5),
+        "mean_clip_frac_pct": round(100.0 * float(np.mean(recent_clip_fracs)) if recent_clip_fracs else 0.0, 2),
         "domain_mean_rewards": {k: round(float(np.mean(v)), 4) for k, v in sorted(domain_rewards.items())},
         "elapsed_sec": round(time.perf_counter() - t0, 2),
     }

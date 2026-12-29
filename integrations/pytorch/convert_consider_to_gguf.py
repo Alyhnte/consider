@@ -9,15 +9,46 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
 import numpy as np
-from safetensors.numpy import load_file
+from safetensors.numpy import load_file as _load_st_numpy
 
-GGUF_PY = Path(r"B:\llama.cpp-consider\gguf-py")
-if str(GGUF_PY) not in sys.path:
-    sys.path.insert(0, str(GGUF_PY))
+def _load_safetensors_f32_dict(path: Path) -> dict[str, np.ndarray]:
+    """Loads FP32, FP16, or BF16 SafeTensors safely into FP32 numpy arrays."""
+    try:
+        raw = _load_st_numpy(str(path))
+        return {k: np.asarray(v, dtype=np.float32) for k, v in raw.items()}
+    except TypeError:
+        import torch
+        from safetensors.torch import load_file as _load_st_torch
+        raw_t = _load_st_torch(str(path))
+        return {k: v.float().cpu().numpy() for k, v in raw_t.items()}
+
+
+_CONSIDER_CHAT_TEMPLATE = (
+    "{%- for message in messages -%}"
+    "{%- if message['role'] == 'system' -%}"
+    "{{- '<|system|>\\n' + message['content'] + '\\n' -}}"
+    "{%- elif message['role'] == 'user' -%}"
+    "{{- '<|user|>\\n' + message['content'] + '\\n' -}}"
+    "{%- elif message['role'] == 'tool' -%}"
+    "{{- '<tool_response>' + message['content'] + '</tool_response>\\n' -}}"
+    "{%- elif message['role'] == 'assistant' -%}"
+    "{{- '<|agent|>\\n' + message['content'] + '<|eos|>' -}}"
+    "{%- endif -%}"
+    "{%- endfor -%}"
+    "{%- if add_generation_prompt -%}"
+    "{{- '<|agent|>\\n' -}}"
+    "{%- endif -%}"
+)
+
+for _gguf_cand in (Path(r"B:\llama.cpp-consider\gguf-py"), Path("/mnt/b/llama.cpp-consider/gguf-py")):
+    if _gguf_cand.is_dir() and str(_gguf_cand) not in sys.path:
+        sys.path.insert(0, str(_gguf_cand))
+        break
 
 import gguf  # noqa: E402
 
@@ -71,11 +102,16 @@ def _build_gpt2_vocab(tok_path: Path) -> tuple[list[str], list[int], list[str]]:
 
 
 def _attn_res_boundaries(cfg: ConsiderConfig) -> list[int]:
-    if cfg.attn_res_blocks <= 0:
+    """Exact mirror of `ConsiderForOmniLM` boundary logic (`modeling_consider.py:1154-1168`)."""
+    if cfg.attn_res_blocks < 2 or cfg.mhc_streams != 1:
         return []
-    b_cnt = max(2, int(cfg.attn_res_blocks))
+    b_cnt = min(int(cfg.attn_res_blocks), int(cfg.num_layers))
+    override = getattr(cfg, "attn_res_boundaries_override", ()) or ()
+    if len(override) > 0:
+        return sorted({int(x) for x in override if 0 < int(x) < cfg.num_layers})
     if (
-        cfg.core_loops >= 2
+        cfg.attn_res_mode == "delta"
+        and b_cnt == 4
         and 0 < cfg.core_start < cfg.core_end < cfg.num_layers
         and (cfg.core_end - cfg.core_start) >= 2
     ):
@@ -85,17 +121,52 @@ def _attn_res_boundaries(cfg: ConsiderConfig) -> list[int]:
     return [x for x in bounds if 0 < x < cfg.num_layers]
 
 
+def _assert_gguf_supported_config(cfg: ConsiderConfig) -> None:
+    """Fail fast if a checkpoint uses architectural flags not yet implemented in `llama.cpp-consider`."""
+    unsupported: list[str] = []
+    if getattr(cfg, "zero_centered_rmsnorm", False):
+        unsupported.append("zero_centered_rmsnorm=True")
+    if getattr(cfg, "post_norm_gate", False):
+        unsupported.append("post_norm_gate=True")
+    if getattr(cfg, "ssmax_scale_sink", False):
+        unsupported.append("ssmax_scale_sink=True")
+    if getattr(cfg, "use_embed_scale", False):
+        unsupported.append("use_embed_scale=True")
+    if int(getattr(cfg, "core_loops", 1)) > 1:
+        unsupported.append(f"core_loops={cfg.core_loops}")
+    if getattr(cfg, "use_block_msar", False):
+        unsupported.append("use_block_msar=True")
+    if int(getattr(cfg, "mhc_streams", 1)) > 1:
+        unsupported.append(f"mhc_streams={cfg.mhc_streams}")
+    if unsupported:
+        raise ValueError(
+            f"Checkpoint uses features not implemented in llama.cpp consider arch: {', '.join(unsupported)}"
+        )
+
+
 def convert_consider_to_gguf(
     ckpt_dir: Path,
     tok_path: Path,
     out_path: Path,
-    out_type: str = "f16",
+    out_type: str = "bf16",
+    include_mtp: bool = True,
 ) -> Path:
     cfg = ConsiderConfig.from_rust_json(ckpt_dir / "config.json")
-    tensors = load_file(str(ckpt_dir / "model.safetensors"))
+    _assert_gguf_supported_config(cfg)
+    tensors = _load_safetensors_f32_dict(ckpt_dir / "model.safetensors")
 
-    ftype = gguf.LlamaFileType.MOSTLY_F16 if out_type == "f16" else gguf.LlamaFileType.ALL_F32
-    w_dtype = np.float16 if out_type == "f16" else np.float32
+    has_mtp = bool(include_mtp and cfg.use_mtp and "mtp_proj.weight" in tensors and "mtp_norm.gamma" in tensors)
+    n_layer_all = int(cfg.num_layers) + (1 if has_mtp else 0)
+
+    if out_type == "bf16":
+        ftype = gguf.LlamaFileType.MOSTLY_BF16
+        qtype = gguf.GGMLQuantizationType.BF16
+    elif out_type == "f16":
+        ftype = gguf.LlamaFileType.MOSTLY_F16
+        qtype = gguf.GGMLQuantizationType.F16
+    else:
+        ftype = gguf.LlamaFileType.ALL_F32
+        qtype = gguf.GGMLQuantizationType.F32
 
     arch = "consider"
     writer = gguf.GGUFWriter(str(out_path), arch=arch)
@@ -106,7 +177,9 @@ def convert_consider_to_gguf(
     head_dim = cfg.d_model // cfg.num_heads
     writer.add_context_length(cfg.max_seq_len)
     writer.add_embedding_length(cfg.d_model)
-    writer.add_block_count(cfg.num_layers)
+    writer.add_block_count(n_layer_all)
+    if has_mtp:
+        writer.add_uint32(f"{arch}.nextn_predict_layers", 1)
     writer.add_feed_forward_length(cfg.ffn_dim)
     writer.add_head_count(cfg.num_heads)
     writer.add_head_count_kv(cfg.num_kv_heads)
@@ -126,12 +199,17 @@ def convert_consider_to_gguf(
             not ((cfg.nope_every > 0) and ((il + 1) % cfg.nope_every == 0))
             for il in range(cfg.num_layers)
         ]
+        if has_mtp:
+            swa_pattern.append(False)
         writer.add_array(f"{arch}.attention.sliding_window_pattern", swa_pattern)
+        local_theta = float(cfg.rope_theta_local) if float(getattr(cfg, "rope_theta_local", 0.0)) > 0.0 else float(cfg.rope_theta)
+        writer.add_float32(f"{arch}.rope.freq_base_swa", local_theta)
 
-    # Tokenizer metadata
+    # Tokenizer metadata: exact single-digit morphbpe-v2 pre-tokenizer + native Stage-3a/4 chat template!
+    tok_meta = PyMorphBpeTokenizer(tok_path)
     tokens, tok_types, merges = _build_gpt2_vocab(tok_path)
     writer.add_tokenizer_model("gpt2")
-    writer.add_tokenizer_pre("default")
+    writer.add_tokenizer_pre("consider" if tok_meta.single_digit_numbers else "default")
     writer.add_token_list(tokens)
     writer.add_token_types(tok_types)
     writer.add_token_merges(merges)
@@ -139,18 +217,24 @@ def convert_consider_to_gguf(
     writer.add_eos_token_id(PyMorphBpeTokenizer.EOS)
     writer.add_pad_token_id(0)
     writer.add_add_bos_token(True)
+    writer.add_chat_template(_CONSIDER_CHAT_TEMPLATE)
 
-    def add_w(gguf_name: str, src_key: str, force_f32: bool = False, transpose: bool = False) -> None:
-        arr = tensors[src_key]
+    def add_w(gguf_name: str, src_key: str, force_f32: bool = False, transpose: bool = False, scale: float = 1.0) -> None:
+        arr = np.asarray(tensors[src_key], dtype=np.float32)
+        if scale != 1.0:
+            arr = arr * float(scale)
         if transpose and arr.ndim == 2:
             # Rust/consider saves Linear weights as [in_features, out_features];
             # gguf-py reverses numpy shape -> [out_features, in_features] becomes GGML ne=[in, out].
             arr = np.ascontiguousarray(arr.T)
-        if force_f32 or arr.ndim <= 1:
-            arr = arr.astype(np.float32, copy=False)
+        if force_f32 or arr.ndim <= 1 or qtype == gguf.GGMLQuantizationType.F32:
+            writer.add_tensor(gguf_name, arr.astype(np.float32, copy=False))
+        elif qtype == gguf.GGMLQuantizationType.BF16:
+            writer.add_tensor(gguf_name, gguf.quants.quantize(arr, gguf.GGMLQuantizationType.BF16), raw_dtype=gguf.GGMLQuantizationType.BF16)
         else:
-            arr = arr.astype(w_dtype, copy=False)
-        writer.add_tensor(gguf_name, arr)
+            writer.add_tensor(gguf_name, arr.astype(np.float16, copy=False))
+
+    loop_scales = np.asarray(tensors["loop_scales"], dtype=np.float32) if "loop_scales" in tensors else None
 
     add_w("token_embd.weight", "text_embed.weight", transpose=False)
     add_w("output_norm.weight", "final_norm.gamma", force_f32=True)
@@ -166,17 +250,22 @@ def convert_consider_to_gguf(
 
     for i in range(cfg.num_layers):
         p = f"blocks.{i}"
+        # Fold exact pass-0 learnable residual scale s_{0,i} into post_norm1/post_norm2 (or w_o/ffn_down if no Peri-LN)
+        rs = float(loop_scales[0, i]) if (loop_scales is not None and i < loop_scales.shape[1]) else 1.0
+        has_pn1 = f"{p}.post_norm1.gamma" in tensors
+        has_pn2 = f"{p}.post_norm2.gamma" in tensors
+
         add_w(f"blk.{i}.attn_norm.weight", f"{p}.norm1.gamma", force_f32=True)
         add_w(f"blk.{i}.ffn_norm.weight", f"{p}.norm2.gamma", force_f32=True)
-        if f"{p}.post_norm1.gamma" in tensors:
-            add_w(f"blk.{i}.post_attention_norm.weight", f"{p}.post_norm1.gamma", force_f32=True)
-        if f"{p}.post_norm2.gamma" in tensors:
-            add_w(f"blk.{i}.post_ffw_norm.weight", f"{p}.post_norm2.gamma", force_f32=True)
+        if has_pn1:
+            add_w(f"blk.{i}.post_attention_norm.weight", f"{p}.post_norm1.gamma", force_f32=True, scale=rs)
+        if has_pn2:
+            add_w(f"blk.{i}.post_ffw_norm.weight", f"{p}.post_norm2.gamma", force_f32=True, scale=rs)
 
         add_w(f"blk.{i}.attn_q.weight", f"{p}.w_q.weight", transpose=True)
         add_w(f"blk.{i}.attn_k.weight", f"{p}.w_k.weight", transpose=True)
         add_w(f"blk.{i}.attn_v.weight", f"{p}.w_v.weight", transpose=True)
-        add_w(f"blk.{i}.attn_output.weight", f"{p}.w_o.weight", transpose=True)
+        add_w(f"blk.{i}.attn_output.weight", f"{p}.w_o.weight", transpose=True, scale=(1.0 if has_pn1 else rs))
 
         if f"{p}.q_norm.gamma" in tensors:
             add_w(f"blk.{i}.attn_q_norm.weight", f"{p}.q_norm.gamma", force_f32=True)
@@ -188,10 +277,22 @@ def convert_consider_to_gguf(
             add_w(f"blk.{i}.attn_gate.bias", f"{p}.attn_gate.bias", force_f32=True)
         if f"{p}.attn_sink" in tensors:
             add_w(f"blk.{i}.attn_sinks.weight", f"{p}.attn_sink", force_f32=True)
+        if f"{p}.v_res_logit" in tensors:
+            logit = float(np.asarray(tensors[f"{p}.v_res_logit"], dtype=np.float32).reshape(-1)[0])
+            lam = 1.0 / (1.0 + math.exp(-logit))
+            writer.add_tensor(f"blk.{i}.val_res_weights.weight", np.array([1.0 - lam, lam], dtype=np.float32))
+        if f"{p}.ssmax_raw" in tensors:
+            raw = np.asarray(tensors[f"{p}.ssmax_raw"], dtype=np.float32).reshape(-1)
+            bmax = float(getattr(cfg, "ssmax_beta_max", 0.0))
+            if bmax > 0.0:
+                beta = (bmax / (1.0 + np.exp(-raw))).astype(np.float32)
+            else:
+                beta = np.log1p(np.exp(np.clip(raw, -30.0, 30.0))).astype(np.float32)
+            writer.add_tensor(f"blk.{i}.attn_ssmax_beta.weight", beta)
 
         add_w(f"blk.{i}.ffn_gate.weight", f"{p}.ffn_gate.weight", transpose=True)
         add_w(f"blk.{i}.ffn_up.weight", f"{p}.ffn_up.weight", transpose=True)
-        add_w(f"blk.{i}.ffn_down.weight", f"{p}.ffn_down.weight", transpose=True)
+        add_w(f"blk.{i}.ffn_down.weight", f"{p}.ffn_down.weight", transpose=True, scale=(1.0 if has_pn2 else rs))
 
         if f"{p}.reslorb_down.weight" in tensors:
             add_w(f"blk.{i}.reslorb_down.weight", f"{p}.reslorb_down.weight", transpose=True)
@@ -202,23 +303,41 @@ def convert_consider_to_gguf(
             if q_key in tensors:
                 add_w(f"blk.{i}.attn_res_query.weight", q_key, force_f32=True)
 
+    # Native SwiGLU MTP draft head at block index il = cfg.num_layers
+    if has_mtp:
+        il = int(cfg.num_layers)
+        if "mtp_h_norm.gamma" in tensors:
+            add_w(f"blk.{il}.nextn.hnorm.weight", "mtp_h_norm.gamma", force_f32=True)
+        if "mtp_e_norm.gamma" in tensors:
+            add_w(f"blk.{il}.nextn.enorm.weight", "mtp_e_norm.gamma", force_f32=True)
+        add_w(f"blk.{il}.nextn.eh_proj.weight", "mtp_proj.weight", transpose=True)
+        add_w(f"blk.{il}.nextn.shared_head_norm.weight", "mtp_norm.gamma", force_f32=True)
+        if "mtp_gate.weight" in tensors and "mtp_up.weight" in tensors and "mtp_down.weight" in tensors:
+            add_w(f"blk.{il}.ffn_gate.weight", "mtp_gate.weight", transpose=True)
+            add_w(f"blk.{il}.ffn_up.weight", "mtp_up.weight", transpose=True)
+            add_w(f"blk.{il}.ffn_down.weight", "mtp_down.weight", transpose=True)
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
     writer.close()
-    print(f"[convert_consider_to_gguf] Wrote {out_path} ({out_path.stat().st_size / 1e6:.2f} MB, type={out_type})")
+    print(f"[convert_consider_to_gguf] Wrote {out_path} ({out_path.stat().st_size / 1e6:.2f} MB, type={out_type}, mtp={has_mtp}, pre={'consider' if tok_meta.single_digit_numbers else 'default'})")
     return out_path
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", type=Path, required=True)
-    ap.add_argument("--tokenizer", type=Path, default=Path(r"B:\consider_runs_1b\tokenizer.json"))
+    default_tok = Path(r"B:\consider_runs_1b\tokenizer_sd.json")
+    if not default_tok.is_file() and Path("/root/consider_data/tokenizer_sd.json").is_file():
+        default_tok = Path("/root/consider_data/tokenizer_sd.json")
+    ap.add_argument("--tokenizer", type=Path, default=default_tok)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--outtype", choices=("f16", "f32"), default="f16")
+    ap.add_argument("--outtype", choices=("bf16", "f16", "f32"), default="bf16")
+    ap.add_argument("--no-mtp", action="store_true", help="Omit MTP head tensors from GGUF")
     args = ap.parse_args()
-    convert_consider_to_gguf(args.ckpt, args.tokenizer, args.out, args.outtype)
+    convert_consider_to_gguf(args.ckpt, args.tokenizer, args.out, args.outtype, include_mtp=(not args.no_mtp))
 
 
 if __name__ == "__main__":

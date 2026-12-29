@@ -140,8 +140,36 @@ def zeropower_via_newtonschulz5(
     return x
 
 
+def zeropower_via_newtonschulz5_batched(
+    g_stack: torch.Tensor, steps: int = 5, polar_express: bool = True
+) -> torch.Tensor:
+    """Batched 3D Polar Express / Newton-Schulz `[K, M, N]` -> 6 batched bmm launches instead of 126 loops!"""
+    assert g_stack.ndim == 3
+    x = g_stack.to(torch.bfloat16)
+    transposed = x.size(1) > x.size(2)
+    if transposed:
+        x = x.transpose(1, 2).contiguous()
+    norms = x.flatten(1).norm(dim=1).view(-1, 1, 1)
+    if polar_express:
+        x = x / (norms * 1.01 + 1e-7)
+        for a, b, c in _POLAR_EXPRESS_BF16[: max(1, min(steps, len(_POLAR_EXPRESS_BF16)))]:
+            a_mat = torch.bmm(x, x.transpose(1, 2))
+            b_mat = b * a_mat + c * torch.bmm(a_mat, a_mat)
+            x = a * x + torch.bmm(b_mat, x)
+    else:
+        a, b, c = (3.4445, -4.7750, 2.0315)
+        x = x / (norms + 1e-7)
+        for _ in range(steps):
+            a_mat = torch.bmm(x, x.transpose(1, 2))
+            b_mat = b * a_mat + c * torch.bmm(a_mat, a_mat)
+            x = a * x + torch.bmm(b_mat, x)
+    if transposed:
+        x = x.transpose(1, 2).contiguous()
+    return x
+
+
 class Muon(torch.optim.Optimizer):
-    """Muon / NorMuon optimizer for 2D hidden Transformer weight matrices."""
+    """Muon / NorMuon optimizer for 2D hidden Transformer weight matrices (with shape-batched Polar Express!)."""
 
     def __init__(
         self,
@@ -191,6 +219,66 @@ class Muon(torch.optim.Optimizer):
             beta2 = group["beta2"]
             use_gs = group["muon_gs"]
             use_spectral_mup = group["spectral_mup"]
+
+            # Fast shape-batched path: collapses 126 individual Polar Express loops into ~6 GPU bmm batches!
+            if not p_switch:
+                by_shape: dict[tuple[int, int], list[torch.Tensor]] = {}
+                for p in group["params"]:
+                    if p.grad is not None:
+                        by_shape.setdefault((int(p.shape[0]), int(p.shape[1])), []).append(p)
+                for shape_key, plist in by_shape.items():
+                    upds: list[torch.Tensor] = []
+                    for p in plist:
+                        g = p.grad
+                        assert g is not None
+                        state = self.state[p]
+                        if "momentum_buffer" not in state:
+                            state["momentum_buffer"] = torch.zeros_like(g)
+                        buf = state["momentum_buffer"]
+                        buf.lerp_(g, 1.0 - beta)
+                        upds.append(g.lerp(buf, beta) if nesterov else buf)
+                    if len(plist) >= 2:
+                        orth_batch = zeropower_via_newtonschulz5_batched(
+                            torch.stack(upds, dim=0), steps=ns_steps, polar_express=polar
+                        )
+                    else:
+                        orth_batch = zeropower_via_newtonschulz5(
+                            upds[0], steps=ns_steps, polar_express=polar, polar_switch=False
+                        ).unsqueeze(0)
+
+                    if use_spectral_mup:
+                        rms_scale = math.sqrt(float(shape_key[0]) / float(shape_key[1]))
+                    else:
+                        rms_scale = 0.2 * math.sqrt(max(shape_key[0], shape_key[1]))
+
+                    for idx_p, p in enumerate(plist):
+                        state = self.state[p]
+                        orth = orth_batch[idx_p]
+                        if use_normuon:
+                            o_f = orth.float()
+                            orig_norm = o_f.norm()
+                            row_v = o_f.pow(2).mean(dim=-1, keepdim=True)
+                            if "v_row" not in state:
+                                state["v_row"] = row_v.clone()
+                            else:
+                                state["v_row"].lerp_(row_v, 1.0 - beta2)
+                            o_normed = o_f * torch.rsqrt(state["v_row"] + 1e-10)
+                            orth = (o_normed * (orig_norm / (o_normed.norm() + 1e-8))).to(p.dtype)
+                        else:
+                            orth = orth.to(p.dtype)
+                        if use_gs:
+                            u_f = orth.float()
+                            w_f = p.float()
+                            proj = (u_f * w_f).sum() / (w_f.pow(2).sum() + 1e-8)
+                            orth = (u_f - proj * w_f).to(p.dtype)
+                        if wd > 0.0:
+                            if cautious:
+                                mask = (orth * p) > 0
+                                p.sub_(p * mask.to(p.dtype), alpha=lr * wd)
+                            else:
+                                p.mul_(1.0 - lr * wd)
+                        p.add_(orth, alpha=-lr * rms_scale)
+                continue
 
             for p in group["params"]:
                 if p.grad is None:
@@ -898,6 +986,13 @@ def main() -> None:
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--sft-max-docs", type=int, default=0)
+    parser.add_argument("--text-only", action="store_true", help="Drop 20.2M dead audio/omni params during text pretraining (enable_audio_heads=False)")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile on Transformer blocks (ROCm 10.3 / CUDA Triton)")
+    parser.add_argument("--save-bf16", action="store_true", help="Save 2D SafeTensors weights in BF16 (~55% smaller disk, norms/scalars F32)")
+    parser.add_argument("--no-save-final-opt", action="store_true", help="Do not write huge optimizer_state.pt at final save")
+    parser.add_argument("--sft-replay-cache", type=Path, default=None, help="Optional Stage-2 .tokbin cache for pretrain replay during SFT")
+    parser.add_argument("--sft-replay-ratio", type=float, default=0.12, help="Fraction of SFT micro-batches drawn from --sft-replay-cache")
+    parser.add_argument("--sft-mtp-weight", type=float, default=0.15, help="Assistant-masked MTP loss weight during SFT (keeps MTP accept >=90%%; 0=off)")
     args = parser.parse_args()
 
     if args.token_cache is None and args.sft_jsonl is None:
@@ -943,11 +1038,26 @@ def main() -> None:
             print(f"[train_slm_v2] Resumed weights from `{args.resume}`", flush=True)
         else:
             cfg = ConsiderConfig.preset(args.preset, vocab_size=tok.vocab_size)
+            if args.text_only:
+                cfg.enable_audio_heads = False
             model = ConsiderForOmniLM(cfg)
-        save_fn = save_consider_lm_safetensors
+        save_fn = lambda m, d: save_consider_lm_safetensors(m, d, bf16_weights=args.save_bf16)
 
     model.use_grad_checkpointing = args.grad_ckpt
     model = model.to(device)
+    if args.compile and use_bf16 and sys.platform != "win32" and hasattr(model, "blocks"):
+        is_rocm = bool(getattr(torch.version, "hip", None))
+        if is_rocm and doc_mask:
+            print(
+                "[train_slm_v2] Skipping nested torch.compile on CognitiveBlocks on ROCm+doc_mask "
+                "(FlexAttention is already Triton-compiled; nested block compile degrades gfx11 throughput ~2.8x "
+                "and inflates VRAM).",
+                flush=True,
+            )
+        else:
+            print("[train_slm_v2] Enabling torch.compile on CognitiveBlocks (mode=default)...", flush=True)
+            for bi in range(len(model.blocks)):
+                model.blocks[bi] = torch.compile(model.blocks[bi], mode="default")
     if args.soft_mtp:
         if float(getattr(cfg, "logit_softcap", 0.0)) > 0.0:
             print(
@@ -989,6 +1099,8 @@ def main() -> None:
 
     tokens = None
     chunk_perm = None
+    replay_tokens = None
+    replay_perm = None
     sft_in = None
     sft_lb = None
     if args.sft_jsonl is not None:
@@ -999,6 +1111,15 @@ def main() -> None:
         perm = rng.permutation(len(sft_in))
         sft_in = sft_in[perm]
         sft_lb = sft_lb[perm]
+        if args.sft_replay_cache is not None and args.sft_replay_cache.is_file() and args.sft_replay_ratio > 0.0:
+            replay_tokens = np.memmap(args.sft_replay_cache, dtype="<i4", mode="r")
+            n_rep = (int(replay_tokens.shape[0]) - 2) // args.seq_len
+            replay_perm = rng.permutation(n_rep)
+            print(
+                f"[train_slm_v2] SFT Pretrain Replay armed ({100.0*args.sft_replay_ratio:.0f}% ratio, "
+                f"{n_rep:,} chunks from `{args.sft_replay_cache}`)",
+                flush=True,
+            )
     else:
         assert args.token_cache is not None
         tokens = np.memmap(args.token_cache, dtype="<i4", mode="r")
@@ -1142,13 +1263,48 @@ def main() -> None:
             micro_idx = step * args.grad_accum + micro
             full_doc_ids = None
             if sft_in is not None and sft_lb is not None:
-                n_blk = len(sft_in)
-                idxs = [(micro_idx * args.batch_size + bi) % n_blk for bi in range(args.batch_size)]
-                in_t = torch.from_numpy(sft_in[idxs].astype(np.int64)).to(device, non_blocking=True)
-                tgt_t = torch.from_numpy(sft_lb[idxs].astype(np.int64)).to(device, non_blocking=True)
-                mtp_next = None
-                mtp_tgt = None
+                use_replay_micro = (
+                    replay_tokens is not None
+                    and replay_perm is not None
+                    and args.sft_replay_ratio > 0.0
+                    and ((micro_idx % max(1, int(round(1.0 / args.sft_replay_ratio)))) == 0)
+                )
+                if use_replay_micro:
+                    assert replay_tokens is not None and replay_perm is not None
+                    n_rc = len(replay_perm)
+                    seq_rows = np.empty((args.batch_size, args.seq_len + 2), dtype=np.int64)
+                    for bi in range(args.batch_size):
+                        c_id = int(replay_perm[(micro_idx * args.batch_size + bi) % n_rc])
+                        off = c_id * args.seq_len
+                        seq_rows[bi] = replay_tokens[off : off + args.seq_len + 2]
+                    seq_t = torch.from_numpy(seq_rows).to(device, non_blocking=True)
+                    in_t = seq_t[:, : args.seq_len]
+                    tgt_t = seq_t[:, 1 : args.seq_len + 1]
+                    mtp_next = seq_t[:, 1 : args.seq_len + 1] if (cfg.use_mtp and args.sft_mtp_weight > 0.0) else None
+                    mtp_tgt = seq_t[:, 2 : args.seq_len + 2] if mtp_next is not None else None
+                    full_doc_ids = torch.cumsum((seq_t == tok.BOS).long(), dim=1) if mtp_next is not None else None
+                    eff_mtp_w = args.sft_mtp_weight
+                else:
+                    n_blk = len(sft_in)
+                    idxs = [(micro_idx * args.batch_size + bi) % n_blk for bi in range(args.batch_size)]
+                    in_t = torch.from_numpy(sft_in[idxs].astype(np.int64)).to(device, non_blocking=True)
+                    tgt_t = torch.from_numpy(sft_lb[idxs].astype(np.int64)).to(device, non_blocking=True)
+                    if cfg.use_mtp and args.sft_mtp_weight > 0.0:
+                        # Assistant-masked MTP during SFT: supervise t+2 strictly inside assistant spans!
+                        mtp_next = tgt_t.clamp(min=0)
+                        mtp_tgt = torch.full_like(tgt_t, -100)
+                        mtp_tgt[:, :-1] = tgt_t[:, 1:]
+                        # Only valid where BOTH t+1 and t+2 are supervised assistant tokens in the same doc
+                        sft_doc = torch.cumsum((in_t == tok.BOS).long(), dim=1)
+                        full_doc_ids = torch.cat([sft_doc, sft_doc[:, -1:], sft_doc[:, -1:]], dim=1)
+                        mtp_tgt = mtp_tgt.masked_fill((tgt_t == -100) | (in_t == tok.EOS) | (tgt_t == tok.EOS), -100)
+                        eff_mtp_w = args.sft_mtp_weight
+                    else:
+                        mtp_next = None
+                        mtp_tgt = None
+                        eff_mtp_w = 0.0
             else:
+                eff_mtp_w = args.mtp_weight
                 if prefetch_q is not None:
                     seq_cpu = prefetch_q.get()
                     assert seq_cpu is not None
@@ -1225,47 +1381,53 @@ def main() -> None:
                     mtp_h = out.get("mtp_hidden_states")
                     if mtp_h is not None and mtp_tgt is not None and full_doc_ids is not None:
                         t_len = in_t.shape[1]
-                        mtp_valid = (full_doc_ids[:, :t_len] == full_doc_ids[:, 2 : t_len + 2]) & (in_t != tok.EOS) & (tgt_t != tok.EOS)
+                        mtp_valid = (
+                            (full_doc_ids[:, :t_len] == full_doc_ids[:, 2 : t_len + 2])
+                            & (in_t != tok.EOS)
+                            & (tgt_t != tok.EOS)
+                            & (mtp_tgt != -100)
+                        )
                         if t_len >= 2:
                             mtp_valid[:, -2:] = False
                         else:
                             mtp_valid.zero_()
                         mtp_labels = mtp_tgt.masked_fill(~mtp_valid, -100)
-                        if args.soft_mtp and t_len >= 3:
-                            soft_mtp = chunked_soft_mtp_loss(
-                                out["hidden_states"][:, 1:, :],
-                                mtp_h[:, :-1, :],
-                                mtp_tgt[:, :-1],
-                                mtp_valid[:, :-1],
-                                lm_w,
-                                cap,
-                                chunk_size=args.ce_chunk_size,
-                            )
-                            kappa = float(args.mtp_kl_weight)
-                            if 0.0 < kappa < 1.0:
-                                mtp_ce, _ = chunked_ce_zloss(
-                                    mtp_h, mtp_labels, lm_w, cap, z_loss=0.0, chunk_size=args.ce_chunk_size
-                                )
-                                mtp_loss = (1.0 - kappa) * mtp_ce + kappa * soft_mtp
-                            else:
-                                mtp_loss = soft_mtp
-                        else:
-                            mtp_ce, _ = chunked_ce_zloss(mtp_h, mtp_labels, lm_w, cap, z_loss=0.0, chunk_size=args.ce_chunk_size)
-                            kappa = float(args.mtp_kl_weight)
-                            if kappa > 0.0 and t_len >= 3:
-                                mtp_kl = chunked_kl_distill(
+                        if bool(mtp_valid.any()):
+                            if args.soft_mtp and t_len >= 3:
+                                soft_mtp = chunked_soft_mtp_loss(
                                     out["hidden_states"][:, 1:, :],
                                     mtp_h[:, :-1, :],
+                                    mtp_tgt[:, :-1],
                                     mtp_valid[:, :-1],
                                     lm_w,
                                     cap,
                                     chunk_size=args.ce_chunk_size,
                                 )
-                                mtp_loss = (1.0 - kappa) * mtp_ce + kappa * mtp_kl
+                                kappa = float(args.mtp_kl_weight)
+                                if 0.0 < kappa < 1.0:
+                                    mtp_ce, _ = chunked_ce_zloss(
+                                        mtp_h, mtp_labels, lm_w, cap, z_loss=0.0, chunk_size=args.ce_chunk_size
+                                    )
+                                    mtp_loss = (1.0 - kappa) * mtp_ce + kappa * soft_mtp
+                                else:
+                                    mtp_loss = soft_mtp
                             else:
-                                mtp_loss = mtp_ce
-                        loss = loss + args.mtp_weight * mtp_loss
-                        mtp_t = mtp_loss.detach().float()
+                                mtp_ce, _ = chunked_ce_zloss(mtp_h, mtp_labels, lm_w, cap, z_loss=0.0, chunk_size=args.ce_chunk_size)
+                                kappa = float(args.mtp_kl_weight)
+                                if kappa > 0.0 and t_len >= 3:
+                                    mtp_kl = chunked_kl_distill(
+                                        out["hidden_states"][:, 1:, :],
+                                        mtp_h[:, :-1, :],
+                                        mtp_valid[:, :-1],
+                                        lm_w,
+                                        cap,
+                                        chunk_size=args.ce_chunk_size,
+                                    )
+                                    mtp_loss = (1.0 - kappa) * mtp_ce + kappa * mtp_kl
+                                else:
+                                    mtp_loss = mtp_ce
+                            loss = loss + eff_mtp_w * mtp_loss
+                            mtp_t = mtp_loss.detach().float()
                 else:
                     ce_loss = F.cross_entropy(
                         out["logits"].reshape(-1, cfg.vocab_size),
@@ -1295,31 +1457,37 @@ def main() -> None:
                     mtp_t = torch.zeros((), device=device, dtype=torch.float32)
                     if out["mtp_logits"] is not None and mtp_tgt is not None and full_doc_ids is not None:
                         t_len = in_t.shape[1]
-                        mtp_valid = (full_doc_ids[:, :t_len] == full_doc_ids[:, 2 : t_len + 2]) & (in_t != tok.EOS) & (tgt_t != tok.EOS)
+                        mtp_valid = (
+                            (full_doc_ids[:, :t_len] == full_doc_ids[:, 2 : t_len + 2])
+                            & (in_t != tok.EOS)
+                            & (tgt_t != tok.EOS)
+                            & (mtp_tgt != -100)
+                        )
                         if t_len >= 2:
                             mtp_valid[:, -2:] = False
                         else:
                             mtp_valid.zero_()
                         mtp_labels = mtp_tgt.masked_fill(~mtp_valid, -100)
-                        mtp_ce = F.cross_entropy(
-                            out["mtp_logits"].reshape(-1, cfg.vocab_size),
-                            mtp_labels.reshape(-1),
-                            ignore_index=-100,
-                        )
-                        kappa = float(args.mtp_kl_weight)
-                        if kappa > 0.0 and t_len >= 3:
-                            z1_next = out["logits"][:, 1:, :].detach().float()
-                            z2_cur = out["mtp_logits"][:, :-1, :].float()
-                            v_f = mtp_valid[:, :-1].float()
-                            log_p2 = F.log_softmax(z2_cur, dim=-1)
-                            p1 = F.softmax(z1_next, dim=-1)
-                            kl_tok = F.kl_div(log_p2, p1, reduction="none").sum(dim=-1)
-                            mtp_kl = (kl_tok * v_f).sum() / v_f.sum().clamp_min(1.0)
-                            mtp_loss = (1.0 - kappa) * mtp_ce + kappa * mtp_kl
-                        else:
-                            mtp_loss = mtp_ce
-                        loss = loss + args.mtp_weight * mtp_loss
-                        mtp_t = mtp_loss.detach().float()
+                        if bool(mtp_valid.any()):
+                            mtp_ce = F.cross_entropy(
+                                out["mtp_logits"].reshape(-1, cfg.vocab_size),
+                                mtp_labels.reshape(-1),
+                                ignore_index=-100,
+                            )
+                            kappa = float(args.mtp_kl_weight)
+                            if kappa > 0.0 and t_len >= 3:
+                                z1_next = out["logits"][:, 1:, :].detach().float()
+                                z2_cur = out["mtp_logits"][:, :-1, :].float()
+                                v_f = mtp_valid[:, :-1].float()
+                                log_p2 = F.log_softmax(z2_cur, dim=-1)
+                                p1 = F.softmax(z1_next, dim=-1)
+                                kl_tok = F.kl_div(log_p2, p1, reduction="none").sum(dim=-1)
+                                mtp_kl = (kl_tok * v_f).sum() / v_f.sum().clamp_min(1.0)
+                                mtp_loss = (1.0 - kappa) * mtp_ce + kappa * mtp_kl
+                            else:
+                                mtp_loss = mtp_ce
+                            loss = loss + eff_mtp_w * mtp_loss
+                            mtp_t = mtp_loss.detach().float()
 
             (loss / args.grad_accum).backward()
             step_ce_t.add_(ce_loss.detach().float(), alpha=1.0 / args.grad_accum)
@@ -1405,29 +1573,61 @@ def main() -> None:
         non_train_sec += time.perf_counter() - t_ema0
 
     t_svf = time.perf_counter()
-    save_checkpoint(args.steps, save_opt=True)
+    save_checkpoint(args.steps, save_opt=(not args.no_save_final_opt))
     non_train_sec += time.perf_counter() - t_svf
     wall_sec = max(1e-4, time.perf_counter() - t0)
     train_sec = max(1e-4, wall_sec - non_train_sec)
     tokens_seen = (args.steps - start_step) * toks_per_step
+    git_sha = ""
+    try:
+        import subprocess as _sp
+        git_sha = _sp.check_output(
+            ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "--short", "HEAD"],
+            text=True, stderr=_sp.DEVNULL,
+        ).strip()
+    except Exception:
+        pass
+    peak_vram_gb = round(torch.cuda.max_memory_allocated() / 1e9, 2) if use_bf16 else 0.0
+    train_tps = tokens_seen / train_sec
+    # Rough 6*N FLOPs/tok MFU against RX 7900 XTX 122.8 TFLOPS BF16 peak
+    est_mfu_pct = round(100.0 * (6.0 * float(total_params) * train_tps) / 122.8e12, 2) if use_bf16 else 0.0
     summary = {
+        "git_sha": git_sha,
         "preset": args.preset,
         "params": total_params,
+        "enable_audio_heads": bool(getattr(cfg, "enable_audio_heads", True)),
+        "compiled": bool(args.compile),
+        "save_bf16": bool(args.save_bf16),
         "optimizer": args.optimizer,
         "schedule": args.schedule,
+        "lr": args.lr,
+        "muon_lr_mult": args.muon_lr_mult,
+        "muon_wd": args.muon_wd,
+        "batch_size": args.batch_size,
+        "grad_accum": args.grad_accum,
+        "seq_len": args.seq_len,
+        "toks_per_step": toks_per_step,
         "warmup_steps": args.warmup_steps,
         "min_lr_ratio": args.min_lr_ratio,
+        "token_cache": str(args.token_cache) if args.token_cache else None,
+        "sft_jsonl": str(args.sft_jsonl) if args.sft_jsonl else None,
+        "sft_replay_cache": str(args.sft_replay_cache) if args.sft_replay_cache else None,
+        "sft_replay_ratio": args.sft_replay_ratio if args.sft_replay_cache else 0.0,
+        "sft_mtp_weight": args.sft_mtp_weight if args.sft_jsonl else None,
         "steps": args.steps,
         "tokens_seen": tokens_seen,
         "elapsed_sec": round(wall_sec, 2),
         "train_only_sec": round(train_sec, 2),
         "avg_tok_s": round(tokens_seen / wall_sec, 1),
-        "train_only_tok_s": round(tokens_seen / train_sec, 1),
+        "train_only_tok_s": round(train_tps, 1),
+        "est_mfu_pct_7900xtx": est_mfu_pct,
+        "peak_vram_gb": peak_vram_gb,
         "final_val_loss": round(last_val_loss, 4) if not math.isnan(last_val_loss) else None,
         "final_val_ppl": round(last_val_ppl, 2) if not math.isnan(last_val_ppl) else None,
         "final_val_bpb": round(last_val_bpb, 4) if not math.isnan(last_val_bpb) else None,
     }
     (args.out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (args.out_dir / "run_manifest.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"[train_slm_v2] COMPLETE: {json.dumps(summary)}", flush=True)
 
 

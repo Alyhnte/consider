@@ -2096,6 +2096,7 @@ def main() -> None:
     ap.add_argument("--skip-stage3", action="store_true")
     ap.add_argument("--pack-tokenizer", type=Path, default=None)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--strict-quotas", action="store_true", help="Fail fast if any data source achieves < 50% of its target quota")
     ap.add_argument("--seed", type=int, default=20261229)
     args = ap.parse_args()
 
@@ -2148,12 +2149,28 @@ def main() -> None:
 
     s3_cnt, s3_stats = 0, {}
     if s3_n > 0:
+        # Isolated dedup engine for Stage-3 SFT so Stage-1/2 raw web/text docs never zero out structured SFT sources!
+        dedup_sft = AdaptiveDedupEngine(max_para_copies=2, n_perm=64, n_bands=8)
         s3_rows, s3_stats = collect_stage(
-            STAGE3_SFT_SOURCES, s3_n, "stage3_sft_clean", dedup, decon, is_sft=True, cache_dir=cache_dir, workers=args.workers
+            STAGE3_SFT_SOURCES, s3_n, "stage3_sft_clean", dedup_sft, decon, is_sft=True, cache_dir=cache_dir, workers=args.workers
         )
         s3_cnt = len(s3_rows)
         _shuffle_and_write(s3_rows, text_dir / "stage3_sft_clean.jsonl")
         s3_rows.clear()
+
+    # Data Contract Quota Gate: loudly flag (or fail under --strict-quotas) any collapsed source!
+    quota_failures: list[str] = []
+    for st_name, st_stats in (("stage1", s1_stats), ("stage2", s2_stats), ("stage3", s3_stats)):
+        for src_name, info in st_stats.items():
+            q_tgt = int(info.get("quota", 0))
+            q_got = int(info.get("kept", 0))
+            if q_tgt >= 50 and q_got < int(0.50 * q_tgt):
+                quota_failures.append(f"{st_name}/{src_name}: {q_got}/{q_tgt} ({100.0*q_got/max(1,q_tgt):.1f}%)")
+    if quota_failures:
+        msg = "[prepare_v2.2] DATA CONTRACT WARNING (<50% quota): " + ", ".join(quota_failures)
+        print(msg, flush=True)
+        if args.strict_quotas:
+            raise SystemExit(msg)
 
     packed_toks: dict[str, int] = {}
     if args.pack_tokenizer is not None:

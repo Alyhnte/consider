@@ -1114,12 +1114,16 @@ class ConsiderForOmniLM(_BaseModel):
         super().__init__(config) if _BaseModel is not nn.Module else super().__init__()
         self.config = config
         self.text_embed = nn.Embedding(config.vocab_size, config.d_model)
-        self.user_audio_embeds = nn.ModuleList(
-            [nn.Embedding(config.audio_vocab_size, config.d_model) for _ in range(config.num_audio_codebooks)]
-        )
-        self.agent_audio_embeds = nn.ModuleList(
-            [nn.Embedding(config.audio_vocab_size, config.d_model) for _ in range(config.num_audio_codebooks)]
-        )
+        if getattr(config, "enable_audio_heads", True):
+            self.user_audio_embeds = nn.ModuleList(
+                [nn.Embedding(config.audio_vocab_size, config.d_model) for _ in range(config.num_audio_codebooks)]
+            )
+            self.agent_audio_embeds = nn.ModuleList(
+                [nn.Embedding(config.audio_vocab_size, config.d_model) for _ in range(config.num_audio_codebooks)]
+            )
+        else:
+            self.user_audio_embeds = nn.ModuleList()
+            self.agent_audio_embeds = nn.ModuleList()
         self.blocks = nn.ModuleList([CognitiveBlock(config, layer_idx=i) for i in range(config.num_layers)])
         self.loop_mix_logit = (
             nn.Parameter(torch.tensor(-1.0))
@@ -1220,8 +1224,12 @@ class ConsiderForOmniLM(_BaseModel):
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
         if config.tie_word_embeddings:
             self.lm_head.weight = self.text_embed.weight
-        self.depth_head = AcousticDepthHead(config)
-        self.duplex_head = nn.Linear(config.d_model, 3)
+        if getattr(config, "enable_audio_heads", True):
+            self.depth_head: AcousticDepthHead | None = AcousticDepthHead(config)
+            self.duplex_head: nn.Linear | None = nn.Linear(config.d_model, 3)
+        else:
+            self.depth_head = None
+            self.duplex_head = None
         self.mtp_norm = RmsNorm(config.d_model, zero_centered=zc) if config.use_mtp else None
         self.mtp_proj = (
             nn.Linear(config.d_model * 2, config.d_model, bias=False) if config.use_mtp else None
@@ -1923,9 +1931,13 @@ class ConsiderForOmniLM(_BaseModel):
                     cap = self.config.logit_softcap
                     mtp_logits = cap * torch.tanh(mtp_logits / cap)
 
-        duplex_probs = torch.sigmoid(self.duplex_head(hidden))
+        duplex_probs = (
+            torch.sigmoid(self.duplex_head(hidden))
+            if (self.duplex_head is not None and (compute_audio or duplex_labels is not None))
+            else None
+        )
         audio_logits = None
-        if compute_audio or audio_labels is not None:
+        if self.depth_head is not None and (compute_audio or audio_labels is not None):
             assert text_logits is not None
             cond_emb = text_e if audio_labels is not None else self.text_embed(text_logits.argmax(dim=-1))
             audio_logits = self.depth_head(hidden, cond_emb, audio_labels)
@@ -2071,8 +2083,9 @@ class ConsiderAudioCodec(nn.Module):
 # Bidirectional Rust <-> PyTorch SafeTensors Conversion (Burn [in,out] <-> Torch [out,in])
 # ---------------------------------------------------------------------------
 
-def _put_linear(tensors: dict[str, torch.Tensor], name: str, lin: nn.Linear) -> None:
-    tensors[f"{name}.weight"] = lin.weight.detach().float().cpu().T.contiguous()
+def _put_linear(tensors: dict[str, torch.Tensor], name: str, lin: nn.Linear, bf16_weights: bool = False) -> None:
+    w_t = lin.weight.detach().to(torch.bfloat16 if bf16_weights else torch.float32).cpu().T.contiguous()
+    tensors[f"{name}.weight"] = w_t
     if lin.bias is not None:
         tensors[f"{name}.bias"] = lin.bias.detach().float().cpu().contiguous()
 
@@ -2094,17 +2107,23 @@ def _compute_digest(domain: bytes, cfg_bytes: bytes, st_bytes: bytes) -> str:
     return hashlib.sha256(domain + cfg_bytes + st_bytes).hexdigest()
 
 
-def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) -> Path:
-    """Exports a PyTorch/HF-trained `ConsiderForOmniLM` into Rust-compatible `model.safetensors`."""
+def save_consider_lm_safetensors(
+    model: ConsiderForOmniLM, out_dir: str | Path, *, bf16_weights: bool = False
+) -> Path:
+    """Exports a PyTorch/HF-trained `ConsiderForOmniLM` into Rust-compatible `model.safetensors`.
+    When `bf16_weights=True`, 2D weight matrices are saved in BF16 (~55% smaller) while all 1D
+    norms, biases, sinks, and scalars remain exact FP32.
+    """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     tensors: dict[str, torch.Tensor] = {}
+    w_dt = torch.bfloat16 if bf16_weights else torch.float32
 
-    tensors["text_embed.weight"] = model.text_embed.weight.detach().float().cpu().contiguous()
+    tensors["text_embed.weight"] = model.text_embed.weight.detach().to(w_dt).cpu().contiguous()
     for k, emb in enumerate(model.user_audio_embeds):
-        tensors[f"user_audio_embed.{k}.weight"] = emb.weight.detach().float().cpu().contiguous()
+        tensors[f"user_audio_embed.{k}.weight"] = emb.weight.detach().to(w_dt).cpu().contiguous()
     for k, emb in enumerate(model.agent_audio_embeds):
-        tensors[f"agent_audio_embed.{k}.weight"] = emb.weight.detach().float().cpu().contiguous()
+        tensors[f"agent_audio_embed.{k}.weight"] = emb.weight.detach().to(w_dt).cpu().contiguous()
 
     for l, blk in enumerate(model.blocks):
         p = f"blocks.{l}"
@@ -2112,7 +2131,7 @@ def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) 
         for nm in ("w_q", "w_k", "w_v", "w_o"):
             lin = getattr(blk, nm)
             if lin is not None:
-                _put_linear(tensors, f"{p}.{nm}", lin)
+                _put_linear(tensors, f"{p}.{nm}", lin, bf16_weights=bf16_weights)
         if blk.q_norm is not None:
             tensors[f"{p}.q_norm.gamma"] = blk.q_norm.gamma.detach().float().cpu().contiguous()
         if blk.k_norm is not None:
@@ -2120,10 +2139,10 @@ def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) 
         if blk.v_res_logit is not None:
             tensors[f"{p}.v_res_logit"] = blk.v_res_logit.detach().float().cpu().contiguous()
         if blk.attn_gate is not None:
-            _put_linear(tensors, f"{p}.attn_gate", blk.attn_gate)
+            _put_linear(tensors, f"{p}.attn_gate", blk.attn_gate, bf16_weights=bf16_weights)
         if blk.cms_proj is not None and blk.cms_gate is not None:
-            _put_linear(tensors, f"{p}.cms_proj", blk.cms_proj)
-            _put_linear(tensors, f"{p}.cms_gate", blk.cms_gate)
+            _put_linear(tensors, f"{p}.cms_proj", blk.cms_proj, bf16_weights=bf16_weights)
+            _put_linear(tensors, f"{p}.cms_gate", blk.cms_gate, bf16_weights=bf16_weights)
         if blk.mhc1 is not None:
             tensors[f"{p}.mhc1.h_res"] = blk.mhc1.h_res_logits.detach().float().cpu().contiguous()
             tensors[f"{p}.mhc1.h_pre"] = blk.mhc1.h_pre_logits.detach().float().cpu().contiguous()
@@ -2136,18 +2155,18 @@ def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) 
         for nm in ("ffn_gate", "ffn_up", "ffn_down"):
             lin = getattr(blk, nm)
             if lin is not None:
-                _put_linear(tensors, f"{p}.{nm}", lin)
+                _put_linear(tensors, f"{p}.{nm}", lin, bf16_weights=bf16_weights)
         if blk.loop_cond is not None:
             for nm in ("gamma_head", "beta_head", "gate_head", "adapter_gate", "down_proj", "up_proj"):
-                _put_linear(tensors, f"{p}.loop_cond.{nm}", getattr(blk.loop_cond, nm))
+                _put_linear(tensors, f"{p}.loop_cond.{nm}", getattr(blk.loop_cond, nm), bf16_weights=bf16_weights)
         if blk.reslorb_down is not None and blk.reslorb_up is not None:
-            _put_linear(tensors, f"{p}.reslorb_down", blk.reslorb_down)
-            _put_linear(tensors, f"{p}.reslorb_up", blk.reslorb_up)
+            _put_linear(tensors, f"{p}.reslorb_down", blk.reslorb_down, bf16_weights=bf16_weights)
+            _put_linear(tensors, f"{p}.reslorb_up", blk.reslorb_up, bf16_weights=bf16_weights)
         if blk.reslorb_gamma_raw is not None:
             tensors[f"{p}.reslorb_gamma_raw"] = blk.reslorb_gamma_raw.detach().float().cpu().contiguous()
         if blk.reslorb_ffn_down is not None and blk.reslorb_ffn_up is not None:
-            _put_linear(tensors, f"{p}.reslorb_ffn_down", blk.reslorb_ffn_down)
-            _put_linear(tensors, f"{p}.reslorb_ffn_up", blk.reslorb_ffn_up)
+            _put_linear(tensors, f"{p}.reslorb_ffn_down", blk.reslorb_ffn_down, bf16_weights=bf16_weights)
+            _put_linear(tensors, f"{p}.reslorb_ffn_up", blk.reslorb_ffn_up, bf16_weights=bf16_weights)
         if blk.attn_sink is not None:
             tensors[f"{p}.attn_sink"] = blk.attn_sink.detach().float().cpu().contiguous()
         if blk.ssmax_raw is not None:
@@ -2203,21 +2222,23 @@ def save_consider_lm_safetensors(model: ConsiderForOmniLM, out_dir: str | Path) 
         _put_linear(tensors, "lm_head", model.lm_head)
     if model.mtp_proj is not None and model.mtp_norm is not None:
         tensors["mtp_norm.gamma"] = model.mtp_norm.gamma.detach().float().cpu().contiguous()
-        _put_linear(tensors, "mtp_proj", model.mtp_proj)
+        _put_linear(tensors, "mtp_proj", model.mtp_proj, bf16_weights=bf16_weights)
         if model.mtp_h_norm is not None and model.mtp_e_norm is not None and model.mtp_gate is not None and model.mtp_up is not None and model.mtp_down is not None:
             tensors["mtp_h_norm.gamma"] = model.mtp_h_norm.gamma.detach().float().cpu().contiguous()
             tensors["mtp_e_norm.gamma"] = model.mtp_e_norm.gamma.detach().float().cpu().contiguous()
-            _put_linear(tensors, "mtp_gate", model.mtp_gate)
-            _put_linear(tensors, "mtp_up", model.mtp_up)
-            _put_linear(tensors, "mtp_down", model.mtp_down)
-    _put_linear(tensors, "depth.in_proj", model.depth_head.in_proj)
-    for k in range(len(model.depth_head.stage_heads)):
-        tensors[f"depth.embed.{k}.weight"] = (
-            model.depth_head.stage_embeds[k].weight.detach().float().cpu().contiguous()
-        )
-        _put_linear(tensors, f"depth.ffn.{k}", model.depth_head.stage_ffns[k])
-        _put_linear(tensors, f"depth.head.{k}", model.depth_head.stage_heads[k])
-    _put_linear(tensors, "duplex_head", model.duplex_head)
+            _put_linear(tensors, "mtp_gate", model.mtp_gate, bf16_weights=bf16_weights)
+            _put_linear(tensors, "mtp_up", model.mtp_up, bf16_weights=bf16_weights)
+            _put_linear(tensors, "mtp_down", model.mtp_down, bf16_weights=bf16_weights)
+    if model.depth_head is not None:
+        _put_linear(tensors, "depth.in_proj", model.depth_head.in_proj, bf16_weights=bf16_weights)
+        for k in range(len(model.depth_head.stage_heads)):
+            tensors[f"depth.embed.{k}.weight"] = (
+                model.depth_head.stage_embeds[k].weight.detach().to(w_dt).cpu().contiguous()
+            )
+            _put_linear(tensors, f"depth.ffn.{k}", model.depth_head.stage_ffns[k], bf16_weights=bf16_weights)
+            _put_linear(tensors, f"depth.head.{k}", model.depth_head.stage_heads[k], bf16_weights=bf16_weights)
+    if model.duplex_head is not None:
+        _put_linear(tensors, "duplex_head", model.duplex_head)
 
     st_path = out / "model.safetensors"
     save_file(tensors, str(st_path))
@@ -2241,9 +2262,11 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
     with torch.no_grad():
         model.text_embed.weight.copy_(tensors["text_embed.weight"])
         for k, emb in enumerate(model.user_audio_embeds):
-            emb.weight.copy_(tensors[f"user_audio_embed.{k}.weight"])
+            if f"user_audio_embed.{k}.weight" in tensors:
+                emb.weight.copy_(tensors[f"user_audio_embed.{k}.weight"])
         for k, emb in enumerate(model.agent_audio_embeds):
-            emb.weight.copy_(tensors[f"agent_audio_embed.{k}.weight"])
+            if f"agent_audio_embed.{k}.weight" in tensors:
+                emb.weight.copy_(tensors[f"agent_audio_embed.{k}.weight"])
 
         for l, blk in enumerate(model.blocks):
             p = f"blocks.{l}"
@@ -2356,12 +2379,14 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
                 _get_linear(tensors, "mtp_gate", model.mtp_gate)
                 _get_linear(tensors, "mtp_up", model.mtp_up)
                 _get_linear(tensors, "mtp_down", model.mtp_down)
-        _get_linear(tensors, "depth.in_proj", model.depth_head.in_proj)
-        for k in range(len(model.depth_head.stage_heads)):
-            model.depth_head.stage_embeds[k].weight.copy_(tensors[f"depth.embed.{k}.weight"])
-            _get_linear(tensors, f"depth.ffn.{k}", model.depth_head.stage_ffns[k])
-            _get_linear(tensors, f"depth.head.{k}", model.depth_head.stage_heads[k])
-        _get_linear(tensors, "duplex_head", model.duplex_head)
+        if model.depth_head is not None and "depth.in_proj.weight" in tensors:
+            _get_linear(tensors, "depth.in_proj", model.depth_head.in_proj)
+            for k in range(len(model.depth_head.stage_heads)):
+                model.depth_head.stage_embeds[k].weight.copy_(tensors[f"depth.embed.{k}.weight"])
+                _get_linear(tensors, f"depth.ffn.{k}", model.depth_head.stage_ffns[k])
+                _get_linear(tensors, f"depth.head.{k}", model.depth_head.stage_heads[k])
+        if model.duplex_head is not None and "duplex_head.weight" in tensors:
+            _get_linear(tensors, "duplex_head", model.duplex_head)
     return model
 
 

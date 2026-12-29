@@ -108,22 +108,29 @@ def greedy_generate(
     device: torch.device,
     stop_char: str = "\n",
 ) -> str:
-    """Greedy autoregressive decode up to `max_new_tokens` or `stop_char`."""
+    """KV-cached O(L) greedy autoregressive decode up to `max_new_tokens` or `stop_char`."""
     ids = [tok.BOS] + tok.encode(prompt)
     use_bf16 = device.type == "cuda"
     gen_ids: list[int] = []
-    for _ in range(max_new_tokens):
-        inp = torch.tensor([ids], dtype=torch.long, device=device)
-        with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
-            out = model(input_ids=inp, compute_audio=False)
-            nxt = int(out["logits"][0, -1].argmax(dim=-1).item())
+    inp = torch.tensor([ids], dtype=torch.long, device=device)
+    with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        out = model(input_ids=inp, use_cache=True, compute_audio=False)
+    pkv = out["past_key_values"]
+    nxt = int(out["logits"][0, -1].argmax(dim=-1).item())
+    for step_i in range(max_new_tokens):
         if nxt == tok.EOS:
             break
         gen_ids.append(nxt)
-        ids.append(nxt)
         decoded = tok.decode(gen_ids)
         if stop_char and stop_char in decoded:
             return decoded.split(stop_char, 1)[0].strip()
+        if step_i + 1 >= max_new_tokens:
+            break
+        nxt_t = torch.tensor([[nxt]], dtype=torch.long, device=device)
+        with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            out = model(input_ids=nxt_t, past_key_values=pkv, use_cache=True, compute_audio=False)
+        pkv = out["past_key_values"]
+        nxt = int(out["logits"][0, -1].argmax(dim=-1).item())
     return tok.decode(gen_ids).strip()
 
 
