@@ -1697,7 +1697,7 @@ class ConsiderForOmniLM(_BaseModel):
                     if msar_present is not None:
                         msar_present[blk_idx] = new_hb
                     if self.training and blk_idx in msar_boundary_set:
-                        attnres_rms_log.append(float(x_streams.detach().float().pow(2).mean().sqrt().item()))
+                        attnres_rms_log.append(x_streams.detach().float().pow(2).mean().sqrt())
             if blk_idx in boundary_to_mixer and not is_reentry:
                 assert self.attn_res_mixers is not None
                 if is_windowed_vp_res:
@@ -1712,14 +1712,14 @@ class ConsiderForOmniLM(_BaseModel):
                     x_mixed_fp32 = self.attn_res_mixers[boundary_to_mixer[blk_idx]](block_states, vp_vars_nom)
                     x_streams = x_mixed_fp32.to(x_streams.dtype)
                     if self.training:
-                        attnres_rms_log.append(float(x_mixed_fp32.detach().pow(2).mean().sqrt().item()))
+                        attnres_rms_log.append(x_mixed_fp32.detach().pow(2).mean().sqrt())
                     block_start = x_mixed_fp32
                 elif is_delta_res:
                     block_states.append(x_streams - block_start)
                     mx_cur = self.attn_res_mixers[boundary_to_mixer[blk_idx]]
                     x_streams = mx_cur(block_states)
                     if self.training:
-                        attnres_rms_log.append(float(x_streams.detach().float().pow(2).mean().sqrt().item()))
+                        attnres_rms_log.append(x_streams.detach().float().pow(2).mean().sqrt())
                         if getattr(mx_cur, "clamped_norm", False):
                             attnres_clip_log.append(float(mx_cur.last_clip_frac))
                     block_start = x_streams
@@ -1853,7 +1853,7 @@ class ConsiderForOmniLM(_BaseModel):
             if msar_present is not None:
                 msar_present[-1] = new_hb_f
             if self.training:
-                attnres_rms_log.append(float(x_streams.detach().float().pow(2).mean().sqrt().item()))
+                attnres_rms_log.append(x_streams.detach().float().pow(2).mean().sqrt())
                 self.last_attnres_rms = attnres_rms_log
         if is_windowed_vp_res:
             assert self.attn_res_mixers is not None
@@ -1867,7 +1867,7 @@ class ConsiderForOmniLM(_BaseModel):
             x_mixed_fp32 = self.attn_res_mixers[-1](block_states, vp_vars_nom)
             x_streams = x_mixed_fp32.to(x_streams.dtype)
             if self.training:
-                attnres_rms_log.append(float(x_mixed_fp32.detach().pow(2).mean().sqrt().item()))
+                attnres_rms_log.append(x_mixed_fp32.detach().pow(2).mean().sqrt())
                 self.last_attnres_rms = attnres_rms_log
         if is_delta_res:
             assert self.attn_res_mixers is not None
@@ -1875,7 +1875,7 @@ class ConsiderForOmniLM(_BaseModel):
             mx_fin = self.attn_res_mixers[-1]
             x_streams = mx_fin(block_states)
             if self.training:
-                attnres_rms_log.append(float(x_streams.detach().float().pow(2).mean().sqrt().item()))
+                attnres_rms_log.append(x_streams.detach().float().pow(2).mean().sqrt())
                 if getattr(mx_fin, "clamped_norm", False):
                     attnres_clip_log.append(float(mx_fin.last_clip_frac))
         elif is_legacy_res:

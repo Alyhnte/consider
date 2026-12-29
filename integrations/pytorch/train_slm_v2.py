@@ -17,10 +17,13 @@ Implements the full 2025-2026 small-model data-efficiency stack:
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import math
 import os
+import queue
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -58,11 +61,62 @@ _POLAR_EXPRESS_BF16 = tuple(
     (a / 1.01, b / (1.01**3), c / (1.01**5)) for (a, b, c) in _POLAR_EXPRESS_RAW[:-1]
 ) + (_POLAR_EXPRESS_RAW[-1],)
 
+# Polar Switch PS2-55 (2-circuit FP16 addmm orthogonalizer from Superintelligence-1)
+_POLAR_SWITCH_PS2_55 = (
+    (
+        (1, 0, 0, 1.0, -1.039372688617118, 0.0011376825939118764),
+        (0, 1, 1, 164.07644513428048, 49.58061223879703, 0.000500089059050944),
+        (1, 0, 0, 1.0, 4.238519015111072, 2.9096036081096996),
+        (0, 1, 0, 1.0, -0.7099643179341211, -3.188845137257469),
+        (1, 0, 1, 1.0, 0.10116427259090495, 0.36987195573416237),
+    ),
+    (
+        (1, 0, 0, 3.6023274985419302, -6.053717133712312, 0.03621204508077079),
+        (0, 1, 1, 1.0, 2.8221769622596162, 1.4534435713646865),
+        (1, 0, 1, 1.0, 0.5287633553256361, -0.15855532053714858),
+        (0, 1, 0, 1.0, -0.3880284725332113, -0.745819141374713),
+        (1, 0, 1, 1.0, 2.072314176413394, 3.287628403409071),
+    ),
+)
 
-def zeropower_via_newtonschulz5(g: torch.Tensor, steps: int = 5, polar_express: bool = False) -> torch.Tensor:
-    """Computes approximate orthogonal polar factor `U V^T` of 2D matrix `g` in BF16.
-    When `polar_express=True`, uses the 5-step minimax Polar Express polynomial (0 extra FLOPs).
+_ADAMW_HAS_FUSED = "fused" in inspect.signature(torch.optim.AdamW).parameters
+
+
+def zeropower_via_polar_switch(g: torch.Tensor) -> torch.Tensor:
+    """Computes approximate orthogonal polar factor `U V^T` via 2-circuit FP16 Polar Switch (PS2-55).
+    Zero-safe (`norm + 1e-7` returns exact 0 for zero matrices without GPU->CPU sync).
     """
+    assert g.ndim == 2
+    xf = g.float()
+    x = (xf / (xf.norm() + 1e-7)).to(torch.float16 if g.is_cuda else torch.float32)
+    transposed = x.size(0) > x.size(1)
+    if transposed:
+        x = x.transpose(0, 1)
+    work: list[torch.Tensor | None] = [None, None]
+    for circuit in _POLAR_SWITCH_PS2_55:
+        work[0] = x @ x.transpose(0, 1)
+        for dst, src, add, alpha, beta, diag in circuit:
+            b_mat = torch.addmm(work[add], work[src], work[src], beta=beta, alpha=alpha)
+            if diag != 0.0:
+                b_mat.diagonal().add_(diag)
+            work[dst] = b_mat
+        x = work[circuit[-1][0]] @ x
+    if transposed:
+        x = x.transpose(0, 1)
+    return x
+
+
+def zeropower_via_newtonschulz5(
+    g: torch.Tensor,
+    steps: int = 5,
+    polar_express: bool = False,
+    polar_switch: bool = False,
+) -> torch.Tensor:
+    """Computes approximate orthogonal polar factor `U V^T` of 2D matrix `g`.
+    Supports standard NS-5, Polar Express (BF16), and Polar Switch PS2-55 (FP16 addmm).
+    """
+    if polar_switch:
+        return zeropower_via_polar_switch(g)
     assert g.ndim == 2
     x = g.to(torch.bfloat16)
     transposed = x.size(0) > x.size(1)
@@ -99,6 +153,7 @@ class Muon(torch.optim.Optimizer):
         nesterov: bool = True,
         cautious_wd: bool = False,
         polar_express: bool = False,
+        polar_switch: bool = False,
         normuon: bool = False,
         beta2: float = 0.95,
         muon_gs: bool = False,
@@ -112,6 +167,7 @@ class Muon(torch.optim.Optimizer):
             nesterov=nesterov,
             cautious_wd=cautious_wd,
             polar_express=polar_express,
+            polar_switch=polar_switch,
             normuon=normuon,
             beta2=beta2,
             muon_gs=muon_gs,
@@ -130,6 +186,7 @@ class Muon(torch.optim.Optimizer):
             nesterov = group["nesterov"]
             cautious = group["cautious_wd"]
             polar = group["polar_express"]
+            p_switch = group.get("polar_switch", False)
             use_normuon = group["normuon"]
             beta2 = group["beta2"]
             use_gs = group["muon_gs"]
@@ -145,9 +202,10 @@ class Muon(torch.optim.Optimizer):
                 buf = state["momentum_buffer"]
                 buf.lerp_(g, 1.0 - beta)
                 upd = g.lerp(buf, beta) if nesterov else buf
-                if upd.float().norm() < 1e-12:
-                    continue
-                orth = zeropower_via_newtonschulz5(upd, steps=ns_steps, polar_express=polar)
+                # Zero-sync orthogonalization (norm + 1e-7 cleanly maps zero matrices -> 0 without host sync!)
+                orth = zeropower_via_newtonschulz5(
+                    upd, steps=ns_steps, polar_express=polar, polar_switch=p_switch
+                )
                 if use_normuon:
                     # NorMuon (ICLR 2026 Spotlight): average over INPUT dim (dim=-1 on PyTorch [d_out, d_in])
                     # for per-output-neuron 2nd-moment normalization + NaN-safe Frobenius norm preservation:
@@ -164,13 +222,12 @@ class Muon(torch.optim.Optimizer):
                 else:
                     orth = orth.to(p.dtype)
                 if use_gs:
-                    # MuonGS (arXiv:2610.37647): Gram-Schmidt radial projection removes O(t) weight-norm growth
+                    # MuonGS (arXiv:2610.37647): branchless Gram-Schmidt radial projection (zero host sync)
                     u_f = orth.float()
                     w_f = p.float()
                     w_norm_sq = w_f.pow(2).sum()
-                    if w_norm_sq > 1e-12:
-                        proj = (u_f * w_f).sum() / (w_norm_sq + 1e-8)
-                        orth = (u_f - proj * w_f).to(p.dtype)
+                    proj = (u_f * w_f).sum() / (w_norm_sq + 1e-8)
+                    orth = (u_f - proj * w_f).to(p.dtype)
                 if use_spectral_mup:
                     # Exact Spectral muP rectangular scaling: dW = -lr * sqrt(d_out / d_in) * O_norm
                     # Induces exact RMS(dW x) == lr across all shapes (W_Q,K,V,O, W_g,u,d, ResLorB)!
@@ -400,6 +457,7 @@ def build_optimizers(
     muon_gs: bool = False,
     route_zero_init_adamw: bool = False,
     muon_lr_override: float = 0.0,
+    polar_switch: bool = False,
 ) -> list[tuple[torch.optim.Optimizer, float]]:
     """Returns `[(optimizer, base_lr), ...]` supporting pure AdamW or Muon+AdamW hybrid.
 
@@ -487,9 +545,10 @@ def build_optimizers(
 
     use_normuon = opt_kind in ("normuon", "spectral_normuon")
     use_spectral_mup = opt_kind == "spectral_normuon"
+    ortho_tag = "polar_switch" if polar_switch else ("polar_express" if use_normuon else "ns5")
     muon_lr = float(muon_lr_override) if muon_lr_override > 0.0 else (lr * muon_lr_mult)
     print(
-        f"[train_slm_v2] Param routing ({opt_kind}+adamw, cwd={cautious_wd}, gs={muon_gs}, spectral_mup={use_spectral_mup}, muon_lr={muon_lr:.4g}, muon_wd={muon_wd}): "
+        f"[train_slm_v2] Param routing ({opt_kind}+adamw, ortho={ortho_tag}, cwd={cautious_wd}, gs={muon_gs}, spectral_mup={use_spectral_mup}, muon_lr={muon_lr:.4g}, muon_wd={muon_wd}): "
         f"muon_2d={len(muon_params)}, adam_decay={len(adam_decay)}, adam_q_wd001={len(adam_q_decay)}, adam_nodecay={len(adam_nodecay)}",
         flush=True,
     )
@@ -500,22 +559,41 @@ def build_optimizers(
         weight_decay=muon_wd,
         ns_steps=5,
         cautious_wd=cautious_wd,
-        polar_express=use_normuon,
+        polar_express=(use_normuon and not polar_switch),
+        polar_switch=polar_switch,
         normuon=use_normuon,
         muon_gs=muon_gs,
         spectral_mup=use_spectral_mup,
     )
-    adam_cls = CautiousAdamW if cautious_wd else torch.optim.AdamW
-    adam_kw: dict[str, Any] = dict(lr=lr, betas=(0.9, 0.95), eps=1e-8)
+    all_nodecay_cuda = len(adam_nodecay) > 0 and all(p.is_cuda for p in adam_nodecay)
     if cautious_wd:
-        adam_kw["cautious_wd"] = True
+        # Exact CautiousAdamW on decay groups (36 params) + single fused AdamW kernel on 180 wd=0.0 nodecay params!
+        decay_groups: list[dict[str, Any]] = []
+        if adam_decay:
+            decay_groups.append({"params": adam_decay, "weight_decay": weight_decay})
+        if adam_q_decay:
+            decay_groups.append({"params": adam_q_decay, "weight_decay": 0.01})
+        out_opts: list[tuple[torch.optim.Optimizer, float]] = [(muon_opt, muon_lr)]
+        if decay_groups:
+            out_opts.append(
+                (CautiousAdamW(decay_groups, lr=lr, betas=(0.9, 0.95), eps=1e-8, cautious_wd=True), lr)
+            )
+        if adam_nodecay:
+            fused_kw = {"fused": True} if (_ADAMW_HAS_FUSED and all_nodecay_cuda) else {}
+            out_opts.append(
+                (torch.optim.AdamW([{"params": adam_nodecay, "weight_decay": 0.0}], lr=lr, betas=(0.9, 0.95), eps=1e-8, **fused_kw), lr)
+            )
+        return out_opts
+
     adam_groups: list[dict[str, Any]] = [
         {"params": adam_decay, "weight_decay": weight_decay},
         {"params": adam_nodecay, "weight_decay": 0.0},
     ]
     if adam_q_decay:
         adam_groups.append({"params": adam_q_decay, "weight_decay": 0.01})
-    adam_opt = adam_cls(adam_groups, **adam_kw)
+    all_adam_cuda = all(p.is_cuda for g in adam_groups for p in g["params"])
+    fused_kw = {"fused": True} if (_ADAMW_HAS_FUSED and all_adam_cuda) else {}
+    adam_opt = torch.optim.AdamW(adam_groups, lr=lr, betas=(0.9, 0.95), eps=1e-8, **fused_kw)
     return [(muon_opt, muon_lr), (adam_opt, lr)]
 
 
@@ -730,6 +808,8 @@ def main() -> None:
     parser.add_argument("--mtp-kl-weight", type=float, default=0.0, help="MTP soft-KL weight kappa in (1-kappa)*CE + kappa*KL(sg(p1_{t+1})||p2_t)")
     parser.add_argument("--soft-mtp", action="store_true", help="MIT Soft-MTP (arXiv:2610.38331) zero-VRAM straight-through KL gradient recovery")
     parser.add_argument("--muon-gs", action="store_true", help="MuonGS (arXiv:2610.37647) Gram-Schmidt radial projection in Muon/NorMuon")
+    parser.add_argument("--polar-switch", action="store_true", help="Use 2-circuit FP16 Polar Switch (PS2-55) orthogonalizer in Muon/NorMuon")
+    parser.add_argument("--prefetch-batches", type=int, default=4, help="Background pinned-memory prefetch queue depth for token-cache streaming (0=sync)")
     parser.add_argument("--route-zero-init-adamw", action="store_true", help="Route zero-init 2D weights (reslorb_up) to AdamW instead of Polar Express")
     parser.add_argument("--z-loss", type=float, default=0.0, help="OLMo Z-loss weight (e.g. 0, 1e-5, 1e-4)")
     parser.add_argument("--cautious-wd", action="store_true", help="Enable Cautious Weight Decay in both Muon/NorMuon and AdamW")
@@ -851,6 +931,7 @@ def main() -> None:
         muon_gs=args.muon_gs,
         route_zero_init_adamw=args.route_zero_init_adamw,
         muon_lr_override=args.muon_lr,
+        polar_switch=args.polar_switch,
     )
     ema_state: dict[str, torch.Tensor] | None = None
     ema_start_step = max(args.warmup_steps, int(args.steps * (1.0 - args.decay_frac)))
@@ -903,6 +984,31 @@ def main() -> None:
     last_val_loss = float("nan")
     last_val_ppl = float("nan")
 
+    # Background pinned-memory prefetcher for token-cache pretraining (bit-identical chunk order!)
+    prefetch_q: queue.Queue[torch.Tensor | None] | None = None
+    prefetch_stop = threading.Event()
+    if tokens is not None and chunk_perm is not None and args.prefetch_batches > 0:
+        prefetch_q = queue.Queue(maxsize=max(1, args.prefetch_batches * args.grad_accum))
+
+        def _prefetch_worker() -> None:
+            n_ch = len(chunk_perm)
+            total_micros = args.steps * args.grad_accum
+            for m_idx in range(start_step * args.grad_accum, total_micros):
+                if prefetch_stop.is_set():
+                    break
+                seq_rows = np.empty((args.batch_size, args.seq_len + 2), dtype=np.int64)
+                for bi in range(args.batch_size):
+                    c_id = int(chunk_perm[(m_idx * args.batch_size + bi) % n_ch])
+                    off = c_id * args.seq_len
+                    seq_rows[bi] = tokens[off : off + args.seq_len + 2]
+                t_cpu = torch.from_numpy(seq_rows)
+                if use_bf16:
+                    t_cpu = t_cpu.pin_memory()
+                prefetch_q.put(t_cpu)
+            prefetch_q.put(None)
+
+        threading.Thread(target=_prefetch_worker, daemon=True, name="tokbin-prefetch").start()
+
     for step in range(start_step, args.steps):
         mult = lr_multiplier(step, args.steps, args.warmup_steps, args.schedule, decay_frac=args.decay_frac)
         for opt, base_lr in opts:
@@ -910,8 +1016,8 @@ def main() -> None:
                 pg["lr"] = base_lr * mult
             opt.zero_grad(set_to_none=True)
 
-        step_ce = 0.0
-        step_mtp = 0.0
+        step_ce_t = torch.zeros((), device=device, dtype=torch.float32)
+        step_mtp_t = torch.zeros((), device=device, dtype=torch.float32)
 
         for micro in range(args.grad_accum):
             micro_idx = step * args.grad_accum + micro
@@ -924,14 +1030,19 @@ def main() -> None:
                 mtp_next = None
                 mtp_tgt = None
             else:
-                assert tokens is not None and chunk_perm is not None
-                n_ch = len(chunk_perm)
-                seq_rows = np.empty((args.batch_size, args.seq_len + 2), dtype=np.int64)
-                for bi in range(args.batch_size):
-                    c_id = int(chunk_perm[(micro_idx * args.batch_size + bi) % n_ch])
-                    off = c_id * args.seq_len
-                    seq_rows[bi] = tokens[off : off + args.seq_len + 2]
-                seq_t = torch.from_numpy(seq_rows).to(device, non_blocking=True)
+                if prefetch_q is not None:
+                    seq_cpu = prefetch_q.get()
+                    assert seq_cpu is not None
+                    seq_t = seq_cpu.to(device, non_blocking=True)
+                else:
+                    assert tokens is not None and chunk_perm is not None
+                    n_ch = len(chunk_perm)
+                    seq_rows = np.empty((args.batch_size, args.seq_len + 2), dtype=np.int64)
+                    for bi in range(args.batch_size):
+                        c_id = int(chunk_perm[(micro_idx * args.batch_size + bi) % n_ch])
+                        off = c_id * args.seq_len
+                        seq_rows[bi] = tokens[off : off + args.seq_len + 2]
+                    seq_t = torch.from_numpy(seq_rows).to(device, non_blocking=True)
                 in_t = seq_t[:, : args.seq_len]
                 tgt_t = seq_t[:, 1 : args.seq_len + 1]
                 mtp_next = tgt_t if cfg.use_mtp and args.mtp_weight > 0 else None
@@ -989,7 +1100,7 @@ def main() -> None:
                                 out["hidden_states"], p1_h, (tgt_t != -100), lm_w, cap, chunk_size=args.ce_chunk_size
                             )
                             loss = loss + args.depth_distill_weight * dd_kl
-                    mtp_val = 0.0
+                    mtp_t = torch.zeros((), device=device, dtype=torch.float32)
                     mtp_h = out.get("mtp_hidden_states")
                     if mtp_h is not None and mtp_tgt is not None and full_doc_ids is not None:
                         t_len = in_t.shape[1]
@@ -999,7 +1110,7 @@ def main() -> None:
                         else:
                             mtp_valid.zero_()
                         mtp_labels = mtp_tgt.masked_fill(~mtp_valid, -100)
-                        if args.soft_mtp and t_len >= 3 and mtp_valid[:, :-1].any():
+                        if args.soft_mtp and t_len >= 3:
                             mtp_loss = chunked_soft_mtp_loss(
                                 out["hidden_states"][:, 1:, :],
                                 mtp_h[:, :-1, :],
@@ -1012,7 +1123,7 @@ def main() -> None:
                         else:
                             mtp_ce, _ = chunked_ce_zloss(mtp_h, mtp_labels, lm_w, cap, z_loss=0.0, chunk_size=args.ce_chunk_size)
                             kappa = float(args.mtp_kl_weight)
-                            if kappa > 0.0 and t_len >= 3 and mtp_valid[:, :-1].any():
+                            if kappa > 0.0 and t_len >= 3:
                                 mtp_kl = chunked_kl_distill(
                                     out["hidden_states"][:, 1:, :],
                                     mtp_h[:, :-1, :],
@@ -1025,7 +1136,7 @@ def main() -> None:
                             else:
                                 mtp_loss = mtp_ce
                         loss = loss + args.mtp_weight * mtp_loss
-                        mtp_val = float(mtp_loss.detach().item())
+                        mtp_t = mtp_loss.detach().float()
                 else:
                     ce_loss = F.cross_entropy(
                         out["logits"].reshape(-1, cfg.vocab_size),
@@ -1042,17 +1153,17 @@ def main() -> None:
                             )
                             loss = loss + args.loop_aux_weight * p1_ce
                         if args.depth_distill_weight > 0.0:
-                            vm_dd = tgt_t != -100
-                            if vm_dd.any():
-                                p2_t = F.softmax(out["logits"][vm_dd].detach().float(), dim=-1)
-                                log_p1 = F.log_softmax(out["pass1_logits"][vm_dd].float(), dim=-1)
-                                loss = loss + args.depth_distill_weight * F.kl_div(log_p1, p2_t, reduction="batchmean")
+                            vm_dd = (tgt_t != -100).float()
+                            p2_t = F.softmax(out["logits"].detach().float(), dim=-1)
+                            log_p1 = F.log_softmax(out["pass1_logits"].float(), dim=-1)
+                            kl_dd = F.kl_div(log_p1, p2_t, reduction="none").sum(dim=-1)
+                            loss = loss + args.depth_distill_weight * ((kl_dd * vm_dd).sum() / vm_dd.sum().clamp_min(1.0))
                     if args.z_loss > 0.0:
                         lse = torch.logsumexp(out["logits"], dim=-1).float()
-                        valid_m = (tgt_t != -100)
-                        z_pen = (lse[valid_m].pow(2).mean()) if valid_m.any() else lse.pow(2).mean()
+                        valid_m = (tgt_t != -100).float()
+                        z_pen = (lse.pow(2) * valid_m).sum() / valid_m.sum().clamp_min(1.0)
                         loss = loss + args.z_loss * z_pen
-                    mtp_val = 0.0
+                    mtp_t = torch.zeros((), device=device, dtype=torch.float32)
                     if out["mtp_logits"] is not None and mtp_tgt is not None and full_doc_ids is not None:
                         t_len = in_t.shape[1]
                         mtp_valid = (full_doc_ids[:, :t_len] == full_doc_ids[:, 2 : t_len + 2]) & (in_t != tok.EOS) & (tgt_t != tok.EOS)
@@ -1070,22 +1181,20 @@ def main() -> None:
                         if kappa > 0.0 and t_len >= 3:
                             z1_next = out["logits"][:, 1:, :].detach().float()
                             z2_cur = out["mtp_logits"][:, :-1, :].float()
-                            v_kl = mtp_valid[:, :-1]
-                            if v_kl.any():
-                                log_p2 = F.log_softmax(z2_cur[v_kl], dim=-1)
-                                p1 = F.softmax(z1_next[v_kl], dim=-1)
-                                mtp_kl = F.kl_div(log_p2, p1, reduction="batchmean")
-                                mtp_loss = (1.0 - kappa) * mtp_ce + kappa * mtp_kl
-                            else:
-                                mtp_loss = mtp_ce
+                            v_f = mtp_valid[:, :-1].float()
+                            log_p2 = F.log_softmax(z2_cur, dim=-1)
+                            p1 = F.softmax(z1_next, dim=-1)
+                            kl_tok = F.kl_div(log_p2, p1, reduction="none").sum(dim=-1)
+                            mtp_kl = (kl_tok * v_f).sum() / v_f.sum().clamp_min(1.0)
+                            mtp_loss = (1.0 - kappa) * mtp_ce + kappa * mtp_kl
                         else:
                             mtp_loss = mtp_ce
                         loss = loss + args.mtp_weight * mtp_loss
-                        mtp_val = float(mtp_loss.detach().item())
+                        mtp_t = mtp_loss.detach().float()
 
             (loss / args.grad_accum).backward()
-            step_ce += float(ce_loss.detach().item()) / args.grad_accum
-            step_mtp += mtp_val / args.grad_accum
+            step_ce_t.add_(ce_loss.detach().float(), alpha=1.0 / args.grad_accum)
+            step_mtp_t.add_(mtp_t, alpha=1.0 / args.grad_accum)
 
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         for opt, _ in opts:
@@ -1103,6 +1212,8 @@ def main() -> None:
 
         done = step - start_step + 1
         if done == 1 or (step + 1) % args.log_every == 0 or (step + 1) == args.steps:
+            step_ce = float(step_ce_t.item())
+            step_mtp = float(step_mtp_t.item())
             elapsed = max(1e-4, time.perf_counter() - t0)
             tok_s = (done * toks_per_step) / elapsed
             vram_gb = (torch.cuda.memory_allocated() / 1e9) if use_bf16 else 0.0
@@ -1111,7 +1222,7 @@ def main() -> None:
             cur_lr = args.lr * mult
             mtp_str = f" mtp={step_mtp:.4f}" if cfg.use_mtp and args.sft_jsonl is None else ""
             ar_rms = getattr(model, "last_attnres_rms", None)
-            rms_str = f" ar_rms_max={max(ar_rms):.2f}" if ar_rms else ""
+            rms_str = f" ar_rms_max={max(float(x) for x in ar_rms):.2f}" if ar_rms else ""
             ar_clip = getattr(model, "last_attnres_clip", None)
             clip_str = f" ar_clip={100.0*sum(ar_clip)/len(ar_clip):.2f}%" if ar_clip else ""
             print(
