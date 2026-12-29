@@ -1,120 +1,181 @@
 # consider
 
-**A living, full-duplex, online-learning hybrid cognitive memory core in Rust with compile-time safety guarantees.**
+`consider` is an open-source small language model architecture, Rust multimodal runtime, and single-GPU training pipeline built from scratch.
 
-Instead of the traditional "wait for message -> generate reply" loop, `consider` models the division of labor found in human cognition inside a deterministic 80 ms Rust core:
-
-- **Four-Channel Hybrid Memory:** $O(1)$ static base recall (`r_0` in-RAM or `memmap2` DRAM-offload with predictive prefetching), uncertainty-aware episodic slots (`r_1`), multi-timescale Huber-resilient intuition matrices (`r_2`), and a sparse saturating Hebbian association graph (`r_3`).
-- **Effortless Recall vs. Deliberate Thought & Consolidation:** Familiar knowledge resolves in a single step without invoking reasoning; novel problems enter an iterative, cancellable Sinkhorn-Knopp mHC rule loop ($\Phi_\theta$) and promote to fast recall only through repetition. When memory is full, outgoing slots are blended with their associative neighbors and melted into slow intuition rather than discarded.
-- **Non-Blocking 80 ms Full-Duplex Runtime & Orthogonal Circuit Breaker:** Lock-free `rtrb` media ring buffers feed live perception without ever stalling on background deliberation, overriding politeness in real danger via activation-level orthogonal suppression (`EmergencyInterrupt`) and preemptive `CancellationToken` abort.
-- **Compile-Time Constitution, Tamper-Evident Persistence & Cryptographic Consent:** Online learning can never obtain `&mut` access to `Arc<ConstitutionalCore>`. Learned memory checkpoints and memory-mapped engrams are `BLAKE3`-verified, and financial, irreversible, or high-risk actions require a single-use `BLAKE3(payload || nonce)` approval.
+The goal of the project is straightforward: keep the entire stack (tokenizer, audio and vision front-ends, safety interlock, PyTorch training and post-training scripts, and GGUF/ONNX export) in one inspectable repository that can be trained, audited, and run locally on consumer hardware. Everything here is developed and tested on a single AMD Radeon RX 7900 XTX (24 GB).
 
 ---
 
-## Vision Film (Code-Generated)
+## Why This Exists
+
+Most small-model experiments rely on external wrappers for tokenization, inference, voice I/O, or action gating, which makes it hard to study how those pieces interact under real latency constraints. `consider` puts them side by side across two interoperable layers:
+
+1. **Rust Runtime & Multimodal Core (`crates/`):** A 14-crate workspace implementing a non-blocking 80 ms full-duplex loop (`rtrb` lock-free audio/vision rings), an immutable `ConstitutionalCore` enforced by Rust's borrow checker, single-use `BLAKE3(payload || nonce)` approval tokens for high-risk actions, a 32K byte-level `MorphBPE` tokenizer (`morphbpe-v2` with single-digit splitting for arithmetic), an 80 ms RFSQ audio codec, a dual-stream foveated vision encoder, a pure-Rust ONNX Opset 18 exporter, and a CLI/browser telemetry inspector.
+2. **PyTorch Training & Post-Training Stack (`integrations/pytorch/`):** A 1:1 weight-compatible (`SafeTensors` + `BLAKE3`) implementation of the `consider` transformer (`v10-final` / `v10-si1` presets) supporting pretraining with NorMuon + Polar Express + WSD cooldown, document-boundary `FlexAttention`, SwiGLU Multi-Token Prediction (`t+2`), assistant-masked multi-turn SFT with pretrain replay, KL-anchored DPO, programmatic 5-domain RLVR (Dr. GRPO + DAPO), BF16 GGUF export for `llama.cpp`, and an EleutherAI `lm-eval-harness` bridge.
+
+---
+
+## Architecture Notes (`v10-final`)
+
+The current default text backbone (`v10-final-text`, 143.1M parameters; 163.3M with optional omni audio heads enabled) came out of 44+ single-variable ablations on the same fixed data split:
+
+- **Attention layout:** 3:1 hybrid of Sliding-Window Attention (`W=256`, RoPE `theta=10,000`) and Global NoPE layers with log-temperature scaling (`SSMax`), QK-Norm, Gated Attention, per-head learnable Attention Sinks (exact Flash/Flex LSE formulation), and Value Residuals (`V0`).
+- **Residual stability:** Peri-LN RMS bounding, Split-ResLorB, and Delta-AttnRes across depth.
+- **Tokenizer (`morphbpe-v2`):** 32K byte-level BPE with morphological merge preferences (TR/EN primary, lossless UTF-8 fallback) and single-digit number splitting (`0-9` never merged into multi-digit chunks), verified to match a native C++ `llama.cpp` pre-tokenizer 11/11 bit-for-bit.
+- **Auxiliary head:** Zero-KV SwiGLU Multi-Token Prediction (`t+2`) head used both as a training regularizer and for lossless self-speculative decoding.
+
+---
+
+## Data Provenance & Clean-Room Training
+
+All `consider` models are trained from scratch using publicly available datasets and local programmatic verifiers. **No proprietary model APIs are scraped, queried as teachers, or distilled to produce training data.**
+
+- **Stage 1 (Pretraining, `prepare_dataset_v2.py`):** 100% organic public web, science, math, and code corpora: FineWeb-Edu, DCLM-Edu, FineWeb-HQ, olmOCR Science PDFs, FineMath-4plus, InfiWebMath-4plus, UltraData-Math, UltraData-Code, and FineWiki.
+- **Stage 2 (Mid-training / WSD Annealing):** Organic replay mixed with STEM PDFs (peS2o), verified math/code corpora, and formal deductive logic priors (Boardgame-QA, ProofWriter).
+- **Stage 3 (Multi-turn SFT):** Openly published Hugging Face instruction, tool-use, CLI, and grounded-QA datasets screened through a 3-layer decontamination filter (normalized exact hash, 13-gram overlap, and question-stem overlap) against held-out benchmarks (GSM8K, HumanEval, ARC-Challenge, MMLU-Pro, BBH).
+- **Stage 4 (RLVR, `train_rlvr_v10.py`):** Purely programmatic local rewards: exact numerical/rational checking for math, sandboxed Python subprocess `assert` tests for code, formal truth labels for logic, and strict JSON schema/abstention rules for tool calls and CLI commands. No external LLM-as-a-judge is used.
+- **Self-consistency losses:** Any KL term inside `train_slm_v2.py` (`MTP-KL` or optional loop depth KL) operates strictly between the model's own `t+1` logits and its own `t+2` MTP head or pass-1/pass-2 hidden states, never an external teacher model.
+
+---
+
+## Current Measurements & Honest Limitations
+
+Everything below was measured locally on a single consumer desktop (AMD Radeon RX 7900 XTX 24 GB, WSL2 ROCm 10.3 for training, native Windows Vulkan BF16 for inference):
+
+| Component | Measured Result | Notes |
+| :--- | :--- | :--- |
+| Pretraining throughput (`v10-final-text`, 143M) | `20,311 tok/s` (`19.5 GB` VRAM) | BF16, `seq_len=512`, `bs=12`, shape-batched Polar Express NorMuon |
+| Compact BF16 SafeTensors checkpoint | `274 MB` (143M) / `155 MB` (81M) | 2D weights BF16, norms/scalars FP32 (`--save-bf16`) |
+| Vulkan BF16 inference (patched `llama.cpp`) | `524 tok/s` (1-slot), `928 tok/s` (4-slot) | Zero quantization, `v10-final` GGUF |
+| Native SwiGLU `draft-mtp` (`n=1`) | `95.8%–97.9%` acceptance | 3/3 bit-exact lossless parity vs greedy baseline |
+| Rust <-> PyTorch <-> ONNX Runtime parity | `4.47e-8` (codec), `1.19e-7` (vision), `4.77e-7` (LM) | 66/66 Rust workspace + WGPU tests passing |
+| 80 ms full-duplex loop under CPU HD vision | `10.84 ms` max tick (`13.5%` of 80 ms budget) | `AsyncVisionWorker` + lock-free `rtrb` rings |
+
+**Honest limitations right now:**
+- The current end-to-end local checkpoint (`485M` pretrain + anneal tokens on `163M` parameters, `~3 tokens/param`) is heavily undertrained by scaling-law standards (`~20–40 tokens/param` is where small models become strong at multi-step arithmetic and code generation). Held-out bits-per-byte drops consistently across stages (`Blind_Unseen200_STEM`: `1.10 -> 0.98`, `HumanEval BPB`: `0.69 -> 0.57`, `GroundedQA`: `1.26 -> 0.93`), and tool-call / abstention mechanics work reliably, while free-form multi-step GSM8K and HumanEval pass@1 remain low (`~1–5%`) until the model sees 2B–4B tokens.
+- Training a 2B–4B token run on the `v10-si1-text` (`81M` deep-and-thin) and `v10-final-text` (`143M`) presets is the main upcoming milestone.
+
+---
+
+## Visual Preview
 
 ![consider showcase preview](assets/consider-preview.gif)
 
-- **Watch Full Film (720p + original synthesized score):** [assets/consider-showcase.mp4](assets/consider-showcase.mp4)
-- **Procedural Cinema Generator:** [scripts/generate_showcase_video.py](scripts/generate_showcase_video.py)
+- Full 720p video with procedurally synthesized audio: [assets/consider-showcase.mp4](assets/consider-showcase.mp4)
+- Generator script: [scripts/generate_showcase_video.py](scripts/generate_showcase_video.py)
 
 ---
 
 ## Quickstart
 
+### 1. Rust Workspace (Core Runtime, Safety Interlock, Codec, Vision, Inspector)
+
 ```bash
-# Run full CPU workspace tests & strict lints
+# Run full CPU workspace tests and clippy
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run the live 80 ms full-duplex telemetry inspector (CLI demo, browser dashboard, or live mic!)
+# Run the 80 ms telemetry inspector (terminal demo, web dashboard, or live mic)
 cargo run -p cognitive-inspector -- --demo
 cargo run -p cognitive-inspector -- --web --port 7878
 cargo run -p cognitive-inspector -- --list-devices
-cargo run -p cognitive-inspector -- --live-mic --ticks 50
 
-# Run portable WGPU/WGSL GPU compute, Sinkhorn-Knopp & VRAM autodiff training tests (Vulkan / DX12 / Metal)
+# Run WGPU/WGSL GPU compute tests (Vulkan / DX12 / Metal)
 cargo test --release -p cognitive-compute --features gpu -- --nocapture
 
-# Run native Burn/CubeCL GPU training tests for the 80 ms RFSQ Audio Codec & Multilingual CognitiveLM
-cargo test --release -p cognitive-codec -p cognitive-lm --features gpu -- --nocapture
-
-# Run the native Rust end-to-end training + SafeTensors + ONNX Opset 18 export CLI
+# Build a small demo bundle (SafeTensors + ONNX Opset 18) and run simulated 3-modality loop
 cargo run --release -p cognitive-train -- demo-pipeline --out-dir ./out_demo --steps 20
-
-# Run the live 80 ms stateful KV-cache + INT8 voice & 3-modality (See+Hear+Speak) loops!
 cargo run --release -p cognitive-inspector -- --sim-omni --model-dir ./out_demo --int8 --ticks 12
-cargo run --release -p cognitive-inspector -- --live-omni --model-dir ./out_demo --memory-dir ./mem_state --screen --int8 --ticks 50
-cargo run --release -p cognitive-inspector -- --bench-vision
-cargo run --release -p cognitive-inspector -- --bench-video assets/consider-showcase.mp4 --fps 4 --max-frames 100 --preset hd --int8
-cargo run --release -p cognitive-inspector -- --bench-live-screen --seconds 3 --fps 4 --preset hd --int8
-cargo run --release -p cognitive-inspector -- --web --port 7878 --model-dir ./out_demo --int8
-
-# Prepare high-IQ English-first 1B curriculum (STEM + Code + Cryptography + Lean 4 + distilled 2026 frontier math)
-python integrations/pytorch/prepare_dataset.py --track en-reasoning-1b --profile small-1b --out-dir ./data_1b_en
-# Or prepare the multilingual TR+EN track (for Phase-2 Turkish continual pretraining)
-python integrations/pytorch/prepare_dataset.py --track tr-en-omni --profile quick --out-dir ./data_p8b
-
-# Train directly on your local GPU (e.g. AMD RX 7900 XTX Vulkan via burn/wgpu) with any parameter scale!
-cargo run --release -p cognitive-train --features gpu -- train-tokenizer --data ./data_p8b/text/train.jsonl --out ./runs/tokenizer.json --vocab-size 32768
-cargo run --release -p cognitive-train --features gpu -- train-codec --wav ./data_p8b/audio/wavs --out-dir ./runs/codec --steps 200 --batch-size 4 --frames-per-clip 4
-cargo run --release -p cognitive-train --features gpu -- train-vision --images ./data_vision/vision_manifest.jsonl --out-dir ./runs/vision --preset hd --out-dim 384 --steps 200
-cargo run --release -p cognitive-train --features gpu -- train-lm --data ./data_p8b/text/train.jsonl --tokenizer ./runs/tokenizer.json --out-dir ./runs/lm --preset nano --steps 500 --batch-size 4 --seq-len 64 --codec-dir ./runs/codec --duplex-manifest ./data_p8b/audio/duplex_manifest.jsonl --vision-dir ./runs/vision --vision-manifest ./data_vision/vision_manifest.jsonl
-
-# Evaluate on validation TR/EN Perplexity, BILGEM-AI Turkish benchmarks & RFSQ STFT/SNR
-python integrations/pytorch/eval_bilgem.py --bundle-dir ./runs --dataset-dir ./data_p8b
-
-# Or train in PyTorch / HuggingFace Trainer / Accelerate / DeepSpeed / FSDP & verify 3-way parity (Codec + Vision + LM)!
-python integrations/pytorch/train_hf.py --verify-dir ./out_demo --train-out ./out_hf --train-vision-out ./out_hf_vis --steps 25
 ```
 
-**Verified Contract (66/66 Rust workspace + GPU tests + 3-way Rust/PyTorch/ONNX Runtime parity across Codec, Vision & LM):**
-- **5 Mathematical Invariants:** Sinkhorn-Knopp Birkhoff norm preservation ($1 \pm 10^{-5}$, spectral norm $\le 1$), 10,000-step clamp-free Hebbian closure in $[0, 1]$, familiarity closure $\nu_t \in [0, 1]$, Huber-delta resistance to $\|e\|_2 = 10^4$ outliers, and Kahan-Parlett two-pass circuit-breaker orthogonality ($|\hat{v}_{\text{veto}}^\top \mathcal{M}(\hat{q})| < 10^{-5}$).
-- **4 Behavioral Scenarios + Compile-Time Proof:** Instant base recall (`2x2`), repetition-driven promotion and neighbor-enriched consolidation (`347x82`), live emergency interrupt, single-use `BLAKE3` action interlock, and a `compile_fail` doctest proving `ConstitutionalCore` immutability.
-- **Native Multilingual Omni-LLM Foundation Stack & Universal Interop (Zero External LLM/STT/TTS Wrappers):**
-  - `cognitive-tokenizer`: 32K multilingual Byte-Level **`MorphBPE`** (TR & EN primary, 7-script lossless UTF-8 roundtrip, +22% morpheme boundary F1 vs vanilla BPE, `BLAKE3`-signed `tokenizer.json`).
-  - `cognitive-codec`: Language-agnostic 80 ms (12.5 Hz) 1D-Conv + 8-stage **Robust Residual FSQ (`RFSQ`)** audio codec with static-shape multi-scale Hann-STFT + Mel perceptual loss (`SafeTensors` + `BLAKE3`).
-  - `cognitive-vision`: Static-shape **Foveated Dual-Stream** (Area-Average anti-aliased + 3×3 unsharp Global + true **`1:1` pixel-exact** motion/cursor Fovea crop up to **`HD 256×256`** and **`UHD 384×384`**) + **STC-Cacher / StreamingTOM `TemporalDeltaPatchCache`** (>97% static patch reuse) + 2×2 PixelUnshuffle + 2D-RoPE `ConsiderVisionEncoder` (`SafeTensors` + `BLAKE3` + `vision.onnx`).
-  - `cognitive-lm`: Static-shape, AI-chip-portable **`CognitiveLm`** (`consider-nano` / `consider-small`) combining `CognitiveBlock` + `TMRoPE` + Sinkhorn-Knopp `M`-stream mHC + Huber-bounded CMS + `Inner Monologue` (native STT/text) + `AcousticDepthHead` (native RFSQ TTS) + `MM-When2Speak` multilingual duplex head (`loss 13.22 -> 0.0068` on RX 7900 XTX Vulkan).
-  - `cognitive-export` + `cognitive-train` + `integrations/pytorch/`: Pure-Rust **ONNX (IR v9, Opset 18)** binary exporter, streaming `.txt`/`.jsonl`/`.wav`/`.png`/`.jpg`/`.webp` Rust training CLI, and 1:1 **PyTorch / HuggingFace `Trainer` / Accelerate / DeepSpeed / FSDP** bridge (`ConsiderAudioCodec`, `ConsiderVisionEncoder`, `ConsiderForOmniLM`)—verified to **`4.47e-8`** (codec), **`1.19e-7`** (vision), and **`4.77e-7`** (LM) parity across Rust `SafeTensors` ↔ PyTorch ↔ `ONNX Runtime 1.30`.
-  - `cognitive-infer`: Pure-Rust **80 ms stateful KV-cache + per-channel symmetric `INT8` (~3.8× compression)** inference engine (`OmniLmEngine` + `StreamingCodecEngine` + `FullDuplexVoiceSession`) wired directly into `EchoTracker`, `CognitiveCell` constitutional override, live `cpal` mic/speaker (`--live-chat` / `--sim-chat`), and browser `/api/chat` (`--web --model-dir`).
-- **Full-Duplex Systems, Actions, Sleep Consolidation & GPU Kernels:** `MmapEngramStore`, `BLAKE3`-signed session checkpoints & offline sleep consolidation, lock-free `rtrb` rings, bidirectional `cpal` mic/speaker I/O + closed-loop `EchoTracker`, compile-time gated `ActionExecutor`, live HTTP/SSE browser dashboard (`--web`), and fused `WgpuBackend` WGSL kernels verified on AMD Radeon RX 7900 XTX (Vulkan).
+### 2. PyTorch Training, Post-Training & Evaluation (`integrations/pytorch/`)
 
-### Workspace Layout
+```bash
+# Curate decontaminated organic Stage 1/2/3 datasets (zero proprietary API calls)
+python integrations/pytorch/prepare_dataset_v2.py --out-dir ./data_v22
 
-```text
-crates/
-├── cognitive-core/       # 6-stage F_system engine, immutable constitution, memmap2 Engram & BLAKE3 snapshots
-├── cognitive-compute/    # Portable ComputeBackend: CpuBackend + WgpuBackend (WGSL + Sinkhorn + GPU Phi autodiff)
-├── cognitive-runtime/    # Lock-free rtrb rings, non-blocking 80 ms DuplexRuntime, session persistence & sleep consolidation
-├── cognitive-perception/ # Streaming text/audio/vision encoders, EchoTracker, agglutinative syntax & TrainableRuleOperator
-├── cognitive-media/      # Bidirectional OS mic/speaker I/O (cpal), 80 ms resampler & pluggable neural codec adapters
-├── cognitive-actions/    # Cryptographically gated ActionExecutor requiring single-use BLAKE3 ApprovedAction tokens
-├── cognitive-tokenizer/  # 32K Multilingual MorphBPE byte-level tokenizer (TR+EN primary, zero-UNK UTF-8, BLAKE3 JSON)
-├── cognitive-codec/      # 80 ms (12.5 Hz) language-agnostic 1D-Conv + 8-stage RFSQ audio codec (STFT+Mel loss)
-├── cognitive-vision/     # Static-shape Foveated Dual-Stream + STC-Cacher DeltaCache + 2D-RoPE Vision Patch Encoder
-├── cognitive-lm/         # Native Omni-LLM backbone (CognitiveBlock, TMRoPE, Sinkhorn mHC, Inner Monologue, Depth TTS)
-├── cognitive-export/     # Pure-Rust binary Protobuf ONNX (IR v9, Opset 18) exporter (codec.onnx, vision.onnx, model.onnx)
-├── cognitive-train/      # Native Rust streaming .txt/.jsonl/.wav/vision GPU training CLI & export pipeline
-├── cognitive-infer/      # Real-time 80 ms StreamingVLM Attention-Sink KV-cache + INT8 3-modality inference engine
-└── cognitive-inspector/  # Live 80 ms ANSI CLI (--demo / --live-chat / --live-omni --screen) + browser dashboard (--web)
-integrations/
-└── pytorch/              # Exact 1:1 PyTorch & HuggingFace Trainer / Accelerate / DeepSpeed / FSDP bridge (`consider_hf`)
+# Pretrain text-only v10-final (143M) with NorMuon + Polar Express + compact BF16 checkpoints
+python integrations/pytorch/train_slm_v2.py \
+  --token-cache ./data_v22/stage1_v22_sd.tokbin \
+  --tokenizer ./tokenizer_sd.json \
+  --out-dir ./runs/stage1_v10_text \
+  --preset v10-final-text --save-bf16 \
+  --steps 24000 --batch-size 12 --grad-accum 2 --seq-len 512
+
+# Multi-turn assistant-masked SFT with Stage-2 replay and live MTP preservation
+python integrations/pytorch/train_slm_v2.py \
+  --resume ./runs/stage1_v10_text \
+  --sft-jsonl ./data_v22/text/stage3_sft_clean.jsonl \
+  --sft-replay-cache ./data_v22/stage2_v22_sd.tokbin \
+  --sft-replay-ratio 0.12 --sft-mtp-weight 0.15 \
+  --tokenizer ./tokenizer_sd.json \
+  --out-dir ./runs/stage3a_sft \
+  --seq-len 2048 --chunked-ce --save-bf16
+
+# Programmatic 5-domain RLVR (True Dr. GRPO + DAPO + Overlong Masking + Goldilocks sampling)
+python integrations/pytorch/train_rlvr_v10.py \
+  --init-from ./runs/stage3a_sft \
+  --tokenizer ./tokenizer_sd.json \
+  --tasks-jsonl ./data_v22/text/stage4_rlvr_tasks_v3.jsonl \
+  --out-dir ./runs/stage4_rlvr --build-tasks --goldilocks --save-bf16
+
+# Export BF16 + SwiGLU MTP GGUF and benchmark via EleutherAI lm-eval-harness
+python integrations/pytorch/convert_consider_to_gguf.py \
+  --model-dir ./runs/stage4_rlvr \
+  --tokenizer ./tokenizer_sd.json \
+  --out ./runs/consider_v10_bf16_mtp.gguf
+
+python integrations/pytorch/run_lm_eval_vulkan.py \
+  --gguf ./runs/consider_v10_bf16_mtp.gguf \
+  --tasks arc_easy,arc_challenge,piqa,winogrande,hellaswag,sciq \
+  --out-dir ./runs/lm_eval_out
 ```
 
 ---
 
-## TODO
+## Repository Layout
 
-Completed milestones and upcoming large-scale pretraining roadmap:
+```text
+crates/
+├── cognitive-core/       # Hybrid memory engine, immutable constitution, memmap2 store, BLAKE3 snapshots
+├── cognitive-compute/    # ComputeBackend trait: CpuBackend + WgpuBackend (WGSL kernels)
+├── cognitive-runtime/    # Lock-free rtrb rings, 80 ms DuplexRuntime, session persistence, sleep replay
+├── cognitive-perception/ # Streaming text/audio/vision encoders, EchoTracker, rule operator
+├── cognitive-media/      # Bidirectional OS mic/speaker I/O (cpal) and 80 ms resampler
+├── cognitive-actions/    # ActionExecutor gated by single-use BLAKE3 ApprovedAction tokens
+├── cognitive-tokenizer/  # 32K MorphBPE byte-level tokenizer (morphbpe-v2 single-digit splitting)
+├── cognitive-codec/      # 80 ms (12.5 Hz) 1D-Conv + 8-stage RFSQ audio codec
+├── cognitive-vision/     # Foveated dual-stream preprocessor, temporal patch cache, 2D-RoPE encoder
+├── cognitive-lm/         # Rust Omni-LM backbone (CognitiveBlock, TMRoPE, mHC, MTP, depth TTS)
+├── cognitive-export/     # Pure-Rust binary Protobuf ONNX (IR v9, Opset 18) exporter
+├── cognitive-train/      # Native Rust streaming GPU training CLI & export pipeline
+├── cognitive-infer/      # 80 ms stateful KV-cache + INT8 inference engine
+└── cognitive-inspector/  # Terminal telemetry (--demo / --live-omni) and local web UI (--web)
+integrations/
+└── pytorch/              # 1:1 PyTorch/HF models (consider_hf), v10 trainer, RLVR/DPO, GGUF & eval tools
+```
 
-- [x] **Streaming Multimodal Encoders, Bidirectional Audio & Echo Tracking:** Deterministic encoders, lock-free `cpal` mic + speaker playback feeding `EchoTracker`, and `BLAKE3`-verified neural adapters (`cognitive-perception`, `cognitive-media`).
-- [x] **Cryptographic Action Executor, Sleep Consolidation & Browser SSE Dashboard:** Compile-time gated `ActionExecutor`, offline sleep replay, and interactive `BLAKE3` approval web UI (`cognitive-actions`, `cognitive-runtime`, `cognitive-inspector`).
-- [x] **32K Multilingual `MorphBPE` Tokenizer:** Turkish & English primary morphological merge-constrained BPE with lossless UTF-8 fallback across all scripts (`cognitive-tokenizer`).
-- [x] **Native 80 ms (12.5 Hz) `RFSQ` Audio Codec (Zero Codebook Collapse):** Language-agnostic 1D-Conv + 8-stage RFSQ trained on Vulkan GPU with `SafeTensors` export (`cognitive-codec`).
-- [x] **Native Full-Duplex Omni-LLM Backbone (`consider-nano` / `consider-small`):** `CognitiveBlock` + `TMRoPE` + Sinkhorn mHC + Inner Monologue (STT/Text) + Acoustic Depth Head (TTS) + learned multilingual turn-taking (`cognitive-lm`).
-- [x] **Native Rust Trainer, Pure-Rust ONNX Opset 18 Exporter & PyTorch/HuggingFace Bridge:** Train natively in Rust (`cognitive-train`) OR in standard PyTorch/HF/DeepSpeed/FSDP clusters (`integrations/pytorch/consider_hf`) and export directly to `SafeTensors` and `ONNX` for any GPU, NPU, or TPU (`cognitive-export`).
-- [x] **Phase 8A — Real-Time 80 ms KV-Cache + INT8 Inference & Full-Duplex Voice Chat:** Pure-Rust sliding-window KV-cache `OmniLmEngine`, per-channel symmetric `INT8` quantization, streaming `RfsqAudioCodec`, and `FullDuplexVoiceSession` wired into live mic/speaker I/O (`--live-chat` / `--sim-chat`) and browser chat (`--web --model-dir`) (`cognitive-infer`, `cognitive-inspector`).
-- [x] **Phase 8B — Real Multilingual TR+EN Speech+Text Pretraining Pipeline, Multi-Scale STFT/Mel Codec Loss & `BILGEM-AI` Eval Suite:** Static-shape Hann-windowed multi-scale STFT + Mel perceptual loss (`N_fft = 128, 320, 640`), unrestricted model scaling (`tiny`/`nano`/`small`/`medium`/`base` + arbitrary `--d-model`/`--num-layers`), cosine LR + checkpoint `--resume` + joint real RFSQ full-duplex training in `cognitive-train --features gpu` (verified live on AMD RX 7900 XTX Vulkan), streaming `prepare_dataset.py` (`BILGEM-AI` + `SmolLM-Corpus` + `FineWeb-2` + `CommonVoice-TR` + `FLEURS` + `LibriTTS-R` + `LibriSpeech` + 2-channel 80 ms duplex synthesizer), and contamination-free `eval_bilgem.py`.
-- [x] **Phase 9 — Live Screen/Camera Vision Ingestion, High-Resolution `1:1` Foveated Dual-Stream (`HD 256×256` / `UHD 384×384`), 3-Modality Joint Training & PyTorch/ONNX Parity:** Non-blocking `LiveScreenCapture` (`xcap` -> lock-free `rtrb` ring), `FoveatedDualStreamPreprocessor` with exact Area-Average (Box) anti-aliased Global downsampling + 3×3 unsharp mask (`100%` 1 px UI line preservation on 1080p vs `0%` bilinear) and true `1:1` pixel-exact Fovea cropping (`INF dB` fidelity vs `11.42 dB` legacy ratio-crop), *STC-Cacher* / *StreamingTOM* `TemporalDeltaPatchCache` (`97.7%–99.0%` reuse -> `58.03 ms` warm INT8 `HD 256×256` on multi-core CPU), 2×2 PixelUnshuffle + 2D-RoPE `ConsiderVisionEncoder` (`tiny`/`nano`/`small`/`hd`/`uhd` + arbitrary `--stream-size`/`--patch-size` + `vision.onnx` Opset 18), real PNG/JPEG/BMP/WebP `--images` & 3-modality `--vision-dir`/`--vision-manifest` joint `CognitiveLm` + `OmniLmEngine` conditioning, *StreamingVLM* Attention-Sink KV-cache, and 1:1 PyTorch/HF `ConsiderVisionEncoder` verified to **`1.19e-7`** parity vs Rust `vision.onnx` (`cognitive-vision`, `cognitive-lm`, `cognitive-infer`, `cognitive-train`, `cognitive-inspector`, `integrations/pytorch/consider_hf`).
-- [x] **Phase 10 — End-to-End 3-Modality Agent Action Loop (`See -> Think -> BLAKE3 Consent -> Act`), Zero-Stall Async HD/UHD Vision Worker & Cross-Session Online Memory Persistence:** Dedicated background `AsyncVisionWorker` keeping 80 ms audio ticks at **`max = 10.84 ms` (`13.5%` of 80 ms)** even while encoding full `1920×1080` `HD 256×256` INT8 frames on pure CPU, multilingual TR/EN + `[ACTION:...]` intent dispatcher wired into compile-time `ApprovalInterlock` (`ActionExecutor` + single-use `BLAKE3(payload || nonce)` lock/unlock/deny + immutable audit log), cross-session `BLAKE3`-verified online memory save/restore (`--memory-dir`) & offline sleep consolidation skipping painful negative-utility traces, live `/api/chat` + `/api/session/{approve,deny,sleep}` dashboard endpoints, and real `.mp4` / live `2560×1440` screen stream benchmarks (`cognitive-infer`, `cognitive-media`, `cognitive-inspector`).
+---
+
+## Roadmap
+
+- [x] Rust 14-crate core: 80 ms duplex runtime, immutable `ConstitutionalCore`, `BLAKE3` `ApprovalInterlock`, `MorphBPE`, RFSQ codec, foveated vision, ONNX exporter, and INT8 streaming inference.
+- [x] `v10-final` architecture validated across 44+ isolated ablations with 1:1 PyTorch/Rust/ONNX/GGUF weight parity.
+- [x] Single-digit `morphbpe-v2` tokenizer with 100% C++ `llama.cpp` parity and native lossless SwiGLU `draft-mtp` support.
+- [x] Decontaminated organic dataset builder (`prepare_dataset_v2.py`), assistant-masked SFT with replay/MTP preservation, and programmatic 5-domain RLVR (`train_rlvr_v10.py`).
+- [ ] Multi-prompt batched zero-sync RLVR rollout engine inside `train_rlvr_v10.py`.
+- [ ] Full Chinchilla-balanced 2B–4B token pretraining runs on `v10-si1-text` (81M) and `v10-final-text` (143M) with public `lm-eval-harness` results.
+- [ ] Publish clean upstream `llama.cpp` PR / standalone patch branch for the `consider` architecture.
+
+---
+
+## Contributing & License
+
+Issues, bug reports, benchmarks on other GPUs (NVIDIA, ROCm, Metal), and PRs are welcome. Please run `cargo test --workspace` and `python -m py_compile` on touched Python scripts before opening a PR.
+
+Dual-licensed under either of:
+
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
+
+at your option.

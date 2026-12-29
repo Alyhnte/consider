@@ -1,28 +1,25 @@
-"""Streaming High-IQ English-First (1B Small) & Multilingual (TR+EN) Dataset Builder for `consider`.
+"""Legacy streaming English & Multilingual (TR+EN) dataset builder (superseded by `prepare_dataset_v2.py`).
 
-Supports two curated tracks via `--track`:
-1. `en-reasoning-1b` (default): Pure-English high-IQ 3-stage curriculum designed for
-   `consider-1b` (the Small 1B production baseline), maximizing logic, mathematics,
-   Lean 4 formal verification, cryptography, systems code, and distilled 2026 frontier
-   math knowledge per parameter (Turkish can be added cleanly later via continual
-   pretraining using the same UTF-8 byte-level MorphBPE tokenizer):
+Supports two tracks via `--track`:
+1. `en-reasoning-1b` (default): Pure-English 3-stage curriculum covering logic,
+   mathematics, Lean 4 formal verification, cryptography, systems code, and public
+   research literature notes (Turkish can be added later via continual pretraining
+   using the same UTF-8 byte-level MorphBPE tokenizer):
    - Stage 1 (`text/stage1_foundation.jsonl`):
        FineWeb-Edu, SmolLM FineWeb-Edu-Dedup, Cosmopedia-v2, FineMath-4+, InfiWebMath-4+,
        CAMEL Physics, The Stack Smol XL, The Stack Rust Clean, Magicoder OSS Instruct,
        Logicore Number-Theory & Crypto, Post-Quantum Crypto (EN), PQC-Corpus Issues,
-       Cryptanalysis Toolkit + Distilled Curated Foundation Knowledge.
+       Cryptanalysis Toolkit + curated public foundation notes.
    - Stage 2 (`text/stage2_annealing.jsonl`):
-       NVIDIA OpenMathReasoning (CoT), NVIDIA OpenCodeReasoning, OpenThoughts3-1.2M,
+       NVIDIA OpenMathReasoning, NVIDIA OpenCodeReasoning, OpenThoughts3-1.2M,
        Goedel-LM Lean-Workbook-Proofs, InternLM Lean-Workbook, SphereLab FormalMATH-All
        (compiler-verified), FineProofs-SFT, Evol-Instruct-Code, Logicore Crypto +
-       Distilled 2026 Frontier Math (Fefferman Clay Navier-Stokes, 2026 NS forced/unforced
-       advances, Sawin arXiv:2605.20579 Erdos unit distance n^{1.014114}, 2025-2026 Erdos
-       Lean proofs, Oct 2026 377 results, Nov 2026 Alpoge-Claude RH/GRH Lean architecture,
-       Asymmetric/ZK/Lattice Cryptanalysis).
+       public math/cryptography literature notes (arXiv preprints, Lean formalization
+       notes, lattice/ZK/asymmetric cryptanalysis).
    - Stage 3 (`text/stage3_sft.jsonl`):
        AllenAI Tulu-3 SFT Mixture, HuggingFaceTB SmolTalk.
    - Combined curriculum (`text/train.jsonl` + `text/val.jsonl`) for single-pass trainers.
-   - Isolated EN High-IQ Evals (`eval/*.jsonl` — NEVER mixed into train):
+   - Isolated EN Evals (`eval/*.jsonl` — NEVER mixed into train):
        GSM8K, ARC-Challenge, MMLU-Pro, HumanEval, BBH Logical Deduction.
    - Native EN 16 kHz / 80 ms Speech & 2-channel Full-Duplex Dialogues:
        LibriTTS-R Clean, LibriSpeech Clean.
@@ -30,8 +27,8 @@ Supports two curated tracks via `--track`:
 2. `tr-en-omni`: Multilingual TR (40%) + EN (45%) + RU/KO/FR/DE (15%) track using
    BILGEM-AI Turkish corpora + BILGEM-AI isolated TR evaluation benchmarks + TR/EN speech.
 
-All streamed text passes through an information-distillation quality filter removing web
-boilerplate, navigation clutter, and low-entropy spam while preserving LaTeX, Lean 4, and code.
+All streamed text passes through a boilerplate-stripping quality filter removing web
+navigation clutter and low-entropy spam while preserving LaTeX, Lean 4, and code.
 """
 
 from __future__ import annotations
@@ -199,7 +196,7 @@ TR_EN_EVAL_BENCHMARKS: list[tuple[str, str | None, tuple[str, ...]]] = [
     ("BILGEM-AI/EA-MT-Benchmark-1375", None, ("test", "train")),
 ]
 
-# Boilerplate lines stripped during information distillation (never strips code/LaTeX/proof lines)
+# Boilerplate lines stripped during text cleaning (never strips code/LaTeX/proof lines)
 _BOILERPLATE_LINE_RE = re.compile(
     r"^\s*(?:click here to download|subscribe to our newsletter|sign up for our|"
     r"all rights reserved|privacy policy|terms of service|cookie policy|"
@@ -215,7 +212,7 @@ def distill_and_filter_text(
     is_code_or_formal: bool = False,
     max_chars: int = 8000,
 ) -> str | None:
-    """Information-density distillation filter.
+    """Boilerplate and low-entropy text quality filter.
 
     Removes web navigation/boilerplate clutter and rejects low-entropy spam while
     preserving LaTeX equations, Lean 4 proofs, cryptographic derivations, and code indentation.
@@ -576,7 +573,7 @@ def align_to_80ms(pcm: np.ndarray, max_seconds: float = 4.0) -> np.ndarray | Non
 
 
 def load_curated_knowledge(stage_filter: str | None = None) -> list[dict[str, str]]:
-    """Loads distilled frontier math (2026) & cryptography modules from local JSONL."""
+    """Loads public math & cryptography literature notes from local JSONL."""
     if not CURATED_KNOWLEDGE_PATH.is_file():
         return []
     docs: list[dict[str, str]] = []
@@ -704,7 +701,7 @@ def collect_stage_sources(
         collected.extend(source_rows)
         source_counts[tag] = got
         print(
-            f"[prepare_dataset][{stage_name}] {tag}: {got}/{quota} distilled docs ({domain_tag})",
+            f"[prepare_dataset][{stage_name}] {tag}: {got}/{quota} cleaned docs ({domain_tag})",
             flush=True,
         )
 
@@ -717,7 +714,7 @@ def prepare_en_reasoning_1b(
     s2_docs: int,
     s3_docs: int,
 ) -> dict[str, Any]:
-    """Builds the 3-stage pure-English high-IQ curriculum + distilled 2026 frontier math/crypto."""
+    """Builds the legacy 3-stage English curriculum + public math/crypto literature notes."""
     text_dir = out_dir / "text"
     text_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = out_dir / ".sources"
@@ -749,14 +746,14 @@ def prepare_en_reasoning_1b(
         cache_dir=cache_dir,
     )
 
-    # Inject curated distilled 2026 frontier math & cryptography knowledge
+    # Inject curated public math & cryptography literature notes
     curated_s1 = load_curated_knowledge("stage1_foundation")
     curated_s2 = load_curated_knowledge("stage2_annealing")
     s1_list.extend(curated_s1)
     s2_list.extend(curated_s2)
     print(
-        f"[prepare_dataset][curated] Injected {len(curated_s1)} stage1 + "
-        f"{len(curated_s2)} stage2 distilled frontier math/crypto modules"
+        f"[prepare_dataset][curated] Added {len(curated_s1)} stage1 + "
+        f"{len(curated_s2)} stage2 curated math/crypto literature notes"
     )
 
     # Shuffle within each stage independently (preserves stage curriculum order in combined file)
