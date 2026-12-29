@@ -13,6 +13,9 @@
 //! - `demo-pipeline   --out-dir <dir> [--steps 20]`
 
 pub mod data;
+pub mod optim_v10;
+pub mod post_train_v10;
+pub mod reasoning;
 
 use std::f32::consts::PI;
 use std::fs;
@@ -20,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use burn::backend::Autodiff;
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "gpu", feature = "gpu-rocm"))]
 use burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing;
 use burn::grad_clipping::GradientClippingConfig;
 use burn::module::AutodiffModule;
@@ -43,40 +46,66 @@ use cognitive_vision::{
     extract_chw_patches, load_vision_safetensors, save_vision_safetensors, vision_training_loss,
 };
 
-#[cfg(feature = "gpu-bf16")]
-type ActiveBackend = burn::backend::Wgpu<burn::tensor::bf16, i32>;
-#[cfg(all(feature = "gpu-f16", not(feature = "gpu-bf16")))]
-type ActiveBackend = burn::backend::Wgpu<burn::tensor::f16, i32>;
-#[cfg(all(feature = "gpu", not(feature = "gpu-f16"), not(feature = "gpu-bf16")))]
-type ActiveBackend = burn::backend::Wgpu<f32, i32>;
-#[cfg(not(feature = "gpu"))]
-type ActiveBackend = burn::backend::NdArray<f32>;
+#[cfg(feature = "gpu-rocm-bf16")]
+pub(crate) type ActiveBackend = burn::backend::Rocm<burn::tensor::bf16, i32>;
+#[cfg(all(feature = "gpu-rocm", not(feature = "gpu-rocm-bf16")))]
+pub(crate) type ActiveBackend = burn::backend::Rocm<f32, i32>;
+#[cfg(all(feature = "gpu-bf16", not(feature = "gpu-rocm")))]
+pub(crate) type ActiveBackend = burn::backend::Wgpu<burn::tensor::bf16, i32>;
+#[cfg(all(feature = "gpu-f16", not(feature = "gpu-bf16"), not(feature = "gpu-rocm")))]
+pub(crate) type ActiveBackend = burn::backend::Wgpu<burn::tensor::f16, i32>;
+#[cfg(all(feature = "gpu", not(feature = "gpu-f16"), not(feature = "gpu-bf16"), not(feature = "gpu-rocm")))]
+pub(crate) type ActiveBackend = burn::backend::Wgpu<f32, i32>;
+#[cfg(all(not(feature = "gpu"), not(feature = "gpu-rocm")))]
+pub(crate) type ActiveBackend = burn::backend::NdArray<f32>;
 
-#[cfg(feature = "gpu")]
-type TrainBackend = Autodiff<ActiveBackend, BalancedCheckpointing>;
-#[cfg(not(feature = "gpu"))]
-type TrainBackend = Autodiff<ActiveBackend>;
+#[cfg(any(feature = "gpu", feature = "gpu-rocm"))]
+pub(crate) type TrainBackend = Autodiff<ActiveBackend, BalancedCheckpointing>;
+#[cfg(all(not(feature = "gpu"), not(feature = "gpu-rocm")))]
+pub(crate) type TrainBackend = Autodiff<ActiveBackend>;
 
-fn active_backend_name() -> &'static str {
-    #[cfg(feature = "gpu-bf16")]
+pub(crate) fn active_backend_name() -> &'static str {
+    #[cfg(feature = "gpu-rocm-bf16")]
+    {
+        "ROCm/HIP GPU BF16 + 64KB LDS + BalancedCheckpointing (burn/rocm)"
+    }
+    #[cfg(all(feature = "gpu-rocm", not(feature = "gpu-rocm-bf16")))]
+    {
+        "ROCm/HIP GPU F32 + 64KB LDS + BalancedCheckpointing (burn/rocm)"
+    }
+    #[cfg(all(feature = "gpu-bf16", not(feature = "gpu-rocm")))]
     {
         "WGPU/Vulkan GPU BF16 + BalancedCheckpointing (burn/wgpu)"
     }
-    #[cfg(all(feature = "gpu-f16", not(feature = "gpu-bf16")))]
+    #[cfg(all(feature = "gpu-f16", not(feature = "gpu-bf16"), not(feature = "gpu-rocm")))]
     {
         "WGPU/Vulkan GPU F16 + BalancedCheckpointing (burn/wgpu)"
     }
-    #[cfg(all(feature = "gpu", not(feature = "gpu-f16"), not(feature = "gpu-bf16")))]
+    #[cfg(all(feature = "gpu", not(feature = "gpu-f16"), not(feature = "gpu-bf16"), not(feature = "gpu-rocm")))]
     {
         "WGPU/Vulkan GPU F32 + BalancedCheckpointing (burn/wgpu)"
     }
-    #[cfg(not(feature = "gpu"))]
+    #[cfg(all(not(feature = "gpu"), not(feature = "gpu-rocm")))]
     {
         "CPU (NdArray)"
     }
 }
 
 fn main() -> Result<(), CoreError> {
+    // Deep Burn autodiff/fusion graphs (20+ layers) can exceed Windows' default 1 MB main stack.
+    let builder = std::thread::Builder::new()
+        .name("cognitive-train-main".into())
+        .stack_size(32 * 1024 * 1024);
+    let handle = builder
+        .spawn(run_cli)
+        .map_err(|e| CoreError::Io(format!("spawn main worker failed: {e}")))?;
+    match handle.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn run_cli() -> Result<(), CoreError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print_usage();
@@ -88,6 +117,12 @@ fn main() -> Result<(), CoreError> {
         "train-codec" => cmd_train_codec(&args[1..]),
         "train-vision" => cmd_train_vision(&args[1..]),
         "train-lm" => cmd_train_lm(&args[1..]),
+        "train-v10" => post_train_v10::cmd_train_v10(&args[1..]),
+        "train-sft-v10" => post_train_v10::cmd_train_sft_v10(&args[1..]),
+        "train-rlvr-v10" => post_train_v10::cmd_train_rlvr_v10(&args[1..]),
+        "train-polish-v10" => post_train_v10::cmd_train_polish_v10(&args[1..]),
+        "infer-v10" => post_train_v10::cmd_infer_v10(&args[1..]),
+        "parity-v10" => post_train_v10::cmd_parity_v10(&args[1..]),
         "export-onnx" => cmd_export_onnx(&args[1..]),
         "demo-pipeline" => cmd_demo_pipeline(&args[1..]),
         other => Err(CoreError::InvalidConfig(format!(
@@ -98,19 +133,25 @@ fn main() -> Result<(), CoreError> {
 
 fn print_usage() {
     println!(
-        "cognitive-train — Native Rust Omni-LLM Trainer & Universal ONNX/SafeTensors Exporter ({})\n\
+        "cognitive-train — Native Rust Omni-LLM Trainer & Superintelligence-1 Reasoning Pipeline ({})\n\
          SUBCOMMANDS:\n\
-         \x20 train-tokenizer --data <path> --out <tokenizer.json> [--vocab-size 32768] [--min-freq 2]\n\
-         \x20 train-codec     --wav <file_or_dir> --out-dir <dir> [--steps 200] [--batch-size 4] [--frames-per-clip 4] [--lr 0.003] [--base-channels 32] [--latent-dim 64] [--rfsq-stages 8] [--save-every 50] [--resume <dir>]\n\
-         \x20 train-vision    --out-dir <dir> [--images <file_or_dir_or_jsonl>] [--preset tiny|nano|small|hd|uhd] [--stream-size N] [--patch-size N] [--embed-dim N] [--num-layers N] [--num-heads N] [--ffn-dim N] [--out-dim 64] [--batch-size 2] [--max-images 512] [--steps 40] [--lr 0.003] [--save-every 0] [--resume <dir>]\n\
-         \x20 train-lm        --data <path> --tokenizer <tok.json> --out-dir <dir> [--preset tiny|nano|small|medium|base] [--d-model N] [--num-layers N] [--num-heads N] [--ffn-dim N] [--max-seq-len N] [--batch-size 4] [--seq-len 64] [--steps 500] [--lr 0.001] [--warmup-steps 20] [--codec-dir <dir>] [--duplex-manifest <jsonl>] [--vision-dir <dir>] [--vision-manifest <path>] [--save-every 100] [--resume <dir>]\n\
-         \x20 export-onnx     [--lm-dir <dir>] [--codec-dir <dir>] [--vision-dir <dir>] --out-dir <dir> [--seq-len 8]\n\
-         \x20 demo-pipeline   --out-dir <dir> [--steps 25]",
+         \x20 train-tokenizer  --data <path> --out <tokenizer.json> [--vocab-size 32768] [--min-freq 2]\n\
+         \x20 train-codec      --wav <file_or_dir> --out-dir <dir> [--steps 200] [--batch-size 4]\n\
+         \x20 train-vision     --out-dir <dir> [--images <path>] [--preset tiny|nano|small|hd|uhd]\n\
+         \x20 train-lm         --data <path> --tokenizer <tok.json> --out-dir <dir> [--preset tiny|nano|small|medium|base]\n\
+         \x20 train-v10        --tokenizer <tok.json> (--token-cache <.tokbin> | --data <path>) --out-dir <dir> [--preset v10-final|v10-si1|v10-nano|v10-tiny] [--schedule wsd_linear|wsd|cosine] [--ortho polar_switch|polar_express] [--steps 50]\n\
+         \x20 train-sft-v10    --resume <dir> --tokenizer <tok.json> --out-dir <dir> [--data <sft.jsonl>] [--steps 20] [--lr 2e-4]\n\
+         \x20 train-rlvr-v10   --resume <dir> --tokenizer <tok.json> --out-dir <dir> [--data <rlvr.jsonl>] [--steps 10] [--group-size 4] [--kl-coef 0.005]\n\
+         \x20 train-polish-v10 --resume <dir> --tokenizer <tok.json> --out-dir <dir> [--steps 10] [--kl-coef 0.50]\n\
+         \x20 infer-v10        --model <dir> --tokenizer <tok.json> --prompt \"...\" [--effort none|low|medium|high] [--max-tokens 48] [--mtp-speculative]\n\
+         \x20 parity-v10       --model <dir> [--ids 1,42,100,256,512,777]\n\
+         \x20 export-onnx      [--lm-dir <dir>] [--codec-dir <dir>] [--vision-dir <dir>] --out-dir <dir> [--seq-len 8]\n\
+         \x20 demo-pipeline    --out-dir <dir> [--steps 25]",
         active_backend_name()
     );
 }
 
-fn flag_val(args: &[String], name: &str) -> Option<String> {
+pub(crate) fn flag_val(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
 

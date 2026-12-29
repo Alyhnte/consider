@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +57,15 @@ except Exception:
 
 _COMPILED_FLEX_ATTN: Any = None
 
+try:
+    from aiter.ops.triton.normalization.rmsnorm import rms_norm as _aiter_triton_rms_norm
+    _HAS_AITER_TRITON_RMSNORM = True
+except Exception:
+    _aiter_triton_rms_norm = None
+    _HAS_AITER_TRITON_RMSNORM = False
+
+_USE_AITER_TRITON = os.environ.get("CONSIDER_USE_AITER_TRITON", "0") == "1"
+
 
 def _get_compiled_flex_attention() -> Any:
     global _COMPILED_FLEX_ATTN
@@ -80,6 +90,11 @@ class RmsNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w = (1.0 + self.gamma) if self.zero_centered else self.gamma
+        if _USE_AITER_TRITON and _HAS_AITER_TRITON_RMSNORM and x.is_cuda and self.dim >= 64:
+            orig_shape = x.shape
+            x2d = x.reshape(-1, self.dim).contiguous()
+            out2d = _aiter_triton_rms_norm(x2d, w.to(x.dtype), self.eps)
+            return out2d.view(orig_shape)
         if hasattr(F, "rms_norm"):
             # Native fused F.rms_norm accumulates variance in FP32 internally without allocating a full FP32 copy.
             return F.rms_norm(x, (self.dim,), w.to(x.dtype), self.eps)

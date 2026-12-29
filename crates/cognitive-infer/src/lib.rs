@@ -12,6 +12,7 @@ pub mod kv_cache;
 pub mod lm_engine;
 pub mod quant;
 pub mod session;
+pub mod v10_engine;
 pub mod vision_engine;
 
 pub use agent::{AgentActionView, parse_action_intent};
@@ -23,4 +24,5 @@ pub use quant::{EmbeddingTable, LinearLayer, QuantMode, QuantStats, WeightMatrix
 pub use session::{
     COGNITIVE_TICK_BUDGET_US, FullDuplexVoiceSession, VoiceTickOutput, default_safety_constitution,
 };
+pub use v10_engine::{ConsiderV10Engine, V10KvCache, V10StepOutput};
 pub use vision_engine::{StreamingVisionEngine, VisionTickOutput};

@@ -18,6 +18,8 @@ pub mod config;
 pub mod layers;
 pub mod model;
 pub mod safetensors_io;
+pub mod v10;
+pub mod v10_io;
 
 pub use config::CognitiveLmConfig;
 pub use layers::{CognitiveBlock, RmsNorm, SinkhornMhcMixer, apply_tmrope};
@@ -25,3 +27,9 @@ pub use model::{
     CognitiveLm, OmniForwardOutput, OmniInferenceOutput, OmniLossOutput, omni_training_loss,
 };
 pub use safetensors_io::{load_lm_safetensors, save_lm_safetensors};
+pub use v10::{
+    ConsiderV10Block, ConsiderV10Config, ConsiderV10Lm, DeltaAttnResMixer, MtpSwiGluHead,
+    V10ForwardOutput, V10LossOutput, apply_rope_theta, build_doc_masks, kl_anchored_polish_loss,
+    sapo_rlvr_loss, sft_masked_ce_loss, v10_pretrain_loss,
+};
+pub use v10_io::{load_v10_safetensors, save_v10_safetensors};

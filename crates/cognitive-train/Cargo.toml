@@ -9,9 +9,11 @@ description = "Native Rust training CLI and streaming .txt/.jsonl/.wav data pipe
 [features]
 default = []
 gpu = ["burn/wgpu", "cognitive-codec/gpu", "cognitive-lm/gpu", "cognitive-vision/gpu"]
-gpu-vulkan = ["gpu", "burn/vulkan", "burn/fusion"]
+gpu-vulkan = ["gpu", "burn/vulkan", "burn/fusion", "burn/autotune"]
 gpu-f16 = ["gpu"]
 gpu-bf16 = ["gpu-vulkan"]
+gpu-rocm = ["burn/rocm", "burn/fusion", "burn/autotune"]
+gpu-rocm-bf16 = ["gpu-rocm"]
 
 [dependencies]
 blake3.workspace = true
@@ -19,11 +21,14 @@ burn.workspace = true
 cognitive-codec = { path = "../cognitive-codec" }
 cognitive-core = { path = "../cognitive-core" }
 cognitive-export = { path = "../cognitive-export" }
+cognitive-infer = { path = "../cognitive-infer" }
 cognitive-lm = { path = "../cognitive-lm" }
 cognitive-media = { path = "../cognitive-media" }
 cognitive-tokenizer = { path = "../cognitive-tokenizer" }
 cognitive-vision = { path = "../cognitive-vision" }
 image.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
