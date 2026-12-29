@@ -66,6 +66,16 @@ def main() -> None:
         for seed in (1337, 2026):
             label = f"{arm}-s{seed}"
             ckpt_dir = abl_root / f"{dir_prefix[arm]}_s{seed}"
+            ckpt_file = ckpt_dir / "model.safetensors"
+            if not ckpt_file.is_file() or ckpt_file.stat().st_size < 1024:
+                if ckpt_file.is_file() and ckpt_file.stat().st_size == 0:
+                    ckpt_file.unlink(missing_ok=True)
+                    try:
+                        ckpt_dir.rmdir()
+                    except OSError:
+                        pass
+                print(f"\n[SKIP] {label} skipped per user stop-after-s1337 instruction")
+                continue
             log_path = log_dir / f"{label}.log"
             print(f"\n=== Evaluating {label} ({ckpt_dir.name}) ===")
             model = load_consider_lm_safetensors(ckpt_dir).to(device).eval()
