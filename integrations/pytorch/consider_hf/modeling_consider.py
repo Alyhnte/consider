@@ -1419,6 +1419,7 @@ class ConsiderForOmniLM(_BaseModel):
         num_core_loops: int | None = None,
         return_pass1_logits: bool = False,
         return_logits: bool = True,
+        doc_pos_override: torch.Tensor | None = None,
         **_kwargs: Any,
     ) -> dict[str, Any]:
         text_e = self.text_embed(input_ids)
@@ -1556,10 +1557,10 @@ class ConsiderForOmniLM(_BaseModel):
             )
 
         # Intra-document token positions (for Global SSMax) & same-doc lag masks (for Block MSAR & Canon-A)
-        doc_pos: torch.Tensor | None = None
+        doc_pos: torch.Tensor | None = doc_pos_override
         same_doc_lags: list[torch.Tensor] | None = None
         need_doc_lags = (self.msar_mixers is not None) or self.config.use_canon_a
-        if (self.config.use_ssmax or need_doc_lags) and past_key_values is None:
+        if doc_pos is None and (self.config.use_ssmax or need_doc_lags) and past_key_values is None:
             b_sz, t_seq = input_ids.shape
             if attn_mask is not None and t_seq > 1:
                 # Packed multi-document sequence: compute exact intra-document position from BOS (id=1)

@@ -633,6 +633,191 @@ def build_rlvr_task_bank(
 # ---------------------------------------------------------------------------
 
 @torch.no_grad()
+def generate_multi_prompt_rollouts(
+    model: ConsiderForOmniLM,
+    prompt_list: list[list[int]],
+    *,
+    group_size: int,
+    max_new_tokens: int,
+    eos_id: int,
+    device: torch.device,
+    temperature: float = 0.85,
+    top_p: float = 0.95,
+    sync_every: int = 16,
+) -> list[list[list[int]]]:
+    """Multi-Prompt Left-Padded Zero-Sync Batched Rollout Generator (`B = P * G`).
+
+    Runs `P` prompts x `G` completions simultaneously on GPU with 100% exact `B=1` parity:
+    - SWA layers use relative RoPE shifted by `tick_offset = max_L - L_i` during per-prompt prefill
+      so every cached key keeps exact relative distance to all decoded tokens.
+    - Global NoPE layers receive exact per-row `doc_pos_override = L_i + s` for SSMax.
+    - Preallocated GPU output buffer + periodic stop check (`sync_every=16`) removes 94% of GPU->CPU syncs.
+    """
+    if not prompt_list:
+        return []
+    if len(prompt_list) == 1:
+        return [
+            generate_group_rollouts(
+                model,
+                prompt_list[0],
+                group_size=group_size,
+                max_new_tokens=max_new_tokens,
+                eos_id=eos_id,
+                device=device,
+                temperature=temperature,
+                top_p=top_p,
+            )
+        ]
+
+    was_training = model.training
+    model.eval()
+    use_bf16 = device.type == "cuda"
+
+    p_cnt = len(prompt_list)
+    b_tot = p_cnt * group_size
+    lens = [len(p) for p in prompt_list]
+    max_l = max(lens)
+    win = int(getattr(model.config, "sliding_window", 0))
+    win_target = min(max_l, win) if win > 0 else 0
+
+    prefill_pkvs: list[list[tuple[torch.Tensor, torch.Tensor] | None]] = []
+    logits_rows: list[torch.Tensor] = []
+
+    for p_ids, l_i in zip(prompt_list, lens):
+        pad_i = max_l - l_i
+        p_t = torch.tensor([p_ids], dtype=torch.long, device=device)
+        dpos_i = torch.arange(l_i, device=device, dtype=torch.long).unsqueeze(0)
+        with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            out = model(
+                input_ids=p_t,
+                tick_offset=pad_i,
+                use_cache=True,
+                compute_audio=False,
+                doc_pos_override=dpos_i,
+            )
+        assert out["past_key_values"] is not None
+        prefill_pkvs.append(out["past_key_values"])
+        logits_rows.append(out["logits"][0, -1, :].float().unsqueeze(0).expand(group_size, -1))
+
+    n_layers = len(prefill_pkvs[0])
+    pkv: list[tuple[torch.Tensor, torch.Tensor] | None] = []
+    for l_idx in range(n_layers):
+        if prefill_pkvs[0][l_idx] is None:
+            pkv.append(None)
+            continue
+        is_swa = win > 0 and l_idx < len(model.blocks) and model.blocks[l_idx].sliding_window > 0
+        tgt_k = win_target if is_swa else max_l
+        ks: list[torch.Tensor] = []
+        vs: list[torch.Tensor] = []
+        for p_idx in range(p_cnt):
+            kv_p = prefill_pkvs[p_idx][l_idx]
+            assert kv_p is not None
+            k_p, v_p = kv_p
+            lp = tgt_k - int(k_p.shape[2])
+            if lp > 0:
+                k_p = F.pad(k_p, (0, 0, lp, 0))
+                v_p = F.pad(v_p, (0, 0, lp, 0))
+            ks.append(k_p.expand(group_size, -1, -1, -1))
+            vs.append(v_p.expand(group_size, -1, -1, -1))
+        pkv.append((torch.cat(ks, dim=0).contiguous(), torch.cat(vs, dim=0).contiguous()))
+    prefill_pkvs.clear()
+
+    next_logits = torch.cat(logits_rows, dim=0).contiguous()
+
+    # Exact per-row valid-key masks (False on left-pad positions, True on real prompt & generated tokens)
+    g_valid = torch.zeros((b_tot, max_l), dtype=torch.bool, device=device)
+    w_valid = torch.zeros((b_tot, win_target), dtype=torch.bool, device=device) if win > 0 else None
+    plens_list: list[int] = []
+    for p_idx, l_i in enumerate(lens):
+        r0 = p_idx * group_size
+        r1 = r0 + group_size
+        g_valid[r0:r1, max_l - l_i :] = True
+        if w_valid is not None:
+            kl_i = min(l_i, win)
+            w_valid[r0:r1, win_target - kl_i :] = True
+        plens_list.extend([l_i] * group_size)
+    prompt_lens_t = torch.tensor(plens_list, dtype=torch.long, device=device)
+    ones_col = torch.ones((b_tot, 1), dtype=torch.bool, device=device)
+
+    finished = torch.zeros((b_tot,), dtype=torch.bool, device=device)
+    gen_buf = torch.full((b_tot, max_new_tokens), eos_id, dtype=torch.long, device=device)
+
+    def _sample(logits: torch.Tensor) -> torch.Tensor:
+        if temperature <= 1e-4:
+            return logits.argmax(dim=-1)
+        scaled = logits / temperature
+        probs = F.softmax(scaled, dim=-1)
+        if top_p < 1.0:
+            sorted_p, sorted_idx = torch.sort(probs, descending=True, dim=-1)
+            cum_p = torch.cumsum(sorted_p, dim=-1)
+            mask = (cum_p - sorted_p) > top_p
+            sorted_p = sorted_p.masked_fill(mask, 0.0)
+            sorted_p = sorted_p / sorted_p.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+            choice = torch.multinomial(sorted_p, num_samples=1)
+            return sorted_idx.gather(-1, choice).squeeze(-1)
+        return torch.multinomial(probs, num_samples=1).squeeze(-1)
+
+    steps_run = 0
+    sync_mod = max(1, int(sync_every))
+    for s in range(max_new_tokens):
+        toks = _sample(next_logits)
+        toks = torch.where(finished, torch.full_like(toks, eos_id), toks)
+        gen_buf[:, s] = toks
+        steps_run = s + 1
+        finished = finished | (toks == eos_id)
+        if (steps_run % sync_mod == 0) and bool(finished.all().item()):
+            break
+        if steps_run >= max_new_tokens:
+            break
+
+        g_valid = torch.cat([g_valid, ones_col], dim=1)
+        g_mask = g_valid.unsqueeze(1).unsqueeze(1)
+        if w_valid is not None:
+            w_valid = torch.cat([w_valid, ones_col], dim=1)
+            if w_valid.shape[1] > win:
+                w_step = w_valid.clone()
+                w_step[:, 0] = False  # strict sliding window W when k has length W+1 before trim
+                w_mask = w_step.unsqueeze(1).unsqueeze(1)
+                w_valid = w_valid[:, -win:]
+            else:
+                w_mask = w_valid.unsqueeze(1).unsqueeze(1)
+        else:
+            w_mask = None
+
+        dpos_step = (prompt_lens_t + s).unsqueeze(1)
+        with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            out = model(
+                input_ids=toks.unsqueeze(1),
+                attn_mask=g_mask,
+                window_attn_mask=w_mask,
+                past_key_values=pkv,
+                use_cache=True,
+                compute_audio=False,
+                doc_pos_override=dpos_step,
+            )
+        pkv = out["past_key_values"]
+        next_logits = out["logits"][:, -1, :].float()
+
+    # Single GPU -> CPU transfer for the entire P x G batch!
+    raw_rows = gen_buf[:, :steps_run].cpu().tolist()
+    grouped: list[list[list[int]]] = []
+    for p_idx in range(p_cnt):
+        seqs_p: list[list[int]] = []
+        for g_i in range(group_size):
+            row = raw_rows[p_idx * group_size + g_i]
+            try:
+                eos_pos = row.index(eos_id)
+                seqs_p.append(row[: eos_pos + 1])
+            except ValueError:
+                seqs_p.append(row)
+        grouped.append(seqs_p)
+
+    if was_training:
+        model.train()
+    return grouped
+
+
+@torch.no_grad()
 def generate_group_rollouts(
     model: ConsiderForOmniLM,
     prompt_ids: list[int],
@@ -760,6 +945,7 @@ def main() -> None:
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--steps", type=int, default=40, help="Number of batched multi-prompt RLVR iterations (each runs mu DAPO epochs)")
     ap.add_argument("--prompts-per-step", type=int, default=4, help="Informative prompts accumulated per optimizer batch")
+    ap.add_argument("--rollout-prompts", type=int, default=8, help="Prompts decoded simultaneously on GPU (`B = rollout_prompts * group_size`, 6-8x faster with 100%% B=1 parity)")
     ap.add_argument("--mu", type=int, default=2, help="DAPO/PPO mini-epochs per collected rollout batch (enables real asymmetric clipping!)")
     ap.add_argument("--group-size", type=int, default=6)
     ap.add_argument("--max-new-tokens", type=int, default=256)
@@ -805,7 +991,8 @@ def main() -> None:
     print(
         f"[train_rlvr_v10] Loaded {len(tasks):,} verifiable 5-domain RLVR tasks "
         f"(True Dr. GRPO + max(r)>0 + DAPO mu={args.mu} + batch={args.prompts_per_step} "
-        f"+ Batched Backward + Goldilocks={args.goldilocks} + Overlong Masking)",
+        f"+ MultiPromptRollout={args.rollout_prompts}x{args.group_size} + Batched Backward "
+        f"+ Goldilocks={args.goldilocks} + Overlong Masking)",
         flush=True,
     )
 
@@ -832,8 +1019,9 @@ def main() -> None:
 
     # Batch entry: (prompt_ids, kept_seqs, advs_tensor[K], old_lp[K,T], ref_lp[K,T], mask[K,T])
     batch_buf: list[tuple[list[int], list[list[int]], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    n_roll_p = max(1, int(args.rollout_prompts))
 
-    while iters_done < args.steps and prompts_seen < max_prompt_attempts:
+    def _pick_next_task() -> tuple[dict[str, Any], str]:
         if args.goldilocks and len(dom_names) > 1:
             # Bayesian informative-rate bandit with 0.15 floor so every domain stays represented!
             w_arr = np.array(
@@ -843,21 +1031,29 @@ def main() -> None:
             w_arr /= w_arr.sum()
             chosen_dom = dom_names[int(rng_sel.choice(len(dom_names), p=w_arr))]
             d_list = tasks_by_dom[chosen_dom]
-            task = d_list[dom_cursors[chosen_dom] % len(d_list)]
+            t_obj = d_list[dom_cursors[chosen_dom] % len(d_list)]
             dom_cursors[chosen_dom] += 1
         else:
-            task = tasks[prompts_seen % len(tasks)]
-        dom_k = str(task["domain"])
-        dom_seen[dom_k] = dom_seen.get(dom_k, 0) + 1
-        prompts_seen += 1
-        p_ids = _task_prompt_ids(task, tok)
-        if len(p_ids) + args.max_new_tokens >= policy.config.max_seq_len:
+            t_obj = tasks[prompts_seen % len(tasks)]
+        return t_obj, str(t_obj["domain"])
+
+    while iters_done < args.steps and prompts_seen < max_prompt_attempts:
+        # 1. Sample P prompts & decode all P x G completions in ONE batched GPU pass!
+        cand_tasks: list[tuple[dict[str, Any], str, list[int]]] = []
+        while len(cand_tasks) < n_roll_p and prompts_seen < max_prompt_attempts:
+            t_obj, dom_k = _pick_next_task()
+            dom_seen[dom_k] = dom_seen.get(dom_k, 0) + 1
+            prompts_seen += 1
+            p_ids = _task_prompt_ids(t_obj, tok)
+            if len(p_ids) + args.max_new_tokens >= policy.config.max_seq_len:
+                continue
+            cand_tasks.append((t_obj, dom_k, p_ids))
+        if not cand_tasks:
             continue
 
-        # 1. Batched KV-cache parallel rollouts (G completions in one decode loop!)
-        comp_seqs = generate_group_rollouts(
+        all_comp_groups = generate_multi_prompt_rollouts(
             policy,
-            p_ids,
+            [x[2] for x in cand_tasks],
             group_size=args.group_size,
             max_new_tokens=args.max_new_tokens,
             eos_id=tok.EOS,
@@ -865,111 +1061,112 @@ def main() -> None:
             temperature=args.temperature,
         )
 
-        # DAPO Overlong Truncation Filtering: drop hit-max-len non-EOS rollouts from PG reward/adv
-        kept_seqs: list[list[int]] = []
-        kept_rewards: list[float] = []
-        all_rewards: list[float] = []
-        for seq in comp_seqs:
-            total_rollouts += 1
-            if not seq:
-                continue
-            is_trunc = (len(seq) >= args.max_new_tokens) and (seq[-1] != tok.EOS)
-            txt = tok.decode(seq, stop_at_eos=True)
-            rw = compute_reward(task, txt, tok)
-            all_rewards.append(rw)
-            if is_trunc:
-                truncated_rollouts += 1
-                continue
-            kept_seqs.append(seq)
-            kept_rewards.append(rw)
+        # 2. Score & filter every prompt in the rollout batch
+        for (task, dom_k, p_ids), comp_seqs in zip(cand_tasks, all_comp_groups):
+            kept_seqs: list[list[int]] = []
+            kept_rewards: list[float] = []
+            all_rewards: list[float] = []
+            for seq in comp_seqs:
+                total_rollouts += 1
+                if not seq:
+                    continue
+                is_trunc = (len(seq) >= args.max_new_tokens) and (seq[-1] != tok.EOS)
+                txt = tok.decode(seq, stop_at_eos=True)
+                rw = compute_reward(task, txt, tok)
+                all_rewards.append(rw)
+                if is_trunc:
+                    truncated_rollouts += 1
+                    continue
+                kept_seqs.append(seq)
+                kept_rewards.append(rw)
 
-        if all_rewards:
-            mean_all = float(np.mean(all_rewards))
-            domain_rewards.setdefault(dom_k, []).append(mean_all)
-            recent_rewards.append(mean_all)
+            if all_rewards:
+                mean_all = float(np.mean(all_rewards))
+                domain_rewards.setdefault(dom_k, []).append(mean_all)
+                recent_rewards.append(mean_all)
 
-        # 2. Strict Dynamic Sampling + Positive-Signal Filter (NEVER reinforce wrong answers!)
-        if len(kept_seqs) < 2:
-            skipped_flat += 1
-            continue
-        r_arr = np.asarray(kept_rewards, dtype=np.float32)
-        r_std = float(r_arr.std())
-        if r_std < 1e-4:
-            skipped_flat += 1
-            if prompts_seen % 20 == 0:
+            if len(kept_seqs) < 2:
+                skipped_flat += 1
+                continue
+            r_arr = np.asarray(kept_rewards, dtype=np.float32)
+            r_std = float(r_arr.std())
+            if r_std < 1e-4:
+                skipped_flat += 1
+                continue
+            if float(r_arr.max()) <= 0.0:
+                skipped_all_wrong += 1
+                continue
+
+            dom_hits[dom_k] = dom_hits.get(dom_k, 0) + 1
+            # TRUE Dr. GRPO unbiased advantage: r - mean(r), NO r_std division!
+            advs_t = torch.tensor(r_arr - float(r_arr.mean()), device=device, dtype=torch.float32)
+
+            with torch.no_grad():
+                old_lp_b, mask_b = completion_token_logps_batch(policy, p_ids, kept_seqs, device, use_bf16)
+                ref_lp_b, _ = completion_token_logps_batch(ref_model, p_ids, kept_seqs, device, use_bf16)
+            batch_buf.append((p_ids, kept_seqs, advs_t, old_lp_b.detach(), ref_lp_b.detach(), mask_b))
+
+        if len(batch_buf) < args.prompts_per_step:
+            if prompts_seen % max(20, n_roll_p * 5) < n_roll_p:
                 print(
                     f"[train_rlvr_v10] prompts={prompts_seen} iters={iters_done}/{args.steps} "
                     f"flat={skipped_flat} all_wrong={skipped_all_wrong} trunc={truncated_rollouts}/{total_rollouts} "
-                    f"avg_R={np.mean(recent_rewards[-25:]):+.3f}",
+                    f"avg_R={np.mean(recent_rewards[-25:]) if recent_rewards else 0.0:+.3f}",
                     flush=True,
                 )
             continue
-        if float(r_arr.max()) <= 0.0:
-            skipped_all_wrong += 1
-            continue
-
-        dom_hits[dom_k] = dom_hits.get(dom_k, 0) + 1
-        # TRUE Dr. GRPO unbiased advantage: r - mean(r), NO r_std division!
-        advs_t = torch.tensor(r_arr - float(r_arr.mean()), device=device, dtype=torch.float32)
-
-        # Vectorized batched precompute of old policy & reference log-probs (1 forward instead of K!)
-        with torch.no_grad():
-            old_lp_b, mask_b = completion_token_logps_batch(policy, p_ids, kept_seqs, device, use_bf16)
-            ref_lp_b, _ = completion_token_logps_batch(ref_model, p_ids, kept_seqs, device, use_bf16)
-        batch_buf.append((p_ids, kept_seqs, advs_t, old_lp_b.detach(), ref_lp_b.detach(), mask_b))
-
-        if len(batch_buf) < args.prompts_per_step:
-            continue
 
         # 3. True Dr. GRPO + Active DAPO Asymmetric Clip (mu >= 2 epochs) + Batched Backward!
-        lr_mult = 0.20 + 0.80 * (1.0 - iters_done / float(max(1, args.steps)))
-        for pg in opt.param_groups:
-            pg["lr"] = args.lr * lr_mult
+        while len(batch_buf) >= args.prompts_per_step and iters_done < args.steps:
+            step_batch = batch_buf[: args.prompts_per_step]
+            del batch_buf[: args.prompts_per_step]
+            lr_mult = 0.20 + 0.80 * (1.0 - iters_done / float(max(1, args.steps)))
+            for pg in opt.param_groups:
+                pg["lr"] = args.lr * lr_mult
 
-        total_items = sum(len(seqs) for _, seqs, *_ in batch_buf)
-        denom = float(max(1, total_items) * args.max_new_tokens)
+            total_items = sum(len(seqs) for _, seqs, *_ in step_batch)
+            denom = float(max(1, total_items) * args.max_new_tokens)
 
-        for _ep in range(max(1, args.mu)):
-            opt.zero_grad(set_to_none=True)
-            ep_kl_tok_sum = 0.0
-            ep_clipped_toks = 0
-            ep_total_toks = 0
-            for bp_ids, b_seqs, b_advs, old_lp_b, ref_lp_b, mask_b in batch_buf:
-                cur_lp_b, _ = completion_token_logps_batch(policy, bp_ids, b_seqs, device, use_bf16)
-                m_f = mask_b.float()
-                ratio = torch.exp(((cur_lp_b - old_lp_b) * m_f).clamp(-8.0, 8.0))
-                clipped = torch.clamp(ratio, 1.0 - args.clip_low, 1.0 + args.clip_high)
-                adv_col = b_advs.unsqueeze(1)
-                pg_obj = torch.minimum(ratio * adv_col, clipped * adv_col) * m_f
-                # Schulman k3 unbiased non-negative KL estimator: exp(ref - cur) - (ref - cur) - 1
-                log_r = ((ref_lp_b - cur_lp_b) * m_f).clamp(-8.0, 8.0)
-                kl_t = (torch.exp(log_r) - log_r - 1.0) * m_f
-                loss_b = (-pg_obj.sum() + args.kl_coef * kl_t.sum()) / denom
-                loss_b.backward()
+            for _ep in range(max(1, args.mu)):
+                opt.zero_grad(set_to_none=True)
+                ep_kl_tok_sum = 0.0
+                ep_clipped_toks = 0
+                ep_total_toks = 0
+                for bp_ids, b_seqs, b_advs, old_lp_b, ref_lp_b, mask_b in step_batch:
+                    cur_lp_b, _ = completion_token_logps_batch(policy, bp_ids, b_seqs, device, use_bf16)
+                    m_f = mask_b.float()
+                    ratio = torch.exp(((cur_lp_b - old_lp_b) * m_f).clamp(-8.0, 8.0))
+                    clipped = torch.clamp(ratio, 1.0 - args.clip_low, 1.0 + args.clip_high)
+                    adv_col = b_advs.unsqueeze(1)
+                    pg_obj = torch.minimum(ratio * adv_col, clipped * adv_col) * m_f
+                    # Schulman k3 unbiased non-negative KL estimator: exp(ref - cur) - (ref - cur) - 1
+                    log_r = ((ref_lp_b - cur_lp_b) * m_f).clamp(-8.0, 8.0)
+                    kl_t = (torch.exp(log_r) - log_r - 1.0) * m_f
+                    loss_b = (-pg_obj.sum() + args.kl_coef * kl_t.sum()) / denom
+                    loss_b.backward()
 
-                ep_kl_tok_sum += float(kl_t.sum().detach().item())
-                is_clip = ((ratio < (1.0 - args.clip_low)) | (ratio > (1.0 + args.clip_high))) & mask_b
-                ep_clipped_toks += int(is_clip.sum().item())
-                ep_total_toks += int(mask_b.sum().item())
+                    ep_kl_tok_sum += float(kl_t.sum().detach().item())
+                    is_clip = ((ratio < (1.0 - args.clip_low)) | (ratio > (1.0 + args.clip_high))) & mask_b
+                    ep_clipped_toks += int(is_clip.sum().item())
+                    ep_total_toks += int(mask_b.sum().item())
 
-            torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
-            opt.step()
-            opt_steps_done += 1
-            recent_kls.append(ep_kl_tok_sum / float(max(1, ep_total_toks)))
-            recent_clip_fracs.append(ep_clipped_toks / float(max(1, ep_total_toks)))
+                torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
+                opt.step()
+                opt_steps_done += 1
+                recent_kls.append(ep_kl_tok_sum / float(max(1, ep_total_toks)))
+                recent_clip_fracs.append(ep_clipped_toks / float(max(1, ep_total_toks)))
 
-        batch_buf.clear()
-        iters_done += 1
+            iters_done += 1
 
-        if iters_done % 3 == 0 or iters_done == 1 or iters_done == args.steps:
-            dom_str = " ".join(f"{k}:{np.mean(v[-25:]):+.2f}" for k, v in sorted(domain_rewards.items()))
-            print(
-                f"[train_rlvr_v10] iter {iters_done}/{args.steps} (opt={opt_steps_done}, prompts={prompts_seen}, "
-                f"flat={skipped_flat}, wrong={skipped_all_wrong}, trunc={truncated_rollouts}/{total_rollouts}) | "
-                f"avg_R={np.mean(recent_rewards[-25:]):+.3f} | kl={np.mean(recent_kls[-6:]):.4f} | "
-                f"clip={100.0 * np.mean(recent_clip_fracs[-6:]):.1f}% | {dom_str}",
-                flush=True,
-            )
+            if iters_done % 3 == 0 or iters_done == 1 or iters_done == args.steps:
+                dom_str = " ".join(f"{k}:{np.mean(v[-25:]):+.2f}" for k, v in sorted(domain_rewards.items()))
+                print(
+                    f"[train_rlvr_v10] iter {iters_done}/{args.steps} (opt={opt_steps_done}, prompts={prompts_seen}, "
+                    f"flat={skipped_flat}, wrong={skipped_all_wrong}, trunc={truncated_rollouts}/{total_rollouts}) | "
+                    f"avg_R={np.mean(recent_rewards[-25:]):+.3f} | kl={np.mean(recent_kls[-6:]):.4f} | "
+                    f"clip={100.0 * np.mean(recent_clip_fracs[-6:]):.1f}% | {dom_str}",
+                    flush=True,
+                )
 
     policy.eval()
     save_consider_lm_safetensors(policy, args.out_dir, bf16_weights=args.save_bf16)

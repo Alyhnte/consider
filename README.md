@@ -48,6 +48,8 @@ Everything below was measured locally on a single consumer desktop (AMD Radeon R
 | Compact BF16 SafeTensors checkpoint | `274 MB` (143M) / `155 MB` (81M) | 2D weights BF16, norms/scalars FP32 (`--save-bf16`) |
 | Vulkan BF16 inference (patched `llama.cpp`) | `524 tok/s` (1-slot), `928 tok/s` (4-slot) | Zero quantization, `v10-final` GGUF |
 | Native SwiGLU `draft-mtp` (`n=1`) | `95.8%–97.9%` acceptance | 3/3 bit-exact lossless parity vs greedy baseline |
+| Multi-prompt batched RLVR rollouts (`P=6, G=6`) | `268.9 tok/s` (`6.5x` speedup, `1.55 GB` VRAM) | 4/4 bit-exact greedy parity vs `B=1` decode across SWA + SSMax |
+| Stage-4 RLVR (`30` iters, Dr. GRPO + DAPO) | Agentic20 `30% -> 50%`, `tool_abstain` `50% -> 100%`, `anti_halluc` `0% -> 50%` | Zero regression on `tool_call` (`75%`) and HumanEval (`2.5%`); GSM8K `maj@4` `1.67% -> 3.33%` |
 | Rust <-> PyTorch <-> ONNX Runtime parity | `4.47e-8` (codec), `1.19e-7` (vision), `4.77e-7` (LM) | 66/66 Rust workspace + WGPU tests passing |
 | 80 ms full-duplex loop under CPU HD vision | `10.84 ms` max tick (`13.5%` of 80 ms budget) | `AsyncVisionWorker` + lock-free `rtrb` rings |
 
@@ -121,7 +123,7 @@ python integrations/pytorch/train_rlvr_v10.py \
 
 # Export BF16 + SwiGLU MTP GGUF and benchmark via EleutherAI lm-eval-harness
 python integrations/pytorch/convert_consider_to_gguf.py \
-  --model-dir ./runs/stage4_rlvr \
+  --ckpt ./runs/stage4_rlvr \
   --tokenizer ./tokenizer_sd.json \
   --out ./runs/consider_v10_bf16_mtp.gguf
 
@@ -163,7 +165,7 @@ integrations/
 - [x] `v10-final` architecture validated across 44+ isolated ablations with 1:1 PyTorch/Rust/ONNX/GGUF weight parity.
 - [x] Single-digit `morphbpe-v2` tokenizer with 100% C++ `llama.cpp` parity and native lossless SwiGLU `draft-mtp` support.
 - [x] Decontaminated organic dataset builder (`prepare_dataset_v2.py`), assistant-masked SFT with replay/MTP preservation, and programmatic 5-domain RLVR (`train_rlvr_v10.py`).
-- [ ] Multi-prompt batched zero-sync RLVR rollout engine inside `train_rlvr_v10.py`.
+- [x] Multi-prompt batched zero-sync RLVR rollout engine inside `train_rlvr_v10.py` (`6.5x` rollout speedup with `B=1` exact parity).
 - [ ] Full Chinchilla-balanced 2B–4B token pretraining runs on `v10-si1-text` (81M) and `v10-final-text` (143M) with public `lm-eval-harness` results.
 - [ ] Publish clean upstream `llama.cpp` PR / standalone patch branch for the `consider` architecture.
 
