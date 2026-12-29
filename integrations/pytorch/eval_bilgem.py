@@ -33,8 +33,12 @@ class PyMorphBpeTokenizer:
     """Exact 1:1 Python mirror of Rust `cognitive-tokenizer` (`morphbpe-v1`) for evaluation & generation."""
 
     BYTE_OFFSET = 12
+    PAD = 0
     BOS = 1
     EOS = 2
+    USER = 3
+    AGENT = 4
+    INNER = 5
 
     def __init__(self, path: Path) -> None:
         data = json.loads(path.read_text(encoding="utf-8-sig"))

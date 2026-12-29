@@ -567,7 +567,7 @@ def build_optimizers(
     )
     all_nodecay_cuda = len(adam_nodecay) > 0 and all(p.is_cuda for p in adam_nodecay)
     if cautious_wd:
-        # Exact CautiousAdamW on decay groups (36 params) + single fused AdamW kernel on 180 wd=0.0 nodecay params!
+        # Exact CautiousAdamW on decay groups + single fused AdamW kernel on wd=0.0 nodecay params
         decay_groups: list[dict[str, Any]] = []
         if adam_decay:
             decay_groups.append({"params": adam_decay, "weight_decay": weight_decay})
@@ -658,6 +658,13 @@ def load_val_sequences(
     return seqs
 
 
+def count_val_target_bytes(tok: PyMorphBpeTokenizer, val_seqs: list[list[int]]) -> int:
+    total = 0
+    for chunk in val_seqs:
+        total += len(tok.decode([t for t in chunk[1:] if t not in (tok.BOS, tok.EOS, 0)]).encode("utf-8"))
+    return max(1, total)
+
+
 @torch.no_grad()
 def evaluate_val_loss(
     model: ConsiderForOmniLM,
@@ -666,9 +673,10 @@ def evaluate_val_loss(
     use_bf16: bool,
     doc_mask: bool,
     num_core_loops: int | None = None,
-) -> tuple[float, float]:
+    val_bytes: int = 0,
+) -> tuple[float, float, float]:
     if not val_seqs:
-        return float("nan"), float("nan")
+        return float("nan"), float("nan"), float("nan")
     was_training = model.training
     model.eval()
     nll_sum = 0.0
@@ -696,7 +704,8 @@ def evaluate_val_loss(
     if was_training:
         model.train()
     avg_nll = nll_sum / max(1, tok_cnt)
-    return avg_nll, math.exp(min(avg_nll, 20.0))
+    bpb = (nll_sum / math.log(2.0)) / float(val_bytes) if val_bytes > 0 else float("nan")
+    return avg_nll, math.exp(min(avg_nll, 20.0)), bpb
 
 
 def build_assistant_masked_sft_pack(
@@ -706,14 +715,23 @@ def build_assistant_masked_sft_pack(
     marker: str = "### Solution / Reasoning\n",
     max_docs: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Packs SFT examples into fixed `(N, seq_len)` `(inputs, labels)` arrays where prompt
-    tokens are masked with `-100` so loss applies ONLY to the assistant response + `<|eos|>`."""
+    """Packs single-turn AND multi-turn agentic/tool-use SFT examples into fixed `(N, seq_len)`
+    `(inputs, labels)` arrays with ZERO silent truncation (drops rows > `seq_len`):
+      - Multi-turn `turns` JSONL (`role` in `{system, user, tool, assistant}`): masks ALL
+        `system`, `user`, and `tool` (`<tool_response>`) tokens with `-100`; computes loss
+        STRICTLY on `assistant` tokens (`<think>`, `<tool_call>`, final answer) + `<|eos|>`.
+      - Single-turn `text` JSONL: masks everything up to `marker` with `-100`; loss applies
+        strictly to assistant response + `<|eos|>`.
+    """
     in_blocks: list[list[int]] = []
     lb_blocks: list[list[int]] = []
     cur_in: list[int] = []
     cur_lb: list[int] = []
 
     kept = 0
+    skipped_too_long = 0
+    multiturn_kept = 0
+
     with sft_jsonl.open("r", encoding="utf-8-sig") as f:
         for line in f:
             if max_docs > 0 and kept >= max_docs:
@@ -721,30 +739,77 @@ def build_assistant_masked_sft_pack(
             line = line.strip()
             if not line:
                 continue
-            text = json.loads(line).get("text", "")
-            pos = text.find(marker)
-            if pos < 0:
-                continue
-            prompt_str = text[: pos + len(marker)]
-            ans_str = text[pos + len(marker) :].strip()
-            if len(ans_str) < 8:
-                continue
-            p_ids = [tok.BOS] + tok.encode(prompt_str)
-            a_ids = tok.encode(ans_str) + [tok.EOS]
-            full = p_ids + a_ids
-            if len(full) > seq_len + 1:
-                full = full[: seq_len + 1]
-                ans_start = min(len(p_ids), len(full))
+            rec = json.loads(line)
+            turns = rec.get("turns")
+
+            full: list[int] = []
+            loss_mask: list[bool] = []  # True iff token at index i is a supervised assistant target
+
+            if isinstance(turns, list) and len(turns) >= 2:
+                full.append(tok.BOS)
+                loss_mask.append(False)
+                has_asst = False
+                for t_idx, turn in enumerate(turns):
+                    role = str(turn.get("role") or "").strip().lower()
+                    content = str(turn.get("content") or "").strip()
+                    if not content:
+                        continue
+                    if role == "system":
+                        seg = tok.encode(f"<|system|>\n{content}\n")
+                        full.extend(seg)
+                        loss_mask.extend([False] * len(seg))
+                    elif role in ("user", "human"):
+                        prefix_ids = [tok.USER] + tok.encode("\n")
+                        body_ids = tok.encode(f"{content}\n")
+                        full.extend(prefix_ids + body_ids)
+                        loss_mask.extend([False] * (len(prefix_ids) + len(body_ids)))
+                    elif role in ("tool", "tool_response", "observation"):
+                        seg = tok.encode(f"<tool_response>{content}</tool_response>\n")
+                        full.extend(seg)
+                        loss_mask.extend([False] * len(seg))
+                    elif role in ("assistant", "agent", "model"):
+                        prefix_ids = [tok.AGENT] + tok.encode("\n")
+                        is_last_turn = t_idx == len(turns) - 1
+                        body_ids = tok.encode(content) + ([tok.EOS] if is_last_turn else tok.encode("\n"))
+                        full.extend(prefix_ids)
+                        loss_mask.extend([False] * len(prefix_ids))
+                        full.extend(body_ids)
+                        loss_mask.extend([True] * len(body_ids))
+                        has_asst = True
+                if not has_asst:
+                    continue
+                if full[-1] != tok.EOS:
+                    full.append(tok.EOS)
+                    loss_mask.append(True)
+                if len(full) > seq_len + 1:
+                    # ZERO silent truncation for verified math/code/tool-call SFT!
+                    skipped_too_long += 1
+                    continue
+                multiturn_kept += 1
             else:
-                ans_start = len(p_ids)
-            if ans_start >= len(full) - 1:
+                text = str(rec.get("text") or "")
+                pos = text.find(marker)
+                if pos < 0:
+                    continue
+                prompt_str = text[: pos + len(marker)]
+                ans_str = text[pos + len(marker) :].strip()
+                if len(ans_str) < 4:
+                    continue
+                p_ids = [tok.BOS] + tok.encode(prompt_str)
+                a_ids = tok.encode(ans_str) + [tok.EOS]
+                full = p_ids + a_ids
+                if len(full) > seq_len + 1:
+                    skipped_too_long += 1
+                    continue
+                loss_mask = [False] * len(p_ids) + [True] * len(a_ids)
+
+            if len(full) < 3 or not any(loss_mask[1:]):
                 continue
 
             # For next-token prediction: input=full[:-1], target=full[1:]
-            # Mask target positions corresponding to prompt tokens (target index < ans_start - 1)
             ex_in = full[:-1]
             ex_lb = [
-                (-100 if j < ans_start - 1 else full[j + 1])
+                (full[j + 1] if loss_mask[j + 1] else -100)
                 for j in range(len(ex_in))
             ]
 
@@ -768,7 +833,8 @@ def build_assistant_masked_sft_pack(
         lb_blocks.append(cur_lb)
 
     print(
-        f"[train_slm_v2] Packed {kept:,} assistant-masked SFT docs -> {len(in_blocks):,} blocks of len={seq_len}",
+        f"[train_slm_v2] Packed {kept:,} assistant-masked SFT docs (multi-turn={multiturn_kept:,}, "
+        f"dropped_over_seqlen={skipped_too_long:,}) -> {len(in_blocks):,} blocks of len={seq_len}",
         flush=True,
     )
     return (
@@ -790,34 +856,37 @@ def main() -> None:
     parser.add_argument("--val-seqs", type=int, default=48)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--resume", type=Path, default=None)
-    parser.add_argument("--preset", type=str, default="mini-v2")
-    parser.add_argument("--optimizer", type=str, default="muon", choices=["muon", "normuon", "spectral_normuon", "adamw"])
-    parser.add_argument("--schedule", type=str, default="wsd", choices=["wsd", "wsd_sqrt", "wsd_linear", "cosine"])
+    parser.add_argument("--preset", type=str, default="v10-final")
+    parser.add_argument("--optimizer", type=str, default="normuon", choices=["muon", "normuon", "spectral_normuon", "adamw"])
+    parser.add_argument("--schedule", type=str, default="wsd_linear", choices=["wsd", "wsd_sqrt", "wsd_linear", "cosine"])
     parser.add_argument("--steps", type=int, default=1000)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--seq-len", type=int, default=512)
     parser.add_argument("--lr", type=float, default=6e-4)
     parser.add_argument("--muon-lr", type=float, default=0.0, help="Explicit Muon/SpectralMuPNorMuon base LR (overrides lr*muon_lr_mult when > 0)")
-    parser.add_argument("--muon-lr-mult", type=float, default=8.0, help="Muon LR = lr * muon_lr_mult")
-    parser.add_argument("--muon-wd", type=float, default=0.01, help="Weight decay for Muon/NorMuon 2D hidden matrices")
+    parser.add_argument("--muon-lr-mult", type=float, default=6.0, help="Muon LR = lr * muon_lr_mult (v10-final default: 6.0)")
+    parser.add_argument("--muon-wd", type=float, default=0.1, help="Weight decay for Muon/NorMuon 2D hidden matrices (v10-final default: 0.1)")
     parser.add_argument("--weight-decay", type=float, default=0.1)
-    parser.add_argument("--warmup-steps", type=int, default=100)
+    parser.add_argument("--warmup-steps", type=int, default=0, help="Explicit warmup steps (0 = auto warmup_frac * steps)")
+    parser.add_argument("--warmup-frac", type=float, default=0.10, help="Auto warmup fraction when --warmup-steps=0 (v10-final default: 0.10)")
     parser.add_argument("--decay-frac", type=float, default=0.20)
+    parser.add_argument("--min-lr-ratio", type=float, default=0.05, help="Final LR floor ratio at end of cooldown (default 0.05; 0.15 for long WSD+CMA)")
     parser.add_argument("--mtp-weight", type=float, default=0.25)
-    parser.add_argument("--mtp-kl-weight", type=float, default=0.0, help="MTP soft-KL weight kappa in (1-kappa)*CE + kappa*KL(sg(p1_{t+1})||p2_t)")
+    parser.add_argument("--mtp-kl-weight", type=float, default=0.25, help="MTP soft-KL weight kappa in (1-kappa)*CE + kappa*KL(sg(p1_{t+1})||p2_t) (v10-final default: 0.25)")
     parser.add_argument("--soft-mtp", action="store_true", help="MIT Soft-MTP (arXiv:2610.38331) zero-VRAM straight-through KL gradient recovery")
     parser.add_argument("--muon-gs", action="store_true", help="MuonGS (arXiv:2610.37647) Gram-Schmidt radial projection in Muon/NorMuon")
     parser.add_argument("--polar-switch", action="store_true", help="Use 2-circuit FP16 Polar Switch (PS2-55) orthogonalizer in Muon/NorMuon")
     parser.add_argument("--prefetch-batches", type=int, default=4, help="Background pinned-memory prefetch queue depth for token-cache streaming (0=sync)")
     parser.add_argument("--route-zero-init-adamw", action="store_true", help="Route zero-init 2D weights (reslorb_up) to AdamW instead of Polar Express")
-    parser.add_argument("--z-loss", type=float, default=0.0, help="OLMo Z-loss weight (e.g. 0, 1e-5, 1e-4)")
-    parser.add_argument("--cautious-wd", action="store_true", help="Enable Cautious Weight Decay in both Muon/NorMuon and AdamW")
+    parser.add_argument("--z-loss", type=float, default=1e-5, help="OLMo Z-loss weight (v10-final default: 1e-5)")
+    parser.add_argument("--cautious-wd", action=argparse.BooleanOptionalAction, default=True, help="Enable Cautious Weight Decay in Muon/NorMuon and AdamW (v10-final default: enabled)")
+    parser.add_argument("--mask-eos-target", action="store_true", help="Mask EOS->BOS transition targets with -100 during packed pretraining CE")
     parser.add_argument("--qk-gamma-cap", type=float, default=0.0, help="Optional cap on QK-Norm per-head gamma (only learnable logit-scale source under QK-Norm)")
     parser.add_argument("--loop-aux-weight", type=float, default=0.3, help="Pass-1 auxiliary CE weight when training with core_loops >= 2")
     parser.add_argument("--loop-delay-frac", type=float, default=0.0, help="Dory 2.0 Delayed Mixed-Depth: train at k=1 for first frac of steps, then enable looping")
     parser.add_argument("--depth-distill-weight", type=float, default=0.0, help="Dory 2.0 On-Policy Depth Distillation weight for KL(sg(p_tur2) || p_tur1)")
-    parser.add_argument("--chunked-ce", action="store_true", help="Pure-PyTorch Chunked Linear Cross-Entropy (saves ~85% logit VRAM on Windows ROCm)")
+    parser.add_argument("--chunked-ce", action="store_true", help="Pure-PyTorch Chunked Linear Cross-Entropy (saves ~85%% logit VRAM on Windows ROCm)")
     parser.add_argument("--ce-chunk-size", type=int, default=512)
     parser.add_argument("--ema-cooldown", action="store_true", help="Maintain EMA weight average during WSD cooldown")
     parser.add_argument("--ema-decay", type=float, default=0.96)
@@ -833,6 +902,10 @@ def main() -> None:
 
     if args.token_cache is None and args.sft_jsonl is None:
         raise SystemExit("Provide either --token-cache (pretraining) or --sft-jsonl (assistant-masked SFT).")
+    if args.soft_mtp and not args.chunked_ce:
+        raise SystemExit("--soft-mtp requires --chunked-ce (cannot run in the non-chunked path).")
+    if args.warmup_steps <= 0:
+        args.warmup_steps = max(1, int(round(args.steps * args.warmup_frac)))
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -875,6 +948,19 @@ def main() -> None:
 
     model.use_grad_checkpointing = args.grad_ckpt
     model = model.to(device)
+    if args.soft_mtp:
+        if float(getattr(cfg, "logit_softcap", 0.0)) > 0.0:
+            print(
+                f"[train_slm_v2] Warning: --soft-mtp with logit_softcap={cfg.logit_softcap} yields an "
+                f"approximate KL gradient due to tanh Jacobian scaling (logged mtp= value is student CE).",
+                flush=True,
+            )
+        if args.mtp_kl_weight <= 0.0:
+            print(
+                "[train_slm_v2] Note: --soft-mtp with --mtp-kl-weight=0 uses kappa=1.0 "
+                "(pure KL gradient on mtp_hidden; logged mtp= value is student CE).",
+                flush=True,
+            )
     total_params = sum(p.numel() for p in {id(p): p for p in model.parameters()}.values())
     print(
         f"[train_slm_v2] device={device} ({torch.cuda.get_device_name(0) if use_bf16 else 'CPU'}) "
@@ -894,8 +980,12 @@ def main() -> None:
         if args.val_jsonl
         else []
     )
+    val_bytes = count_val_target_bytes(tok, val_seqs) if val_seqs else 0
     if val_seqs:
-        print(f"[train_slm_v2] Loaded {len(val_seqs)} held-out validation chunks (len={args.seq_len})", flush=True)
+        print(
+            f"[train_slm_v2] Loaded {len(val_seqs)} held-out validation chunks (len={args.seq_len}, bytes={val_bytes:,})",
+            flush=True,
+        )
 
     tokens = None
     chunk_perm = None
@@ -952,9 +1042,29 @@ def main() -> None:
                 saved_opts = ckpt.get("optimizers", [])
                 if len(saved_opts) == len(opts):
                     for (opt, _), sd in zip(opts, saved_opts):
+                        # Preserve fresh CLI hyperparameters (wd, momentum, cautious_wd, etc.)
+                        # so checkpoint param_groups cannot silently override current CLI flags.
+                        cli_pg_cfg = [
+                            {k: v for k, v in pg.items() if k != "params"}
+                            for pg in opt.param_groups
+                        ]
                         opt.load_state_dict(sd)
+                        if len(opt.param_groups) == len(cli_pg_cfg):
+                            for pg, cfg_dict in zip(opt.param_groups, cli_pg_cfg):
+                                pg.update(cfg_dict)
                     start_step = max(start_step, int(ckpt.get("step", 0)))
-                    print(f"[train_slm_v2] Restored optimizer states at step {start_step}", flush=True)
+                    print(
+                        f"[train_slm_v2] Restored optimizer states at step {start_step} "
+                        f"(preserved current CLI optimizer hyperparameters)",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[train_slm_v2] WARNING: optimizer count mismatch on resume "
+                        f"(checkpoint={len(saved_opts)} vs current={len(opts)}; e.g. --cautious-wd or "
+                        f"--optimizer changed). Optimizer states NOT restored; restarting optimizers fresh at step {start_step}!",
+                        flush=True,
+                    )
             except Exception as exc:
                 print(f"[train_slm_v2] Warning: could not restore optimizer_state.pt ({exc}); continuing from step {start_step}", flush=True)
 
@@ -981,8 +1091,10 @@ def main() -> None:
         flush=True,
     )
     t0 = time.perf_counter()
+    non_train_sec = 0.0
     last_val_loss = float("nan")
     last_val_ppl = float("nan")
+    last_val_bpb = float("nan")
 
     # Background pinned-memory prefetcher for token-cache pretraining (bit-identical chunk order!)
     prefetch_q: queue.Queue[torch.Tensor | None] | None = None
@@ -1010,7 +1122,14 @@ def main() -> None:
         threading.Thread(target=_prefetch_worker, daemon=True, name="tokbin-prefetch").start()
 
     for step in range(start_step, args.steps):
-        mult = lr_multiplier(step, args.steps, args.warmup_steps, args.schedule, decay_frac=args.decay_frac)
+        mult = lr_multiplier(
+            step,
+            args.steps,
+            args.warmup_steps,
+            args.schedule,
+            min_lr_ratio=args.min_lr_ratio,
+            decay_frac=args.decay_frac,
+        )
         for opt, base_lr in opts:
             for pg in opt.param_groups:
                 pg["lr"] = base_lr * mult
@@ -1045,7 +1164,9 @@ def main() -> None:
                     seq_t = torch.from_numpy(seq_rows).to(device, non_blocking=True)
                 in_t = seq_t[:, : args.seq_len]
                 tgt_t = seq_t[:, 1 : args.seq_len + 1]
-                mtp_next = tgt_t if cfg.use_mtp and args.mtp_weight > 0 else None
+                if args.mask_eos_target:
+                    tgt_t = tgt_t.masked_fill(in_t == tok.EOS, -100)
+                mtp_next = seq_t[:, 1 : args.seq_len + 1] if cfg.use_mtp and args.mtp_weight > 0 else None
                 mtp_tgt = seq_t[:, 2 : args.seq_len + 2] if mtp_next is not None else None
                 full_doc_ids = torch.cumsum((seq_t == tok.BOS).long(), dim=1) if mtp_next is not None else None
 
@@ -1111,7 +1232,7 @@ def main() -> None:
                             mtp_valid.zero_()
                         mtp_labels = mtp_tgt.masked_fill(~mtp_valid, -100)
                         if args.soft_mtp and t_len >= 3:
-                            mtp_loss = chunked_soft_mtp_loss(
+                            soft_mtp = chunked_soft_mtp_loss(
                                 out["hidden_states"][:, 1:, :],
                                 mtp_h[:, :-1, :],
                                 mtp_tgt[:, :-1],
@@ -1120,6 +1241,14 @@ def main() -> None:
                                 cap,
                                 chunk_size=args.ce_chunk_size,
                             )
+                            kappa = float(args.mtp_kl_weight)
+                            if 0.0 < kappa < 1.0:
+                                mtp_ce, _ = chunked_ce_zloss(
+                                    mtp_h, mtp_labels, lm_w, cap, z_loss=0.0, chunk_size=args.ce_chunk_size
+                                )
+                                mtp_loss = (1.0 - kappa) * mtp_ce + kappa * soft_mtp
+                            else:
+                                mtp_loss = soft_mtp
                         else:
                             mtp_ce, _ = chunked_ce_zloss(mtp_h, mtp_labels, lm_w, cap, z_loss=0.0, chunk_size=args.ce_chunk_size)
                             kappa = float(args.mtp_kl_weight)
@@ -1214,7 +1343,7 @@ def main() -> None:
         if done == 1 or (step + 1) % args.log_every == 0 or (step + 1) == args.steps:
             step_ce = float(step_ce_t.item())
             step_mtp = float(step_mtp_t.item())
-            elapsed = max(1e-4, time.perf_counter() - t0)
+            elapsed = max(1e-4, time.perf_counter() - t0 - non_train_sec)
             tok_s = (done * toks_per_step) / elapsed
             vram_gb = (torch.cuda.memory_allocated() / 1e9) if use_bf16 else 0.0
             peak_gb = (torch.cuda.max_memory_allocated() / 1e9) if use_bf16 else 0.0
@@ -1232,49 +1361,71 @@ def main() -> None:
             )
 
         if val_seqs and args.eval_every > 0 and ((step + 1) % args.eval_every == 0 or (step + 1) == args.steps):
+            t_ev0 = time.perf_counter()
             delay_cutoff = int(args.steps * args.loop_delay_frac) if args.loop_delay_frac > 0.0 else 0
             eval_lp = 1 if (int(getattr(cfg, "core_loops", 1)) >= 2 and (step + 1) <= delay_cutoff) else None
-            last_val_loss, last_val_ppl = evaluate_val_loss(
-                model, val_seqs, device, use_bf16, doc_mask, num_core_loops=eval_lp
+            last_val_loss, last_val_ppl, last_val_bpb = evaluate_val_loss(
+                model, val_seqs, device, use_bf16, doc_mask, num_core_loops=eval_lp, val_bytes=val_bytes
             )
             extra_p1 = ""
             if int(getattr(cfg, "core_loops", 1)) >= 2 and eval_lp is None:
-                p1_l, p1_ppl = evaluate_val_loss(model, val_seqs, device, use_bf16, doc_mask, num_core_loops=1)
+                _, p1_ppl, _ = evaluate_val_loss(
+                    model, val_seqs, device, use_bf16, doc_mask, num_core_loops=1, val_bytes=val_bytes
+                )
                 extra_p1 = f" | k=1_val_PPL={p1_ppl:.2f}"
+            non_train_sec += time.perf_counter() - t_ev0
+            bpb_s = f" | val_BPB={last_val_bpb:.4f}" if not math.isnan(last_val_bpb) else ""
             print(
-                f"[train_slm_v2] >>> EVAL @ step {step+1}: val_loss={last_val_loss:.4f} | val_PPL={last_val_ppl:.2f}{extra_p1}",
+                f"[train_slm_v2] >>> EVAL @ step {step+1}: val_loss={last_val_loss:.4f} | val_PPL={last_val_ppl:.2f}{bpb_s}{extra_p1}",
                 flush=True,
             )
 
         if args.save_every > 0 and (step + 1) % args.save_every == 0 and (step + 1) < args.steps:
+            t_sv0 = time.perf_counter()
             save_checkpoint(step + 1, save_opt=True)
+            non_train_sec += time.perf_counter() - t_sv0
             print(f"[train_slm_v2] Saved atomic checkpoint @ step {step+1} -> `{args.out_dir}`", flush=True)
 
     if args.ema_cooldown and ema_state is not None:
+        t_ema0 = time.perf_counter()
         print(f"[train_slm_v2] Applying WSD Cooldown EMA weights (decay={args.ema_decay}) before final eval & save", flush=True)
         with torch.no_grad():
             cur_sd = model.state_dict()
             for k, v in ema_state.items():
                 cur_sd[k].copy_(v.to(cur_sd[k].dtype))
         if val_seqs:
-            last_val_loss, last_val_ppl = evaluate_val_loss(model, val_seqs, device, use_bf16, doc_mask)
+            last_val_loss, last_val_ppl, last_val_bpb = evaluate_val_loss(
+                model, val_seqs, device, use_bf16, doc_mask, val_bytes=val_bytes
+            )
+            bpb_s = f" | val_BPB={last_val_bpb:.4f}" if not math.isnan(last_val_bpb) else ""
             print(
-                f"[train_slm_v2] >>> POST-EMA EVAL: val_loss={last_val_loss:.4f} | val_PPL={last_val_ppl:.2f}",
+                f"[train_slm_v2] >>> POST-EMA EVAL: val_loss={last_val_loss:.4f} | val_PPL={last_val_ppl:.2f}{bpb_s}",
                 flush=True,
             )
+        non_train_sec += time.perf_counter() - t_ema0
 
+    t_svf = time.perf_counter()
     save_checkpoint(args.steps, save_opt=True)
+    non_train_sec += time.perf_counter() - t_svf
+    wall_sec = max(1e-4, time.perf_counter() - t0)
+    train_sec = max(1e-4, wall_sec - non_train_sec)
+    tokens_seen = (args.steps - start_step) * toks_per_step
     summary = {
         "preset": args.preset,
         "params": total_params,
         "optimizer": args.optimizer,
         "schedule": args.schedule,
+        "warmup_steps": args.warmup_steps,
+        "min_lr_ratio": args.min_lr_ratio,
         "steps": args.steps,
-        "tokens_seen": (args.steps - start_step) * toks_per_step,
-        "elapsed_sec": round(time.perf_counter() - t0, 2),
-        "avg_tok_s": round(((args.steps - start_step) * toks_per_step) / max(1e-4, time.perf_counter() - t0), 1),
+        "tokens_seen": tokens_seen,
+        "elapsed_sec": round(wall_sec, 2),
+        "train_only_sec": round(train_sec, 2),
+        "avg_tok_s": round(tokens_seen / wall_sec, 1),
+        "train_only_tok_s": round(tokens_seen / train_sec, 1),
         "final_val_loss": round(last_val_loss, 4) if not math.isnan(last_val_loss) else None,
         "final_val_ppl": round(last_val_ppl, 2) if not math.isnan(last_val_ppl) else None,
+        "final_val_bpb": round(last_val_bpb, 4) if not math.isnan(last_val_bpb) else None,
     }
     (args.out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"[train_slm_v2] COMPLETE: {json.dumps(summary)}", flush=True)
