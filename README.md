@@ -48,13 +48,25 @@ Everything below was measured locally on a single consumer desktop (AMD Radeon R
 | Compact BF16 SafeTensors checkpoint | `274 MB` (143M) / `155 MB` (81M) | 2D weights BF16, norms/scalars FP32 (`--save-bf16`) |
 | Vulkan BF16 inference (patched `llama.cpp`) | `524 tok/s` (1-slot), `928 tok/s` (4-slot) | Zero quantization, `v10-final` GGUF |
 | Native SwiGLU `draft-mtp` (`n=1`) | `95.8%–97.9%` acceptance | 3/3 bit-exact lossless parity vs greedy baseline |
-| Multi-prompt batched RLVR rollouts (`P=6, G=6`) | `268.9 tok/s` (`6.5x` speedup, `1.55 GB` VRAM) | 4/4 bit-exact greedy parity vs `B=1` decode across SWA + SSMax |
-| Stage-4 RLVR (`30` iters, Dr. GRPO + DAPO) | Agentic20 `30% -> 50%`, `tool_abstain` `50% -> 100%`, `anti_halluc` `0% -> 50%` | Zero regression on `tool_call` (`75%`) and HumanEval (`2.5%`); GSM8K `maj@4` `1.67% -> 3.33%` |
+| Multi-prompt batched RLVR rollouts (`P=8, G=6`) | `268.9 tok/s` (`6.55x` end-to-end speedup) | 2,016 rollouts in `5m 32s` vs `36m 16s`; 4/4 bit-exact parity vs `B=1` |
+| Stage-4 RLVR (`Dr. GRPO + DAPO`) | Agentic20 `30% -> 55%`, `tool_abstain` `50% -> 100%`, `anti_halluc` `0% -> 75%` | Zero regression on `tool_call` (`75%`) and HumanEval (`2.5%`); GSM8K `pass@1` `1.67% -> 3.33%`, `maj@4` `5.0%` |
 | Rust <-> PyTorch <-> ONNX Runtime parity | `4.47e-8` (codec), `1.19e-7` (vision), `4.77e-7` (LM) | 66/66 Rust workspace + WGPU tests passing |
 | 80 ms full-duplex loop under CPU HD vision | `10.84 ms` max tick (`13.5%` of 80 ms budget) | `AsyncVisionWorker` + lock-free `rtrb` rings |
 
+**Official EleutherAI `lm-eval-harness` (0-shot, full test sets — 17,695 questions, local 485M-token 163M checkpoint):**
+
+| Benchmark (full split) | `Stage-2` Base (485M tok) | `Stage-4v4` RLVR | Metric |
+| :--- | :---: | :---: | :--- |
+| SciQ (1,000) | `72.50%` | `65.20%` | `acc` |
+| PIQA (1,838) | `55.39%` | `54.73%` | `acc` |
+| WinoGrande (1,267) | `51.38%` | `51.54%` | `acc` |
+| ARC-Easy (2,376) | `44.28%` | `41.84%` | `acc` |
+| HellaSwag (10,042) | `28.25%` | `28.11%` | `acc_norm` |
+| ARC-Challenge (1,172) | `24.15%` | `23.72%` | `acc_norm` |
+
 **Honest limitations right now:**
-- The current end-to-end local checkpoint (`485M` pretrain + anneal tokens on `163M` parameters, `~3 tokens/param`) is heavily undertrained by scaling-law standards (`~20–40 tokens/param` is where small models become strong at multi-step arithmetic and code generation). Held-out bits-per-byte drops consistently across stages (`Blind_Unseen200_STEM`: `1.10 -> 0.98`, `HumanEval BPB`: `0.69 -> 0.57`, `GroundedQA`: `1.26 -> 0.93`), and tool-call / abstention mechanics work reliably, while free-form multi-step GSM8K and HumanEval pass@1 remain low (`~1–5%`) until the model sees 2B–4B tokens.
+- The current end-to-end local checkpoint (`485M` pretrain + anneal tokens on `163M` parameters, `~3 tokens/param`) is heavily undertrained by scaling-law standards (`~20–40 tokens/param` is where small models become strong at multi-step arithmetic and code generation). Held-out bits-per-byte drops consistently across stages (`Blind_Unseen200_STEM`: `1.10 -> 0.98`, `HumanEval BPB`: `0.69 -> 0.57`, `GroundedQA`: `1.26 -> 0.93`), and tool-call / abstention / anti-hallucination mechanics work reliably, while free-form multi-step GSM8K (`3.3%` pass@1 / `5.0%` maj@4) and HumanEval (`2.5%` pass@1) remain modest until the model sees 2B–4B tokens.
+- Notice also the `SciQ` drop between `Stage-2` (`72.5%`) and `Stage-4v4` (`65.2%`): that SFT run completed before `--sft-replay-cache` (12% Stage-2 pretrain replay) and live assistant-masked MTP were added to `train_slm_v2.py`. Future runs use replay by default to avoid base-completion forgetting.
 - Training a 2B–4B token run on the `v10-si1-text` (`81M` deep-and-thin) and `v10-final-text` (`143M`) presets is the main upcoming milestone.
 
 ---
@@ -127,10 +139,12 @@ python integrations/pytorch/convert_consider_to_gguf.py \
   --tokenizer ./tokenizer_sd.json \
   --out ./runs/consider_v10_bf16_mtp.gguf
 
-python integrations/pytorch/run_lm_eval_vulkan.py \
-  --gguf ./runs/consider_v10_bf16_mtp.gguf \
+python integrations/pytorch/run_lm_eval_consider.py \
+  --ckpt ./runs/stage4_rlvr \
+  --tokenizer ./tokenizer_sd.json \
   --tasks arc_easy,arc_challenge,piqa,winogrande,hellaswag,sciq \
-  --out-dir ./runs/lm_eval_out
+  --batch-size 32 \
+  --out-json ./runs/lm_eval_out.json
 ```
 
 ---
