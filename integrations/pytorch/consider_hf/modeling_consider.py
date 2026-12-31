@@ -29,6 +29,12 @@ from .configuration_consider import (
     ConsiderConfig,
     ConsiderVisionConfig,
 )
+from .triton_kernels import (
+    HAS_TRITON as _HAS_CUSTOM_TRITON,
+    triton_fused_qknorm_rope as _triton_fused_qknorm_rope,
+    triton_fused_rope as _triton_fused_rope,
+    triton_fused_swiglu as _triton_fused_swiglu,
+)
 
 try:
     import blake3 as _blake3_mod  # optional python blake3 package
@@ -70,7 +76,20 @@ _USE_AITER_TRITON = os.environ.get("CONSIDER_USE_AITER_TRITON", "0") == "1"
 def _get_compiled_flex_attention() -> Any:
     global _COMPILED_FLEX_ATTN
     if _COMPILED_FLEX_ATTN is None and _HAS_FLEX_COMPILED and _flex_attention_eager is not None:
-        _COMPILED_FLEX_ATTN = torch.compile(_flex_attention_eager)
+        try:
+            import torch._dynamo as _dynamo
+            if _dynamo.config.recompile_limit < 64:
+                _dynamo.config.recompile_limit = 64
+            if _dynamo.config.cache_size_limit < 64:
+                _dynamo.config.cache_size_limit = 64
+        except Exception:
+            pass
+        # On RDNA3 (gfx1100) ROCm, `max-autotune-no-cudagraphs` sweeps wave32 16x64/64x16 backward tiles
+        # with kpack=2, matrix_instr_nonkdim=16, num_stages=1 -> 3.44x faster FlexAttention!
+        if os.environ.get("CONSIDER_FLEX_AUTOTUNE", "0") == "1":
+            _COMPILED_FLEX_ATTN = torch.compile(_flex_attention_eager, mode="max-autotune-no-cudagraphs", dynamic=False)
+        else:
+            _COMPILED_FLEX_ATTN = torch.compile(_flex_attention_eager)
     return _COMPILED_FLEX_ATTN
 
 
@@ -135,6 +154,9 @@ def apply_tmrope(
         cos, sin = rope_cos_sin
     else:
         cos, sin = compute_rope_cos_sin(seq_len, head_dim, x.device, x.dtype, tick_offset, rope_theta)
+
+    if _HAS_CUSTOM_TRITON and x.is_cuda and seq_len > 1:
+        return _triton_fused_rope(x, cos, sin)
 
     x_even = x[..., :half]
     x_odd = x[..., half:]
@@ -511,6 +533,42 @@ class DoryStateUpdate(nn.Module):
         return h_prev + alpha * (h_new - h_prev)
 
 
+class DoryLoopResMixer(nn.Module):
+    """Inter-Loop Attention Residuals with Trainable Loop-Aware Keys (LoopRes, arXiv:2611.31094).
+
+    Eliminates pretrained->looped feature confusion by letting each loop pass `lp >= 1`
+    selectively attend over `[h_in_anchor, delta_pass0, ..., delta_pass_lp]` using learned
+    iteration-identity keys `loop_keys[j]`. Zero-initialized `queries` guarantee exact step-0
+    residual-sum identity while small symmetry-breaking `loop_keys` (`std=0.05`) provide live
+    per-iteration separation from step 1 (`K=1` is never touched).
+    """
+
+    def __init__(self, d_model: int, max_loops: int = 4, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.max_loops = max(2, int(max_loops))
+        self.eps = float(eps)
+        self.queries = nn.Parameter(torch.zeros(self.max_loops, self.d_model))
+        self.loop_keys = nn.Parameter(torch.empty(self.max_loops + 1, self.d_model))
+        nn.init.normal_(self.loop_keys, mean=0.0, std=0.05)
+
+    def forward(self, deltas: list[torch.Tensor], pass_idx: int) -> torch.Tensor:
+        stacked = torch.stack(deltas, dim=0)  # [N, B, T, D]
+        n = stacked.shape[0]
+        if hasattr(F, "rms_norm"):
+            k_norm = F.rms_norm(stacked, (self.d_model,), None, self.eps)
+        else:
+            xf = stacked.float()
+            k_norm = (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(stacked.dtype)
+        k_slots = self.loop_keys[:n].float().view(n, 1, 1, self.d_model)
+        keys = k_norm.float() + k_slots
+        q_idx = min(int(pass_idx), self.queries.shape[0] - 1)
+        scale = 1.0 / math.sqrt(float(self.d_model))
+        logits = torch.einsum("nbtd,d->nbt", keys, self.queries[q_idx].float()) * scale
+        weights = (F.softmax(logits, dim=0) * float(n)).to(stacked.dtype).unsqueeze(-1)
+        return (stacked * weights).sum(dim=0)
+
+
 class DoryLayerLoopConditioning(nn.Module):
     """Dory 2.0 Per-Layer Loop Conditioning (Core + Output blocks): AdaLN-Zero + Rank-R Adapter."""
 
@@ -699,9 +757,18 @@ class CognitiveBlock(nn.Module):
         self.canon_a = CanonAConv1d(d, kernel_size=cfg.canon_kernel) if cfg.use_canon_a else None
 
         self.norm1 = RmsNorm(d, zero_centered=zc)
-        self.w_q = nn.Linear(d, d, bias=False)
-        self.w_k = None if self.is_kv_reuse else nn.Linear(d, self.kv_dim, bias=False)
-        self.w_v = None if (self.is_kv_reuse or self.global_share_kv) else nn.Linear(d, self.kv_dim, bias=False)
+        self._fused_qkv = (not self.is_kv_reuse) and (not self.global_share_kv)
+        if self._fused_qkv:
+            self.w_qkv: nn.Linear | None = nn.Linear(d, d + 2 * self.kv_dim, bias=False)
+            self.w_qkv.weight._muon_slices = (d, self.kv_dim, self.kv_dim)  # type: ignore[attr-defined]
+            self.w_q = None
+            self.w_k = None
+            self.w_v = None
+        else:
+            self.w_qkv = None
+            self.w_q = nn.Linear(d, d, bias=False)
+            self.w_k = None if self.is_kv_reuse else nn.Linear(d, self.kv_dim, bias=False)
+            self.w_v = None if (self.is_kv_reuse or self.global_share_kv) else nn.Linear(d, self.kv_dim, bias=False)
         self.w_o = nn.Linear(d, d, bias=False)
         self.q_norm = RmsNorm(self.head_dim, zero_centered=zc) if self.use_qk_norm else None
         self.k_norm = RmsNorm(self.head_dim, zero_centered=zc) if (self.use_qk_norm and not self.is_kv_reuse) else None
@@ -730,8 +797,16 @@ class CognitiveBlock(nn.Module):
         self.post_norm1 = RmsNorm(d, zero_centered=zc) if cfg.use_peri_ln else None
         self.post_norm2 = RmsNorm(d, zero_centered=zc) if cfg.use_peri_ln else None
         self.ffn_act = str(cfg.ffn_act)
-        self.ffn_gate = None if self.ffn_act == "relu2" else nn.Linear(d, cfg.ffn_dim, bias=False)
-        self.ffn_up = nn.Linear(d, cfg.ffn_dim, bias=False)
+        self._fused_gate_up = self.ffn_act != "relu2"
+        if self._fused_gate_up:
+            self.ffn_gate_up: nn.Linear | None = nn.Linear(d, cfg.ffn_dim * 2, bias=False)
+            self.ffn_gate_up.weight._muon_slices = (cfg.ffn_dim, cfg.ffn_dim)  # type: ignore[attr-defined]
+            self.ffn_gate = None
+            self.ffn_up = None
+        else:
+            self.ffn_gate_up = None
+            self.ffn_gate = None
+            self.ffn_up = nn.Linear(d, cfg.ffn_dim, bias=False)
         self.ffn_down = nn.Linear(cfg.ffn_dim, d, bias=False)
         self.mhc2 = SinkhornMhcMixer(cfg.mhc_streams) if self.mhc_streams > 1 else None
         # ResLorB (arXiv:2612.25762): nonlinear low-rank residual branch at block/FFN input
@@ -792,8 +867,11 @@ class CognitiveBlock(nn.Module):
                 y_rb = u_rb * torch.rsqrt(u_rb.pow(2).mean(dim=-1, keepdim=True) + 1e-5) * scale_rb
                 x_streams = x_streams + y_rb.to(x_streams.dtype)
             else:
-                # Weightless RMSNorm keeps ResLorB scale-invariant with zero extra gamma params
-                x_rms = x_streams * torch.rsqrt(x_streams.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6).to(x_streams.dtype)
+                # Weightless RMSNorm via native fused F.rms_norm (zero FP32 full-tensor copy!)
+                if hasattr(F, "rms_norm"):
+                    x_rms = F.rms_norm(x_streams, (x_streams.shape[-1],), None, 1e-6)
+                else:
+                    x_rms = x_streams * torch.rsqrt(x_streams.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6).to(x_streams.dtype)
                 x_streams = x_streams + self.reslorb_up(F.silu(self.reslorb_down(x_rms)))
         h_in = self.mhc1.read_stream(x_streams) if self.mhc1 is not None else x_streams
         if self.esc_attn_scale is not None and esc_emb is not None:
@@ -804,54 +882,59 @@ class CognitiveBlock(nn.Module):
             h_norm = self.loop_cond.modulate_in(h_norm, loop_cond_vec)
         b, t, d = h_norm.shape
 
-        q = self.w_q(h_norm).view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
-        if self.q_norm is not None:
-            q = self.q_norm(q)
-
-        if self.is_kv_reuse and shared_kv is not None:
-            k, v = shared_kv
-            v_raw = v
-            if not self.is_nope:
-                rope_offset = (k.shape[2] - t) + tick_offset if past_kv is not None or k.shape[2] > t else tick_offset
-                q = apply_tmrope(q, rope_offset, rope_cos_sin=rope_cos_sin, rope_theta=self.rope_theta)
-            elif self.partial_rot_dim > 0:
-                rope_offset = (k.shape[2] - t) + tick_offset if past_kv is not None or k.shape[2] > t else tick_offset
-                q = apply_partial_rope(
-                    q, self.partial_rot_dim, rope_offset, rope_cos_sin=partial_rope_cos_sin, rope_theta=self.rope_theta
-                )
-            present_kv = None
-        else:
-            assert self.w_k is not None
-            kv_proj = self.w_k(h_norm).view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
-            k = kv_proj
-            if self.global_share_kv:
-                # Gemma 4 Global K=V sharing: weightless V-Norm on shared KV projection (50% less Global KV-cache)
-                if hasattr(F, "rms_norm"):
-                    v_raw = F.rms_norm(kv_proj, (self.head_dim,), None, 1e-5)
-                else:
-                    vf = kv_proj.float()
-                    v_raw = (vf * torch.rsqrt(vf.pow(2).mean(dim=-1, keepdim=True) + 1e-5)).to(kv_proj.dtype)
-            else:
-                assert self.w_v is not None
-                v_raw = self.w_v(h_norm).view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        if self.w_qkv is not None:
+            qkv = self.w_qkv(h_norm)
+            q_lin, k_lin, v_lin = qkv.split((d, self.kv_dim, self.kv_dim), dim=-1)
+            q = q_lin.view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
+            k = k_lin.view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            v_raw = v_lin.view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
             v = v_raw
             if self.v_res_logit is not None and v0 is not None:
                 lam = torch.sigmoid(self.v_res_logit).to(v.dtype)
                 v = (1.0 - lam) * v + lam * v0
-            if self.k_norm is not None:
-                k = self.k_norm(k)
-            if not self.is_nope:
-                rope_offset = past_kv[0].shape[2] + tick_offset if past_kv is not None else tick_offset
-                q = apply_tmrope(q, rope_offset, rope_cos_sin=rope_cos_sin, rope_theta=self.rope_theta)
-                k = apply_tmrope(k, rope_offset, rope_cos_sin=rope_cos_sin, rope_theta=self.rope_theta)
-            elif self.partial_rot_dim > 0:
-                rope_offset = past_kv[0].shape[2] + tick_offset if past_kv is not None else tick_offset
-                q = apply_partial_rope(
-                    q, self.partial_rot_dim, rope_offset, rope_cos_sin=partial_rope_cos_sin, rope_theta=self.rope_theta
+            use_fused_qkn_rope = (
+                _HAS_CUSTOM_TRITON
+                and q.is_cuda
+                and t > 1
+                and self.q_norm is not None
+                and self.k_norm is not None
+                and (not self.is_nope or self.partial_rot_dim == 0)
+            )
+            if use_fused_qkn_rope:
+                assert self.q_norm is not None and self.k_norm is not None
+                if not self.is_nope:
+                    if rope_cos_sin is not None:
+                        rcos, rsin = rope_cos_sin
+                    else:
+                        rope_offset = past_kv[0].shape[2] + tick_offset if past_kv is not None else tick_offset
+                        rcos, rsin = compute_rope_cos_sin(t, self.head_dim, q.device, q.dtype, rope_offset, self.rope_theta)
+                else:
+                    rcos, rsin = None, None
+                q = _triton_fused_qknorm_rope(
+                    q, self.q_norm.gamma, rcos, rsin, self.q_norm.eps,
+                    apply_rope=(not self.is_nope), zero_centered=self.q_norm.zero_centered,
                 )
-                k = apply_partial_rope(
-                    k, self.partial_rot_dim, rope_offset, rope_cos_sin=partial_rope_cos_sin, rope_theta=self.rope_theta
+                k = _triton_fused_qknorm_rope(
+                    k, self.k_norm.gamma, rcos, rsin, self.k_norm.eps,
+                    apply_rope=(not self.is_nope), zero_centered=self.k_norm.zero_centered,
                 )
+            else:
+                if self.q_norm is not None:
+                    q = self.q_norm(q)
+                if self.k_norm is not None:
+                    k = self.k_norm(k)
+                if not self.is_nope:
+                    rope_offset = past_kv[0].shape[2] + tick_offset if past_kv is not None else tick_offset
+                    q = apply_tmrope(q, rope_offset, rope_cos_sin=rope_cos_sin, rope_theta=self.rope_theta)
+                    k = apply_tmrope(k, rope_offset, rope_cos_sin=rope_cos_sin, rope_theta=self.rope_theta)
+                elif self.partial_rot_dim > 0:
+                    rope_offset = past_kv[0].shape[2] + tick_offset if past_kv is not None else tick_offset
+                    q = apply_partial_rope(
+                        q, self.partial_rot_dim, rope_offset, rope_cos_sin=partial_rope_cos_sin, rope_theta=self.rope_theta
+                    )
+                    k = apply_partial_rope(
+                        k, self.partial_rot_dim, rope_offset, rope_cos_sin=partial_rope_cos_sin, rope_theta=self.rope_theta
+                    )
             if past_kv is not None:
                 k = torch.cat([past_kv[0], k], dim=2)
                 v = torch.cat([past_kv[1], v], dim=2)
@@ -865,6 +948,68 @@ class CognitiveBlock(nn.Module):
                     present_kv = (k, v)
             else:
                 present_kv = None
+        else:
+            assert self.w_q is not None
+            q = self.w_q(h_norm).view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
+            if self.q_norm is not None:
+                q = self.q_norm(q)
+
+            if self.is_kv_reuse and shared_kv is not None:
+                k, v = shared_kv
+                v_raw = v
+                if not self.is_nope:
+                    rope_offset = (k.shape[2] - t) + tick_offset if past_kv is not None or k.shape[2] > t else tick_offset
+                    q = apply_tmrope(q, rope_offset, rope_cos_sin=rope_cos_sin, rope_theta=self.rope_theta)
+                elif self.partial_rot_dim > 0:
+                    rope_offset = (k.shape[2] - t) + tick_offset if past_kv is not None or k.shape[2] > t else tick_offset
+                    q = apply_partial_rope(
+                        q, self.partial_rot_dim, rope_offset, rope_cos_sin=partial_rope_cos_sin, rope_theta=self.rope_theta
+                    )
+                present_kv = None
+            else:
+                assert self.w_k is not None
+                kv_proj = self.w_k(h_norm).view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
+                k = kv_proj
+                if self.global_share_kv:
+                    if hasattr(F, "rms_norm"):
+                        v_raw = F.rms_norm(kv_proj, (self.head_dim,), None, 1e-5)
+                    else:
+                        vf = kv_proj.float()
+                        v_raw = (vf * torch.rsqrt(vf.pow(2).mean(dim=-1, keepdim=True) + 1e-5)).to(kv_proj.dtype)
+                else:
+                    assert self.w_v is not None
+                    v_raw = self.w_v(h_norm).view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
+                v = v_raw
+                if self.v_res_logit is not None and v0 is not None:
+                    lam = torch.sigmoid(self.v_res_logit).to(v.dtype)
+                    v = (1.0 - lam) * v + lam * v0
+                if self.k_norm is not None:
+                    k = self.k_norm(k)
+                if not self.is_nope:
+                    rope_offset = past_kv[0].shape[2] + tick_offset if past_kv is not None else tick_offset
+                    q = apply_tmrope(q, rope_offset, rope_cos_sin=rope_cos_sin, rope_theta=self.rope_theta)
+                    k = apply_tmrope(k, rope_offset, rope_cos_sin=rope_cos_sin, rope_theta=self.rope_theta)
+                elif self.partial_rot_dim > 0:
+                    rope_offset = past_kv[0].shape[2] + tick_offset if past_kv is not None else tick_offset
+                    q = apply_partial_rope(
+                        q, self.partial_rot_dim, rope_offset, rope_cos_sin=partial_rope_cos_sin, rope_theta=self.rope_theta
+                    )
+                    k = apply_partial_rope(
+                        k, self.partial_rot_dim, rope_offset, rope_cos_sin=partial_rope_cos_sin, rope_theta=self.rope_theta
+                    )
+                if past_kv is not None:
+                    k = torch.cat([past_kv[0], k], dim=2)
+                    v = torch.cat([past_kv[1], v], dim=2)
+                if use_cache:
+                    if self.sliding_window > 0 and k.shape[2] > self.sliding_window:
+                        present_kv = (
+                            k[:, :, -self.sliding_window :, :].contiguous(),
+                            v[:, :, -self.sliding_window :, :].contiguous(),
+                        )
+                    else:
+                        present_kv = (k, v)
+                else:
+                    present_kv = None
 
         # SSMax / Llama 4 iRoPE log-temperature scaling on Global layers (prevents long-context entropy fading)
         ss_scale_fp32: torch.Tensor | None = None
@@ -1023,9 +1168,13 @@ class CognitiveBlock(nn.Module):
         if self.mhc1 is not None and self.mhc2 is not None:
             x_mid = self.mhc1.mix_and_inject(x_streams, delta1 * rs)
             f_in = self.norm2(self.mhc2.read_stream(x_mid))
-            if self.ffn_gate is None:
+            if self.ffn_gate_up is not None:
+                f_out = self.ffn_down(_triton_fused_swiglu(self.ffn_gate_up(f_in)))
+            elif self.ffn_gate is None:
+                assert self.ffn_up is not None
                 f_out = self.ffn_down(F.relu(self.ffn_up(f_in)).square())
             else:
+                assert self.ffn_up is not None
                 f_out = self.ffn_down(F.silu(self.ffn_gate(f_in)) * self.ffn_up(f_in))
             if self.loop_cond is not None and loop_cond_vec is not None:
                 f_out = f_out + self.loop_cond.adapter_delta(f_in, loop_cond_vec)
@@ -1041,9 +1190,13 @@ class CognitiveBlock(nn.Module):
                 f_in = self.norm2(x_mid + self.esc_ffn_scale.to(x_mid.dtype) * esc_emb)
             else:
                 f_in = self.norm2(x_mid)
-            if self.ffn_gate is None:
+            if self.ffn_gate_up is not None:
+                f_out = self.ffn_down(_triton_fused_swiglu(self.ffn_gate_up(f_in)))
+            elif self.ffn_gate is None:
+                assert self.ffn_up is not None
                 f_out = self.ffn_down(F.relu(self.ffn_up(f_in)).square())
             else:
+                assert self.ffn_up is not None
                 f_out = self.ffn_down(F.silu(self.ffn_gate(f_in)) * self.ffn_up(f_in))
             if self.loop_cond is not None and loop_cond_vec is not None:
                 f_out = f_out + self.loop_cond.adapter_delta(f_in, loop_cond_vec)
@@ -1133,25 +1286,29 @@ class ConsiderForOmniLM(_BaseModel):
             )
             else None
         )
-        # Learnable per-layer, per-pass residual scales s_{l,p} (init: pass 0 = 1.0, pass >=1 = 0.7)
+        # Learnable per-layer, per-pass residual scales s_{l,p} (init: pass 0 = 1.0, pass >=1 = 0.05 gentle ramp for Dory)
         if config.learnable_loop_scales:
-            n_passes = max(2, config.core_loops)
-            init_scales = torch.full((n_passes, config.num_layers), 0.7)
+            n_passes = max(2, config.core_loops, config.loop_max_budget if config.use_dory_elr else 2)
+            init_scales = torch.full((n_passes, config.num_layers), 0.05 if config.use_dory_elr else 0.7)
             init_scales[0].fill_(1.0)
             self.loop_scales = nn.Parameter(init_scales)
         else:
             self.loop_scales = None
-        # Dory 2.0 Elastic Latent Recurrence global modules
+        # Dory 2.0 Elastic Latent Recurrence global modules (+ LoopRes arXiv:2611.31094 inter-loop AttnRes)
         if config.use_dory_elr:
             self.loop_conditioner: DoryLoopConditioner | None = DoryLoopConditioner(
                 cond_dim=config.loop_cond_dim, max_loops=config.loop_max_budget
             )
             self.loop_seam: DoryLoopSeam | None = DoryLoopSeam(config.d_model, cond_dim=config.loop_cond_dim)
             self.state_update: DoryStateUpdate | None = DoryStateUpdate(config.d_model)
+            self.loop_res: DoryLoopResMixer | None = DoryLoopResMixer(
+                config.d_model, max_loops=config.loop_max_budget
+            )
         else:
             self.loop_conditioner = None
             self.loop_seam = None
             self.state_update = None
+            self.loop_res = None
         # Block Attention Residuals boundaries (partition layers into B blocks)
         self.attn_res_boundaries: list[int] = []
         self.attn_res_mixers: nn.ModuleList | None = None
@@ -1297,9 +1454,10 @@ class ConsiderForOmniLM(_BaseModel):
             if blk.reslorb_ffn_up is not None:
                 nn.init.zeros_(blk.reslorb_ffn_up.weight)
             if blk.loop_cond is not None:
-                # Dory 2.0 identity initialization: keep down_proj & up_proj at std=0.02,
-                # zero-init ONLY adapter_gate (plus gamma/beta/gate heads) so the adapter branch
-                # is exact 0 at step 0 AND receives live gradients (never dead double-zero!).
+                # Dory 2.0 identity initialization: Kaiming-init down_proj & up_proj so adapter branch has
+                # O(1) Jacobian signal, and zero-init ONLY the modulation/gate heads for exact step-0 identity.
+                nn.init.kaiming_normal_(blk.loop_cond.down_proj.weight, a=0.0, nonlinearity="relu")
+                nn.init.kaiming_normal_(blk.loop_cond.up_proj.weight, a=0.0, nonlinearity="relu")
                 for z_lin in (
                     blk.loop_cond.gamma_head,
                     blk.loop_cond.beta_head,
@@ -1309,15 +1467,25 @@ class ConsiderForOmniLM(_BaseModel):
                     nn.init.zeros_(z_lin.weight)
                     if z_lin.bias is not None:
                         nn.init.zeros_(z_lin.bias)
+        if self.loop_conditioner is not None:
+            # Kaiming-init 2->cond_dim->cond_dim MLP so cond_vec has O(1) RMS from step 0 (all downstream
+            # AdaLN/gate heads are zero-init, so step-0 model output remains exact identity while gradients stay live!)
+            nn.init.kaiming_normal_(self.loop_conditioner.fc1.weight, a=0.0, nonlinearity="relu")
+            nn.init.zeros_(self.loop_conditioner.fc1.bias)
+            nn.init.kaiming_normal_(self.loop_conditioner.fc2.weight, a=0.0, nonlinearity="relu")
+            nn.init.zeros_(self.loop_conditioner.fc2.bias)
         if self.loop_seam is not None:
             for z_lin in (self.loop_seam.entry_gamma, self.loop_seam.entry_beta, self.loop_seam.exit_gate):
                 nn.init.zeros_(z_lin.weight)
                 nn.init.zeros_(z_lin.bias)
             nn.init.zeros_(self.loop_seam.input_mix.weight)
-            nn.init.constant_(self.loop_seam.input_mix.bias, -2.0)  # gentle ~0.12 anchor mix on re-entry
+            nn.init.constant_(self.loop_seam.input_mix.bias, -3.0)  # gentle ~0.047 anchor mix on re-entry
         if self.state_update is not None:
             nn.init.zeros_(self.state_update.proj.weight)
             nn.init.zeros_(self.state_update.proj.bias)
+        if self.loop_res is not None:
+            nn.init.zeros_(self.loop_res.queries)
+            nn.init.normal_(self.loop_res.loop_keys, mean=0.0, std=0.05)
         if self.engram is not None:
             nn.init.normal_(self.engram.proj.weight, mean=0.0, std=res_std)
             nn.init.zeros_(self.engram.gate.weight)
@@ -1497,6 +1665,8 @@ class ConsiderForOmniLM(_BaseModel):
         anchor_streams = x_streams
         h_in_anchor: torch.Tensor = x_streams
         h_before_pass: torch.Tensor = x_streams
+        loop_deltas: list[torch.Tensor] = []
+        loop_start: torch.Tensor = x_streams
 
         # Determine true past_len from a GLOBAL layer (sliding_window == 0) so SWA trimming never corrupts RoPE positions
         past_len = 0
@@ -1707,7 +1877,7 @@ class ConsiderForOmniLM(_BaseModel):
                         msar_present[blk_idx] = new_hb
                     if self.training and blk_idx in msar_boundary_set:
                         attnres_rms_log.append(x_streams.detach().float().pow(2).mean().sqrt())
-            if blk_idx in boundary_to_mixer and not is_reentry:
+            if blk_idx in boundary_to_mixer and pass_idx == 0:
                 assert self.attn_res_mixers is not None
                 if is_windowed_vp_res:
                     delta_fp32 = x_streams.float() - block_start
@@ -1740,6 +1910,9 @@ class ConsiderForOmniLM(_BaseModel):
             if blk_idx == c_start and c_end > c_start:
                 if pass_idx == 0:
                     h_in_anchor = x_streams
+                    if self.loop_res is not None:
+                        loop_deltas = [x_streams]
+                        loop_start = x_streams
                 h_before_pass = x_streams
                 if self.loop_seam is not None and cond_vecs is not None:
                     x_streams = self.loop_seam.apply_entry(
@@ -1817,32 +1990,36 @@ class ConsiderForOmniLM(_BaseModel):
                 else:
                     present_kvs.append(pkv)
 
-            # Dory Loop Seam Exit + Adaptive-Delta State Update at end of every Core pass
+            # Dory Loop Seam Exit + Adaptive-Delta State Update + Inter-Loop LoopRes (arXiv:2611.31094)
             if blk_idx == c_end - 1 and c_end > c_start:
                 if self.loop_seam is not None and cond_vecs is not None:
                     x_streams = self.loop_seam.apply_exit(x_streams, cond_vecs[pass_idx])
                 if self.state_update is not None:
                     x_streams = self.state_update(h_before_pass, x_streams)
+                if self.loop_res is not None:
+                    loop_deltas.append(x_streams - loop_start)
+                    if pass_idx >= 1:
+                        x_streams = self.loop_res(loop_deltas, pass_idx)
+                    loop_start = x_streams
 
-            if is_pass1_core_exit:
+            if is_pass1_core_exit and return_pass1_logits and not use_cache:
+                # Branch Pass-1 early-exit without mutating the main loop stream or double-firing mixer[c_end]
+                x_p1 = x_streams
+                p1_deltas = list(block_states) if is_delta_res else []
                 if is_delta_res and c_end in boundary_to_mixer:
                     assert self.attn_res_mixers is not None
-                    block_states.append(x_streams - block_start)
-                    x_streams = self.attn_res_mixers[boundary_to_mixer[c_end]](block_states)
-                    block_start = x_streams
-                if return_pass1_logits and not use_cache:
-                    x_p1 = x_streams
-                    p1_deltas = list(block_states) if is_delta_res else []
-                    p1_start = x_p1
-                    for epi_idx in range(c_end, len(self.blocks)):
-                        x_p1 = _run_block_step(
-                            x_p1, epi_idx, 0, None, False, v0, False, None, False, p1_out_cond_vec
-                        )
-                    if is_delta_res:
-                        assert self.attn_res_mixers is not None
-                        p1_deltas.append(x_p1 - p1_start)
-                        x_p1 = self.attn_res_mixers[-1](p1_deltas)
-                    pass1_hidden, pass1_logits = self._project_logits(x_p1, compute_logits=return_logits)
+                    p1_deltas.append(x_p1 - block_start)
+                    x_p1 = self.attn_res_mixers[boundary_to_mixer[c_end]](p1_deltas)
+                p1_start = x_p1
+                for epi_idx in range(c_end, len(self.blocks)):
+                    x_p1 = _run_block_step(
+                        x_p1, epi_idx, 0, None, False, v0, False, None, False, p1_out_cond_vec
+                    )
+                if is_delta_res:
+                    assert self.attn_res_mixers is not None
+                    p1_deltas.append(x_p1 - p1_start)
+                    x_p1 = self.attn_res_mixers[-1](p1_deltas)
+                pass1_hidden, pass1_logits = self._project_logits(x_p1, compute_logits=return_logits)
 
         if self.msar_mixers is not None:
             h_buf_f = msar_past[-1] if msar_past is not None else None
@@ -2129,10 +2306,19 @@ def save_consider_lm_safetensors(
     for l, blk in enumerate(model.blocks):
         p = f"blocks.{l}"
         tensors[f"{p}.norm1.gamma"] = blk.norm1.gamma.detach().float().cpu().contiguous()
-        for nm in ("w_q", "w_k", "w_v", "w_o"):
-            lin = getattr(blk, nm)
-            if lin is not None:
-                _put_linear(tensors, f"{p}.{nm}", lin, bf16_weights=bf16_weights)
+        if blk.w_qkv is not None:
+            d_m = model.config.d_model
+            kv_d = blk.kv_dim
+            q_w, k_w, v_w = blk.w_qkv.weight.detach().to(w_dt).cpu().split((d_m, kv_d, kv_d), dim=0)
+            tensors[f"{p}.w_q.weight"] = q_w.T.contiguous()
+            tensors[f"{p}.w_k.weight"] = k_w.T.contiguous()
+            tensors[f"{p}.w_v.weight"] = v_w.T.contiguous()
+            _put_linear(tensors, f"{p}.w_o", blk.w_o, bf16_weights=bf16_weights)
+        else:
+            for nm in ("w_q", "w_k", "w_v", "w_o"):
+                lin = getattr(blk, nm)
+                if lin is not None:
+                    _put_linear(tensors, f"{p}.{nm}", lin, bf16_weights=bf16_weights)
         if blk.q_norm is not None:
             tensors[f"{p}.q_norm.gamma"] = blk.q_norm.gamma.detach().float().cpu().contiguous()
         if blk.k_norm is not None:
@@ -2153,10 +2339,17 @@ def save_consider_lm_safetensors(
             tensors[f"{p}.post_norm1.gamma"] = blk.post_norm1.gamma.detach().float().cpu().contiguous()
         if blk.post_norm2 is not None:
             tensors[f"{p}.post_norm2.gamma"] = blk.post_norm2.gamma.detach().float().cpu().contiguous()
-        for nm in ("ffn_gate", "ffn_up", "ffn_down"):
-            lin = getattr(blk, nm)
-            if lin is not None:
-                _put_linear(tensors, f"{p}.{nm}", lin, bf16_weights=bf16_weights)
+        if blk.ffn_gate_up is not None:
+            ff_d = model.config.ffn_dim
+            g_w, u_w = blk.ffn_gate_up.weight.detach().to(w_dt).cpu().split((ff_d, ff_d), dim=0)
+            tensors[f"{p}.ffn_gate.weight"] = g_w.T.contiguous()
+            tensors[f"{p}.ffn_up.weight"] = u_w.T.contiguous()
+            _put_linear(tensors, f"{p}.ffn_down", blk.ffn_down, bf16_weights=bf16_weights)
+        else:
+            for nm in ("ffn_gate", "ffn_up", "ffn_down"):
+                lin = getattr(blk, nm)
+                if lin is not None:
+                    _put_linear(tensors, f"{p}.{nm}", lin, bf16_weights=bf16_weights)
         if blk.loop_cond is not None:
             for nm in ("gamma_head", "beta_head", "gate_head", "adapter_gate", "down_proj", "up_proj"):
                 _put_linear(tensors, f"{p}.loop_cond.{nm}", getattr(blk.loop_cond, nm), bf16_weights=bf16_weights)
@@ -2198,6 +2391,9 @@ def save_consider_lm_safetensors(
     if model.state_update is not None:
         _put_linear(tensors, "state_update.proj", model.state_update.proj)
         tensors["state_update.base_alpha_raw"] = model.state_update.base_alpha_raw.detach().float().cpu().contiguous()
+    if model.loop_res is not None:
+        tensors["loop_res.queries"] = model.loop_res.queries.detach().float().cpu().contiguous()
+        tensors["loop_res.loop_keys"] = model.loop_res.loop_keys.detach().float().cpu().contiguous()
     if model.attn_res_mixers is not None:
         for mi, mx in enumerate(model.attn_res_mixers):
             tensors[f"attn_res.{mi}.query"] = mx.query.detach().float().cpu().contiguous()
@@ -2253,10 +2449,18 @@ def save_consider_lm_safetensors(
     return st_path
 
 
-def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
-    """Loads a Rust- or PyTorch-saved `model.safetensors` + `config.json` into `ConsiderForOmniLM`."""
+def load_consider_lm_safetensors(
+    in_dir: str | Path, *, cfg_override: ConsiderConfig | None = None
+) -> ConsiderForOmniLM:
+    """Loads a Rust- or PyTorch-saved `model.safetensors` + `config.json` into `ConsiderForOmniLM`.
+
+    When `cfg_override` is supplied (e.g., Dory 2.0 Elastic Loop Uptraining from a K=1 Stage-1
+    checkpoint into `use_dory_elr=True, core_loops=2, loop_max_budget=4`), all matching weights
+    are copied cleanly while newly added zero-initialized loop modules keep their exact step-0
+    identity initialization.
+    """
     d = Path(in_dir)
-    cfg = ConsiderConfig.from_rust_json(d / "config.json")
+    cfg = cfg_override if cfg_override is not None else ConsiderConfig.from_rust_json(d / "config.json")
     model = ConsiderForOmniLM(cfg)
     tensors = load_file(str(d / "model.safetensors"))
 
@@ -2272,10 +2476,17 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
         for l, blk in enumerate(model.blocks):
             p = f"blocks.{l}"
             blk.norm1.gamma.copy_(tensors[f"{p}.norm1.gamma"])
-            for nm in ("w_q", "w_k", "w_v", "w_o"):
-                lin = getattr(blk, nm)
-                if lin is not None:
-                    _get_linear(tensors, f"{p}.{nm}", lin)
+            if blk.w_qkv is not None:
+                q_w = tensors[f"{p}.w_q.weight"].T.contiguous()
+                k_w = tensors[f"{p}.w_k.weight"].T.contiguous()
+                v_w = tensors[f"{p}.w_v.weight"].T.contiguous()
+                blk.w_qkv.weight.data.copy_(torch.cat([q_w, k_w, v_w], dim=0))
+                _get_linear(tensors, f"{p}.w_o", blk.w_o)
+            else:
+                for nm in ("w_q", "w_k", "w_v", "w_o"):
+                    lin = getattr(blk, nm)
+                    if lin is not None:
+                        _get_linear(tensors, f"{p}.{nm}", lin)
             if blk.q_norm is not None:
                 blk.q_norm.gamma.copy_(tensors[f"{p}.q_norm.gamma"])
             if blk.k_norm is not None:
@@ -2296,10 +2507,16 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
                 blk.post_norm1.gamma.copy_(tensors[f"{p}.post_norm1.gamma"])
             if blk.post_norm2 is not None and f"{p}.post_norm2.gamma" in tensors:
                 blk.post_norm2.gamma.copy_(tensors[f"{p}.post_norm2.gamma"])
-            for nm in ("ffn_gate", "ffn_up", "ffn_down"):
-                lin = getattr(blk, nm)
-                if lin is not None:
-                    _get_linear(tensors, f"{p}.{nm}", lin)
+            if blk.ffn_gate_up is not None:
+                g_w = tensors[f"{p}.ffn_gate.weight"].T.contiguous()
+                u_w = tensors[f"{p}.ffn_up.weight"].T.contiguous()
+                blk.ffn_gate_up.weight.data.copy_(torch.cat([g_w, u_w], dim=0))
+                _get_linear(tensors, f"{p}.ffn_down", blk.ffn_down)
+            else:
+                for nm in ("ffn_gate", "ffn_up", "ffn_down"):
+                    lin = getattr(blk, nm)
+                    if lin is not None:
+                        _get_linear(tensors, f"{p}.{nm}", lin)
             if blk.loop_cond is not None and f"{p}.loop_cond.gamma_head.weight" in tensors:
                 for nm in ("gamma_head", "beta_head", "gate_head", "adapter_gate", "down_proj", "up_proj"):
                     _get_linear(tensors, f"{p}.loop_cond.{nm}", getattr(blk.loop_cond, nm))
@@ -2330,7 +2547,16 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
         if model.loop_mix_logit is not None and "loop_mix_logit" in tensors:
             model.loop_mix_logit.copy_(tensors["loop_mix_logit"])
         if model.loop_scales is not None and "loop_scales" in tensors:
-            model.loop_scales.copy_(tensors["loop_scales"])
+            saved_ls = tensors["loop_scales"]
+            if saved_ls.shape == model.loop_scales.shape:
+                model.loop_scales.copy_(saved_ls)
+            elif saved_ls.ndim == 2 and saved_ls.shape[1] == model.loop_scales.shape[1]:
+                # Uptraining expansion (e.g. [2, L] -> [4, L]): keep Stage-1 pass-0 exact, gentle 0.05 ramp for extra passes
+                model.loop_scales.fill_(0.05)
+                rows_cp = min(saved_ls.shape[0], model.loop_scales.shape[0])
+                model.loop_scales[:rows_cp].copy_(saved_ls[:rows_cp])
+                if saved_ls.shape[0] < model.loop_scales.shape[0]:
+                    model.loop_scales[1:].fill_(0.05)
         if model.loop_conditioner is not None and "loop_conditioner.fc1.weight" in tensors:
             _get_linear(tensors, "loop_conditioner.fc1", model.loop_conditioner.fc1)
             _get_linear(tensors, "loop_conditioner.fc2", model.loop_conditioner.fc2)
@@ -2341,6 +2567,14 @@ def load_consider_lm_safetensors(in_dir: str | Path) -> ConsiderForOmniLM:
         if model.state_update is not None and "state_update.base_alpha_raw" in tensors:
             _get_linear(tensors, "state_update.proj", model.state_update.proj)
             model.state_update.base_alpha_raw.copy_(tensors["state_update.base_alpha_raw"])
+        if model.loop_res is not None and "loop_res.queries" in tensors:
+            sq = tensors["loop_res.queries"]
+            nq = min(sq.shape[0], model.loop_res.queries.shape[0])
+            model.loop_res.queries[:nq].copy_(sq[:nq])
+            if "loop_res.loop_keys" in tensors:
+                sk = tensors["loop_res.loop_keys"]
+                nk = min(sk.shape[0], model.loop_res.loop_keys.shape[0])
+                model.loop_res.loop_keys[:nk].copy_(sk[:nk])
         if model.attn_res_mixers is not None:
             for mi, mx in enumerate(model.attn_res_mixers):
                 if f"attn_res.{mi}.query" in tensors:

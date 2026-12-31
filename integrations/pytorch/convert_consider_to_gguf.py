@@ -132,8 +132,8 @@ def _assert_gguf_supported_config(cfg: ConsiderConfig) -> None:
         unsupported.append("ssmax_scale_sink=True")
     if getattr(cfg, "use_embed_scale", False):
         unsupported.append("use_embed_scale=True")
-    if int(getattr(cfg, "core_loops", 1)) > 1:
-        unsupported.append(f"core_loops={cfg.core_loops}")
+    if int(getattr(cfg, "core_loops", 1)) > 1 and not getattr(cfg, "use_dory_elr", False):
+        unsupported.append(f"non-Dory core_loops={cfg.core_loops}")
     if getattr(cfg, "use_block_msar", False):
         unsupported.append("use_block_msar=True")
     if int(getattr(cfg, "mhc_streams", 1)) > 1:
@@ -144,16 +144,44 @@ def _assert_gguf_supported_config(cfg: ConsiderConfig) -> None:
         )
 
 
+def _eval_linear_np(tensors: dict[str, np.ndarray], prefix: str, x: np.ndarray) -> np.ndarray:
+    """Evaluates Rust-saved Linear `[in, out]` on 1D vector `x` (`[in]`) -> `[out]` in FP32."""
+    w = np.asarray(tensors[f"{prefix}.weight"], dtype=np.float32)  # [in, out]
+    out = x.astype(np.float32) @ w
+    b_key = f"{prefix}.bias"
+    if b_key in tensors:
+        out = out + np.asarray(tensors[b_key], dtype=np.float32)
+    return out
+
+
+def _silu_np(x: np.ndarray) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float32)
+    return x / (1.0 + np.exp(-np.clip(x, -40.0, 40.0)))
+
+
+def _sigmoid_np(x: np.ndarray) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float32)
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -40.0, 40.0)))
+
+
 def convert_consider_to_gguf(
     ckpt_dir: Path,
     tok_path: Path,
     out_path: Path,
     out_type: str = "bf16",
     include_mtp: bool = True,
+    num_loops: int | None = None,
 ) -> Path:
     cfg = ConsiderConfig.from_rust_json(ckpt_dir / "config.json")
     _assert_gguf_supported_config(cfg)
     tensors = _load_safetensors_f32_dict(ckpt_dir / "model.safetensors")
+
+    has_dory = bool(getattr(cfg, "use_dory_elr", False) and "loop_conditioner.fc1.weight" in tensors)
+    eff_loops = max(1, int(num_loops if (num_loops is not None and num_loops > 0) else getattr(cfg, "core_loops", 1)))
+    if not has_dory:
+        eff_loops = 1
+    c_start = int(getattr(cfg, "core_start", 0))
+    c_end = int(getattr(cfg, "core_end", 0))
 
     has_mtp = bool(include_mtp and cfg.use_mtp and "mtp_proj.weight" in tensors and "mtp_norm.gamma" in tensors)
     n_layer_all = int(cfg.num_layers) + (1 if has_mtp else 0)
@@ -193,6 +221,11 @@ def convert_consider_to_gguf(
         writer.add_float32(f"{arch}.final_logit_softcapping", float(cfg.logit_softcap))
     if cfg.reslorb_rank > 0:
         writer.add_uint32(f"{arch}.reslorb_rank", int(cfg.reslorb_rank))
+    if has_dory:
+        writer.add_uint32(f"{arch}.loop.start", c_start)
+        writer.add_uint32(f"{arch}.loop.end", c_end)
+        writer.add_uint32(f"{arch}.loop.count", eff_loops)
+        writer.add_uint32(f"{arch}.loop.gate_rank", int(getattr(cfg, "loop_adapter_rank", 64)))
     if cfg.sliding_window > 0:
         writer.add_uint32(f"{arch}.attention.sliding_window", int(cfg.sliding_window))
         swa_pattern = [
@@ -248,10 +281,42 @@ def convert_consider_to_gguf(
         if final_key in tensors:
             add_w("output_attn_res_query.weight", final_key, force_f32=True)
 
+    # Pre-evaluate static Dory 2.0 loop conditioning vectors for (lp=0..eff_loops-1, total_loops=eff_loops)
+    dory_cond_vecs: list[np.ndarray] = []
+    if has_dory:
+        max_b = max(1, int(getattr(cfg, "loop_max_budget", 4)))
+        for lp in range(eff_loops):
+            inp_c = np.array([float(lp + 1) / float(max_b), float(eff_loops) / float(max_b)], dtype=np.float32)
+            h_c = _silu_np(_eval_linear_np(tensors, "loop_conditioner.fc1", inp_c))
+            dory_cond_vecs.append(_eval_linear_np(tensors, "loop_conditioner.fc2", h_c))
+
+        # Global Dory Seam & StateUpdate tensors (numpy shape [n_passes, d] -> GGML ne=[d, n_passes])
+        add_w("dory.seam_entry_norm.weight", "loop_seam.entry_norm.gamma", force_f32=True)
+        mix_mat = np.stack([_sigmoid_np(_eval_linear_np(tensors, "loop_seam.input_mix", cv)) for cv in dory_cond_vecs], axis=0)
+        esc_mat = np.stack([1.0 + _eval_linear_np(tensors, "loop_seam.entry_gamma", cv) for cv in dory_cond_vecs], axis=0)
+        ebt_mat = np.stack([_eval_linear_np(tensors, "loop_seam.entry_beta", cv) for cv in dory_cond_vecs], axis=0)
+        xsc_mat = np.stack([1.0 + _eval_linear_np(tensors, "loop_seam.exit_gate", cv) for cv in dory_cond_vecs], axis=0)
+        writer.add_tensor("dory.seam_input_mix.weight", mix_mat.astype(np.float32))
+        writer.add_tensor("dory.seam_entry_scale.weight", esc_mat.astype(np.float32))
+        writer.add_tensor("dory.seam_entry_beta.weight", ebt_mat.astype(np.float32))
+        writer.add_tensor("dory.seam_exit_scale.weight", xsc_mat.astype(np.float32))
+        add_w("dory.state_update_proj.weight", "state_update.proj.weight", transpose=True)
+        add_w("dory.state_update_proj.bias", "state_update.proj.bias", force_f32=True)
+        raw_a = float(np.asarray(tensors["state_update.base_alpha_raw"], dtype=np.float32).reshape(-1)[0])
+        softplus_a = float(np.log1p(np.exp(np.clip(raw_a, -30.0, 30.0))))
+        writer.add_tensor("dory.state_update_alpha.weight", np.array([softplus_a], dtype=np.float32))
+        if "loop_res.queries" in tensors and "loop_res.loop_keys" in tensors:
+            lr_q = np.asarray(tensors["loop_res.queries"], dtype=np.float32)[:eff_loops]
+            lr_k = np.asarray(tensors["loop_res.loop_keys"], dtype=np.float32)[: eff_loops + 1]
+            writer.add_tensor("dory.loop_res_query.weight", np.ascontiguousarray(lr_q))
+            writer.add_tensor("dory.loop_res_key.weight", np.ascontiguousarray(lr_k))
+
     for i in range(cfg.num_layers):
         p = f"blocks.{i}"
-        # Fold exact pass-0 learnable residual scale s_{0,i} into post_norm1/post_norm2 (or w_o/ffn_down if no Peri-LN)
-        rs = float(loop_scales[0, i]) if (loop_scales is not None and i < loop_scales.shape[1]) else 1.0
+        use_dory_blk = has_dory and (i >= c_start)
+        # For non-Dory blocks (or prelude blocks 0..c_start-1), fold pass-0 loop_scale into post_norm/w_o/ffn_down.
+        # For Dory-conditioned Core/Output blocks, keep post_norm unscaled and fold loop_scales into dory_res_scale!
+        rs = 1.0 if use_dory_blk else (float(loop_scales[0, i]) if (loop_scales is not None and i < loop_scales.shape[1]) else 1.0)
         has_pn1 = f"{p}.post_norm1.gamma" in tensors
         has_pn2 = f"{p}.post_norm2.gamma" in tensors
 
@@ -303,6 +368,24 @@ def convert_consider_to_gguf(
             if q_key in tensors:
                 add_w(f"blk.{i}.attn_res_query.weight", q_key, force_f32=True)
 
+        if use_dory_blk:
+            lc_p = f"{p}.loop_cond"
+            blk_cvs = dory_cond_vecs if i < c_end else [dory_cond_vecs[-1]]
+            g_rows, b_rows, rs_rows, ag_rows = [], [], [], []
+            for p_idx, cv in enumerate(blk_cvs):
+                ls_row = min(p_idx, loop_scales.shape[0] - 1) if (i < c_end and loop_scales is not None) else 0
+                base_rs = float(loop_scales[ls_row, i]) if (loop_scales is not None and i < loop_scales.shape[1]) else (1.0 if p_idx == 0 else 0.7)
+                g_rows.append(1.0 + _eval_linear_np(tensors, f"{lc_p}.gamma_head", cv))
+                b_rows.append(_eval_linear_np(tensors, f"{lc_p}.beta_head", cv))
+                rs_rows.append(base_rs * (1.0 + _eval_linear_np(tensors, f"{lc_p}.gate_head", cv)))
+                ag_rows.append(_eval_linear_np(tensors, f"{lc_p}.adapter_gate", cv))
+            writer.add_tensor(f"blk.{i}.dory_gamma.weight", np.stack(g_rows, axis=0).astype(np.float32))
+            writer.add_tensor(f"blk.{i}.dory_beta.weight", np.stack(b_rows, axis=0).astype(np.float32))
+            writer.add_tensor(f"blk.{i}.dory_res_scale.weight", np.stack(rs_rows, axis=0).astype(np.float32))
+            writer.add_tensor(f"blk.{i}.dory_adapter_gate.weight", np.stack(ag_rows, axis=0).astype(np.float32))
+            add_w(f"blk.{i}.dory_adapter_down.weight", f"{lc_p}.down_proj.weight", transpose=True)
+            add_w(f"blk.{i}.dory_adapter_up.weight", f"{lc_p}.up_proj.weight", transpose=True)
+
     # Native SwiGLU MTP draft head at block index il = cfg.num_layers
     if has_mtp:
         il = int(cfg.num_layers)
@@ -322,7 +405,11 @@ def convert_consider_to_gguf(
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
     writer.close()
-    print(f"[convert_consider_to_gguf] Wrote {out_path} ({out_path.stat().st_size / 1e6:.2f} MB, type={out_type}, mtp={has_mtp}, pre={'consider' if tok_meta.single_digit_numbers else 'default'})")
+    print(
+        f"[convert_consider_to_gguf] Wrote {out_path} ({out_path.stat().st_size / 1e6:.2f} MB, "
+        f"type={out_type}, loops={eff_loops}, dory={has_dory}, mtp={has_mtp}, "
+        f"pre={'consider' if tok_meta.single_digit_numbers else 'default'})"
+    )
     return out_path
 
 
@@ -335,9 +422,17 @@ def main() -> None:
     ap.add_argument("--tokenizer", type=Path, default=default_tok)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--outtype", choices=("bf16", "f16", "f32"), default="bf16")
+    ap.add_argument("--loops", type=int, default=0, help="Override Dory ELR export loop count K=1..4 (0 = checkpoint cfg.core_loops)")
     ap.add_argument("--no-mtp", action="store_true", help="Omit MTP head tensors from GGUF")
     args = ap.parse_args()
-    convert_consider_to_gguf(args.ckpt, args.tokenizer, args.out, args.outtype, include_mtp=(not args.no_mtp))
+    convert_consider_to_gguf(
+        args.ckpt,
+        args.tokenizer,
+        args.out,
+        args.outtype,
+        include_mtp=(not args.no_mtp),
+        num_loops=(args.loops if args.loops > 0 else None),
+    )
 
 
 if __name__ == "__main__":

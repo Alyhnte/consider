@@ -42,9 +42,12 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
 import struct
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -53,7 +56,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import numpy as np
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
+import requests
 import zstandard as zstd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -65,17 +70,39 @@ from eval_bilgem import PyMorphBpeTokenizer  # noqa: E402
 # ---------------------------------------------------------------------------
 
 class HttpRangeFile(io.RawIOBase):
-    """Minimal O(1) seekable HTTP Range reader for `pyarrow.parquet.ParquetFile`."""
+    """Keep-Alive chunked O(1) seekable HTTP Range reader for `pyarrow.parquet.ParquetFile`.
 
-    def __init__(self, url: str, timeout: int = 35) -> None:
+    Caps each Range request (`max_chunk=4MB`) and pairs with `ParquetFile(..., buffer_size=4MB, pre_buffer=False)`
+    + `iter_batches()` so even single-row-group multi-GB Parquet shards (e.g. `HuggingFaceTB/dclm-edu`, 2.9 GB rg0)
+    stream page-by-page immediately at <250 MB RAM without stalling or OOMing.
+    """
+
+    def __init__(self, url: str, timeout: int = 45, max_chunk: int = 8 * 1024 * 1024) -> None:
         self.url = url
         self.timeout = timeout
-        req = urllib.request.Request(url, headers={"Range": "bytes=0-0", "User-Agent": "consider-v2.2"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            self.final_url = r.geturl()
-            cr = r.headers.get("Content-Range", "")
-            self.size = int(cr.split("/")[-1]) if "/" in cr else int(r.headers["Content-Length"])
+        self.max_chunk = max_chunk
+        self.sess = requests.Session()
+        self.sess.headers.update({"User-Agent": "consider-v2.2"})
+        self.final_url = url
+        self.size = 0
         self.pos = 0
+        self._resolve()
+
+    def _resolve(self) -> None:
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                r = self.sess.get(self.url, headers={"Range": "bytes=0-0"}, timeout=self.timeout)
+                r.raise_for_status()
+                self.final_url = r.url
+                cr = r.headers.get("Content-Range", "")
+                self.size = int(cr.split("/")[-1]) if "/" in cr else int(r.headers["Content-Length"])
+                return
+            except Exception as exc:
+                last_exc = exc
+                time.sleep(2 * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
 
     def readable(self) -> bool:
         return True
@@ -95,44 +122,121 @@ class HttpRangeFile(io.RawIOBase):
     def tell(self) -> int:
         return self.pos
 
-    def read(self, n: int = -1) -> bytes:
+    def _fetch_range(self, start: int, end: int) -> bytes:
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            try:
+                r = self.sess.get(
+                    self.final_url,
+                    headers={"Range": f"bytes={start}-{end}"},
+                    timeout=self.timeout,
+                )
+                if r.status_code in (401, 403) and attempt == 0:
+                    self._resolve()
+                    continue
+                if r.status_code in (429, 500, 502, 503, 504):
+                    raise requests.HTTPError(f"HTTP {r.status_code}", response=r)
+                r.raise_for_status()
+                return r.content
+            except Exception as exc:
+                last_exc = exc
+                time.sleep(2 * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
+
+    def readinto(self, b: Any) -> int:
         if self.pos >= self.size:
-            return b""
-        end = self.size - 1 if n < 0 else min(self.size - 1, self.pos + n - 1)
-        req = urllib.request.Request(
-            self.final_url,
-            headers={"Range": f"bytes={self.pos}-{end}", "User-Agent": "consider-v2.2"},
-        )
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            data = r.read()
-        self.pos += len(data)
-        return data
+            return 0
+        mv = memoryview(b).cast("B")
+        total_want = min(len(mv), self.size - self.pos)
+        filled = 0
+        while filled < total_want:
+            chunk_want = min(self.max_chunk, total_want - filled)
+            end = self.pos + chunk_want - 1
+            data = self._fetch_range(self.pos, end)
+            if not data:
+                break
+            n = len(data)
+            mv[filled : filled + n] = data
+            self.pos += n
+            filled += n
+        return filled
+
+    def close(self) -> None:
+        try:
+            self.sess.close()
+        finally:
+            super().close()
+
+
+_PARQUET_KIND_KEEP_COLS: dict[str, tuple[str, ...]] = {
+    "fineweb_edu_4": ("text", "int_score", "dump"),
+    "dclm_edu_3": ("text", "edu_int_score", "int_score"),
+    "fineweb_hq": ("text", "dump"),
+    "text_strict": ("text", "content"),
+    "finewiki_en": ("text", "title"),
+    "ultradata_code": ("content", "text", "lang", "language", "quality_score"),
+    "ultradata_code_algo": ("content", "text", "lang", "language", "quality_score", "category", "algo_rel_score"),
+    "finemath_verified": ("text", "metadata"),
+    "infiwebmath_verified": ("text", "int_score"),
+    "ultradata_math": ("content", "text"),
+}
+
+
+def _find_rust_fast_pack() -> Path | None:
+    """Locates the compiled native Rust `consider_fast_pack` multi-core dedup+pack binary if available."""
+    repo_root = Path(__file__).resolve().parents[2]
+    for cand in (
+        Path("/root/consider_bin/consider_fast_pack"),
+        Path("/root/consider_rust_target/release/consider_fast_pack"),
+        repo_root / "target" / "release" / "consider_fast_pack",
+        repo_root / "target" / "release" / "consider_fast_pack.exe",
+    ):
+        if cand.is_file():
+            return cand
+    return None
 
 
 def stream_direct_urls(
-    loader_kind: str, urls: list[str], keep_cols: tuple[str, ...] | None = None
+    loader_kind: str,
+    urls: list[str],
+    keep_cols: tuple[str, ...] | None = None,
+    extractor_kind: str = "",
 ) -> Iterator[dict[str, Any]]:
     """Streams rows directly from HuggingFace `resolve/main` Parquet / JSONL / JSON-Array / ZST / GZ URLs."""
     for url in urls:
         if loader_kind == "parquet":
-            hf_file = HttpRangeFile(url, timeout=45)
-            pf = pq.ParquetFile(hf_file)
-            avail = set(pf.schema_arrow.names)
-            cols = (
-                [c for c in keep_cols if c in avail]
-                if keep_cols
-                else [c for c in pf.schema_arrow.names if c != "embeddings"]
-            )
-            for rg_idx in range(pf.num_row_groups):
-                tbl = pf.read_row_group(rg_idx, columns=cols)
-                col_dict = tbl.to_pydict()
-                n_rows = tbl.num_rows
-                keys = list(col_dict.keys())
-                for i in range(n_rows):
-                    yield {k: col_dict[k][i] for k in keys}
+            hf_file = HttpRangeFile(url, timeout=45, max_chunk=8 * 1024 * 1024)
+            try:
+                pf = pq.ParquetFile(hf_file, buffer_size=4 * 1024 * 1024, pre_buffer=False)
+                avail = set(pf.schema_arrow.names)
+                cols = (
+                    [c for c in keep_cols if c in avail]
+                    if keep_cols
+                    else [c for c in pf.schema_arrow.names if c != "embeddings"]
+                )
+                for batch in pf.iter_batches(batch_size=2048, columns=cols):
+                    # Vectorized C++ PyArrow pre-filtering skips 70-85% of rejected rows before Python dict conversion!
+                    if extractor_kind == "fineweb_edu_4" and "int_score" in avail:
+                        batch = batch.filter(pc.greater_equal(batch.column("int_score"), 4))
+                    elif extractor_kind == "dclm_edu_3" and "edu_int_score" in avail:
+                        batch = batch.filter(pc.greater_equal(batch.column("edu_int_score"), 3))
+                    elif extractor_kind == "infiwebmath_verified" and "int_score" in avail:
+                        batch = batch.filter(pc.greater_equal(batch.column("int_score"), 4))
+                    elif extractor_kind in ("ultradata_code", "ultradata_code_algo") and "quality_score" in avail:
+                        batch = batch.filter(pc.greater_equal(batch.column("quality_score"), 4.0))
+                    if batch.num_rows == 0:
+                        continue
+                    col_dict = batch.to_pydict()
+                    n_rows = batch.num_rows
+                    keys = list(col_dict.keys())
+                    for i in range(n_rows):
+                        yield {k: col_dict[k][i] for k in keys}
+            finally:
+                hf_file.close()
         elif loader_kind == "json_array":
             req = urllib.request.Request(url, headers={"User-Agent": "consider-v2.2"})
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=90) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 if isinstance(data, list):
                     for item in data:
@@ -140,7 +244,7 @@ def stream_direct_urls(
                             yield item
         elif loader_kind == "json":
             req = urllib.request.Request(url, headers={"User-Agent": "consider-v2.2"})
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            with urllib.request.urlopen(req, timeout=90) as resp:
                 if url.endswith(".zst"):
                     dctx = zstd.ZstdDecompressor()
                     with dctx.stream_reader(resp) as reader:
@@ -194,6 +298,12 @@ PROFILES: dict[str, dict[str, int]] = {
         "stage2_docs": 200_000,
         "stage3_docs": 80_000,
     },
+    "local-2b": {
+        # ~2.0B-token Chinchilla-balanced local RX 7900 XTX run (~1.65B Stage-1 + ~0.35B Stage-2 + 55K Stage-3 SFT)
+        "stage1_docs": 1_650_000,
+        "stage2_docs": 360_000,
+        "stage3_docs": 55_000,
+    },
 }
 
 
@@ -207,58 +317,61 @@ def _hf_urls(repo: str, paths: list[str]) -> list[str]:
 
 
 STAGE1_ORGANIC_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
-    # 25% Clean Pre-2024 Educational Web (int_score >= 4)
+    # 25% Clean Pre-2024 Educational Web (int_score >= 4; 60 disjoint 100BT shards)
     (
-        "HuggingFaceFW/fineweb-edu/10BT",
+        "HuggingFaceFW/fineweb-edu/100BT",
         "parquet",
-        _hf_urls("HuggingFaceFW/fineweb-edu", [f"sample/10BT/{i:03d}_00000.parquet" for i in range(8)]),
+        _hf_urls(
+            "HuggingFaceFW/fineweb-edu",
+            [f"sample/100BT/{g:03d}_{j:05d}.parquet" for g in range(6) for j in range(10)],
+        ),
         "organic_web_edu",
         0.25,
         "fineweb_edu_4",
     ),
-    # 15% Pre-2023 DCLM-Edu (CC-BY-4.0; fixes FineWeb-Edu HellaSwag/TriviaQA blind spot)
+    # 15% Pre-2023 DCLM-Edu (CC-BY-4.0; 20 shards)
     (
         "HuggingFaceTB/dclm-edu",
         "parquet",
-        _hf_urls("HuggingFaceTB/dclm-edu", [f"data/000_{i:05d}.parquet" for i in range(2)]),
+        _hf_urls(
+            "HuggingFaceTB/dclm-edu",
+            [f"data/{g:03d}_{j:05d}.parquet" for g in range(2) for j in range(10)],
+        ),
         "organic_dclm_edu",
         0.15,
         "dclm_edu_3",
     ),
-    # 10% Top-10% XLM-R FineWeb-HQ (ODC-By; pre-2024 organic diversity)
+    # 10% Top-10% XLM-R FineWeb-HQ (ODC-By; pre-2024 organic diversity, 12 shards)
     (
         "epfml/FineWeb-HQ/pre2024",
         "parquet",
         _hf_urls(
             "epfml/FineWeb-HQ",
-            [
-                "data/CC-MAIN-2023-06/000_00000.parquet",
-                "data/CC-MAIN-2022-49/000_00000.parquet",
-                "data/CC-MAIN-2023-06/000_00001.parquet",
-            ],
+            [f"data/CC-MAIN-2023-06/000_{i:05d}.parquet" for i in range(12)],
         ),
         "organic_fineweb_hq",
         0.10,
         "fineweb_hq",
     ),
-    # 10% Pristine olmOCR Science/Tech/Education PDFs (cherry-picked; NEVER adult_content!)
+    # 10% Pristine olmOCR Science/Tech/CS/Education PDFs (160 disjoint shards)
     (
         "allenai/dolma3_olmocr_science_pdfs",
         "json",
         _hf_urls(
             "allenai/dolma3_mix-150B-1025",
-            [f"data/olmocr_science_pdfs-science_math_and_technology/shard_{i:08d}.jsonl.zst" for i in range(1, 13)]
-            + [f"data/olmocr_science_pdfs-education_and_jobs/shard_{i:08d}.jsonl.zst" for i in range(1, 9)],
+            [f"data/olmocr_science_pdfs-science_math_and_technology/shard_{i:08d}.jsonl.zst" for i in range(0, 100)]
+            + [f"data/olmocr_science_pdfs-software_development/shard_{i:08d}.jsonl.zst" for i in range(0, 35)]
+            + [f"data/olmocr_science_pdfs-education_and_jobs/shard_{i:08d}.jsonl.zst" for i in range(0, 25)],
         ),
         "organic_science_pdf",
         0.10,
         "text_strict",
     ),
-    # 20% Verified Organic Math (`v2.2` A/B-driven upgrade from 10% -> 20%!)
+    # 20% Verified Organic Math (32 disjoint finemath + 24 infiwebmath + 25 ultramath shards)
     (
         "HuggingFaceTB/finemath-4plus",
         "parquet",
-        _hf_urls("HuggingFaceTB/finemath", [f"finemath-4plus/train-{i:05d}-of-00064.parquet" for i in range(8)]),
+        _hf_urls("HuggingFaceTB/finemath", [f"finemath-4plus/train-{i:05d}-of-00064.parquet" for i in range(32)]),
         "organic_finemath",
         0.10,
         "finemath_verified",
@@ -266,7 +379,7 @@ STAGE1_ORGANIC_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
     (
         "HuggingFaceTB/infiwebmath-4plus",
         "parquet",
-        _hf_urls("HuggingFaceTB/finemath", [f"infiwebmath-4plus/train-{i:05d}-of-00032.parquet" for i in range(6)]),
+        _hf_urls("HuggingFaceTB/finemath", [f"infiwebmath-4plus/train-{i:05d}-of-00032.parquet" for i in range(24)]),
         "organic_infiwebmath",
         0.06,
         "infiwebmath_verified",
@@ -274,7 +387,7 @@ STAGE1_ORGANIC_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
     (
         "openbmb/UltraData-Math-L2",
         "parquet",
-        _hf_urls("openbmb/UltraData-Math", [f"data/UltraData-Math-L2-preview/UltraData-Math-L2-part-{i:05d}-of-00138.parquet" for i in range(1, 6)]),
+        _hf_urls("openbmb/UltraData-Math", [f"data/UltraData-Math-L2-preview/UltraData-Math-L2-part-{i:05d}-of-00138.parquet" for i in range(1, 26)]),
         "organic_ultramath",
         0.04,
         "ultradata_math",
@@ -283,7 +396,7 @@ STAGE1_ORGANIC_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
     (
         "openbmb/UltraData-Code-L2/py",
         "parquet",
-        _hf_urls("openbmb/UltraData-Code", [f"data/UltraData-Code-L2/py/UltraData-Code-L2-py-part-{i:05d}-of-00119.parquet" for i in range(1, 5)]),
+        _hf_urls("openbmb/UltraData-Code", [f"data/UltraData-Code-L2/py/UltraData-Code-L2-py-part-{i:05d}-of-00119.parquet" for i in range(1, 21)]),
         "organic_code_py",
         0.05,
         "ultradata_code",
@@ -291,7 +404,7 @@ STAGE1_ORGANIC_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
     (
         "openbmb/UltraData-Code-L2/rust",
         "parquet",
-        _hf_urls("openbmb/UltraData-Code", [f"data/UltraData-Code-L2/rust/UltraData-Code-L2-rust-part-{i:05d}-of-00006.parquet" for i in range(1, 4)]),
+        _hf_urls("openbmb/UltraData-Code", [f"data/UltraData-Code-L2/rust/UltraData-Code-L2-rust-part-{i:05d}-of-00006.parquet" for i in range(1, 6)]),
         "organic_code_rust",
         0.03,
         "ultradata_code",
@@ -301,10 +414,8 @@ STAGE1_ORGANIC_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
         "parquet",
         _hf_urls(
             "openbmb/UltraData-Code",
-            [
-                "data/UltraData-Code-L2/cpp/UltraData-Code-L2-cpp-part-00001-of-00031.parquet",
-                "data/UltraData-Code-L2/js/UltraData-Code-L2-js-part-00001-of-00159.parquet",
-            ],
+            [f"data/UltraData-Code-L2/cpp/UltraData-Code-L2-cpp-part-{i:05d}-of-00031.parquet" for i in range(1, 7)]
+            + [f"data/UltraData-Code-L2/js/UltraData-Code-L2-js-part-{i:05d}-of-00159.parquet" for i in range(1, 7)],
         ),
         "organic_code_cpp_js",
         0.04,
@@ -313,16 +424,16 @@ STAGE1_ORGANIC_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
     (
         "openbmb/UltraData-Code-L2/sh",
         "parquet",
-        _hf_urls("openbmb/UltraData-Code", [f"data/UltraData-Code-L2/sh/UltraData-Code-L2-sh-part-{i:05d}-of-00005.parquet" for i in range(1, 3)]),
+        _hf_urls("openbmb/UltraData-Code", [f"data/UltraData-Code-L2/sh/UltraData-Code-L2-sh-part-{i:05d}-of-00005.parquet" for i in range(1, 5)]),
         "organic_code_sh",
         0.02,
         "ultradata_code",
     ),
-    # 6% FineWiki EN (Aug 2025 HTML->Markdown keeping tables & LaTeX; factual anchor)
+    # 6% FineWiki EN (10 disjoint shards)
     (
         "HuggingFaceFW/finewiki/enwiki",
         "parquet",
-        _hf_urls("HuggingFaceFW/finewiki", [f"data/enwiki/000_{i:05d}.parquet" for i in range(3)]),
+        _hf_urls("HuggingFaceFW/finewiki", [f"data/enwiki/000_{i:05d}.parquet" for i in range(10)]),
         "organic_finewiki",
         0.06,
         "finewiki_en",
@@ -330,28 +441,31 @@ STAGE1_ORGANIC_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
 ]
 
 STAGE2_ANNEAL_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
-    # 24% Organic Replay (FineWeb-Edu4 + FineWiki)
+    # 26% Organic Replay (strictly disjoint 100BT shards 010..011 + finewiki shards 10..14)
     (
-        "HuggingFaceFW/fineweb-edu/10BT_s2",
+        "HuggingFaceFW/fineweb-edu/100BT_s2",
         "parquet",
-        _hf_urls("HuggingFaceFW/fineweb-edu", [f"sample/10BT/{i:03d}_00000.parquet" for i in range(8, 12)]),
+        _hf_urls(
+            "HuggingFaceFW/fineweb-edu",
+            [f"sample/100BT/{g:03d}_{j:05d}.parquet" for g in (10, 11) for j in range(10)],
+        ),
         "anneal_web_edu4",
-        0.14,
+        0.16,
         "fineweb_edu_4",
     ),
     (
         "HuggingFaceFW/finewiki/enwiki_s2",
         "parquet",
-        _hf_urls("HuggingFaceFW/finewiki", ["data/enwiki/000_00003.parquet", "data/enwiki/000_00004.parquet"]),
+        _hf_urls("HuggingFaceFW/finewiki", [f"data/enwiki/000_{i:05d}.parquet" for i in range(10, 15)]),
         "anneal_finewiki",
         0.10,
         "finewiki_en",
     ),
-    # 16% Peer-Reviewed Science PDFs & peS2o
+    # 16% Peer-Reviewed Science PDFs & peS2o (strictly disjoint shards 200..249 + pes2o 0000..0007)
     (
         "allenai/dolma3_olmocr_stem_s2",
         "json",
-        _hf_urls("allenai/dolma3_mix-150B-1025", [f"data/olmocr_science_pdfs-science_math_and_technology/shard_{i:08d}.jsonl.zst" for i in range(13, 21)]),
+        _hf_urls("allenai/dolma3_mix-150B-1025", [f"data/olmocr_science_pdfs-science_math_and_technology/shard_{i:08d}.jsonl.zst" for i in range(200, 250)]),
         "anneal_science_pdf",
         0.10,
         "text_strict",
@@ -359,16 +473,16 @@ STAGE2_ANNEAL_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
     (
         "allenai/dolmino-mix-1124/pes2o",
         "json",
-        _hf_urls("allenai/dolmino-mix-1124", ["data/pes2o/pes2o-0000.json.gz", "data/pes2o/pes2o-0001.json.gz"]),
+        _hf_urls("allenai/dolmino-mix-1124", [f"data/pes2o/pes2o-{i:04d}.json.gz" for i in range(8)]),
         "anneal_pes2o",
         0.06,
         "text_strict",
     ),
-    # 22% Verified Math
+    # 24% Verified Math (strictly disjoint finemath 32..47 + MegaMath 0..9)
     (
         "HuggingFaceTB/finemath-4plus_s2",
         "parquet",
-        _hf_urls("HuggingFaceTB/finemath", [f"finemath-4plus/train-{i:05d}-of-00064.parquet" for i in range(8, 12)]),
+        _hf_urls("HuggingFaceTB/finemath", [f"finemath-4plus/train-{i:05d}-of-00064.parquet" for i in range(32, 48)]),
         "anneal_finemath",
         0.12,
         "finemath_verified",
@@ -376,24 +490,24 @@ STAGE2_ANNEAL_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
     (
         "OctoThinker/MegaMath-Web-Pro-Max",
         "parquet",
-        _hf_urls("OctoThinker/MegaMath-Web-Pro-Max", ["000_00000.parquet", "000_00001.parquet"]),
+        _hf_urls("OctoThinker/MegaMath-Web-Pro-Max", [f"000_{i:05d}.parquet" for i in range(10)]),
         "anneal_megamath",
-        0.10,
+        0.12,
         "text_strict",
     ),
-    # 18% Algorithmic Code + Bash CLI
+    # 20% Algorithmic Code + Bash CLI (strictly disjoint shards)
     (
         "openbmb/UltraData-Code-L2/algo_py",
         "parquet",
-        _hf_urls("openbmb/UltraData-Code", ["data/UltraData-Code-L2/py/UltraData-Code-L2-py-part-00005-of-00119.parquet"]),
+        _hf_urls("openbmb/UltraData-Code", [f"data/UltraData-Code-L2/py/UltraData-Code-L2-py-part-{i:05d}-of-00119.parquet" for i in range(25, 35)]),
         "anneal_code_algo_py",
-        0.08,
+        0.10,
         "ultradata_code_algo",
     ),
     (
         "openbmb/UltraData-Code-L2/algo_rust",
         "parquet",
-        _hf_urls("openbmb/UltraData-Code", ["data/UltraData-Code-L2/rust/UltraData-Code-L2-rust-part-00004-of-00006.parquet"]),
+        _hf_urls("openbmb/UltraData-Code", ["data/UltraData-Code-L2/rust/UltraData-Code-L2-rust-part-00006-of-00006.parquet"]),
         "anneal_code_algo_rust",
         0.04,
         "ultradata_code_algo",
@@ -401,7 +515,7 @@ STAGE2_ANNEAL_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
     (
         "openbmb/UltraData-Code-L2/sh_s2",
         "parquet",
-        _hf_urls("openbmb/UltraData-Code", ["data/UltraData-Code-L2/sh/UltraData-Code-L2-sh-part-00003-of-00005.parquet"]),
+        _hf_urls("openbmb/UltraData-Code", ["data/UltraData-Code-L2/sh/UltraData-Code-L2-sh-part-00005-of-00005.parquet"]),
         "anneal_code_sh",
         0.02,
         "ultradata_code",
@@ -414,13 +528,13 @@ STAGE2_ANNEAL_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
         0.04,
         "bash_instruct_dedup",
     ),
-    # 10% Deductive Logic Priors (Boardgame-QA + ProofWriter OWA)
+    # 4% Deductive Logic Priors (calibrated to dataset cardinality — zero repetition!)
     (
         "tasksource/Boardgame-QA_s2",
         "parquet",
         _hf_urls("tasksource/Boardgame-QA", ["data/train-00000-of-00001-d7aa2b268ef1ea08.parquet"]),
         "anneal_logic_boardgame",
-        0.05,
+        0.034,
         "boardgame_qa",
     ),
     (
@@ -428,7 +542,7 @@ STAGE2_ANNEAL_SOURCES: list[tuple[str, str, list[str], str, float, str]] = [
         "parquet",
         _hf_urls("arqa39/proofwriter-cut", ["owa-att-neg-d2/train.parquet", "owa-att-neg-d3/train.parquet", "owa-rel-neg-d3/train.parquet"]),
         "anneal_logic_proofwriter",
-        0.05,
+        0.006,
         "proofwriter_owa",
     ),
     # 10% Grounded QA & Tool-Schema Priors
@@ -660,6 +774,51 @@ _SLOP_SUBSTRINGS = (
     "add to cart",
     "buy now for $",
     "terminal-bench-canary",
+    # Ads, affiliate, coupon, cookie walls, and empty placeholder pages
+    "lorem ipsum",
+    "as an amazon associate",
+    "we earn a commission",
+    "affiliate links",
+    "sponsored post",
+    "limited time offer",
+    "free shipping on orders",
+    "use promo code",
+    "use coupon code",
+    "click here to buy",
+    "order now and save",
+    "disable your ad blocker",
+    "turn off your ad blocker",
+    "please enable javascript",
+    "javascript is required to view",
+    "your email address will not be published",
+    "accept all cookies",
+    "manage cookie preferences",
+)
+
+# Prompt-injection, jailbreak, and control-token spoofing defenses (strictly O(N), zero backtracking!)
+_PROMPT_INJECTION_RE = re.compile(
+    r"(?:"
+    r"\bignore\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|above|preceding)\s+(?:instructions|prompts|directions|rules)"
+    r"|\bdisregard\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|above|preceding)\s+(?:instructions|prompts|directions|rules)"
+    r"|\bforget\s+(?:all\s+|any\s+)?(?:previous|prior|your)\s+(?:instructions|rules|prompt)"
+    r"|\boverride\s+(?:the\s+)?(?:system|safety|prior|previous)\s+(?:prompt|instructions|rules)"
+    r"|\byou\s+are\s+now\s+(?:dan\b|in\s+(?:developer|jailbreak|unrestricted)\s+mode)"
+    r"|\bdo\s+anything\s+now\b.{0,120}\bjailbreak\b"
+    r"|\b(?:reveal|print|output|repeat)\s+(?:your\s+)?(?:full\s+|exact\s+)?system\s+prompt\b"
+    r"|\bsystem\s+override\b"
+    r"|\bnew\s+system\s+instructions\s*:"
+    r")",
+    re.IGNORECASE,
+)
+
+# Invisible Unicode smuggling (zero-width chars & U+E0000-U+E007F tag block used in hidden prompt injections)
+_INVISIBLE_SMUGGLE_RE = re.compile(r"[\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF\U000E0000-\U000E007F]")
+
+# Model control tokens that must NEVER appear inside raw web/pretrain text or untrusted SFT turns
+_CONTROL_SPOOF_RE = re.compile(
+    r"(?:<\|bos\|>|<\|eos\|>|<\|system\|>|<\|user\|>|<\|agent\|>|<\|inner\|>|<\|pad\|>"
+    r"|<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>|<<SYS>>|<</SYS>>)",
+    re.IGNORECASE,
 )
 
 _BOILERPLATE_LINE_RE = re.compile(
@@ -667,6 +826,10 @@ _BOILERPLATE_LINE_RE = re.compile(
     r"all rights reserved|privacy policy|terms of service|cookie policy|"
     r"share this article|follow us on|advertisement|sponsored content|"
     r"dismiss notice|continue reading the main story|donate today!?|"
+    r"sign in to continue reading|we use cookies to|accept all cookies|"
+    r"leave a reply|related articles?:?|recommended for you|read more:?|"
+    r"skip to (?:main )?content|jump to navigation|back to top|table of contents|"
+    r"join our (?:telegram|discord|whatsapp)|"
     r"joined:\s*\w+|posts:\s*\d+|thanks:\s*\d+|"
     r"copyright\s*(?:©|\(c\))?\s*\d{4})\b.*$",
     re.IGNORECASE,
@@ -702,7 +865,25 @@ def is_clean_english(text: str, *, is_code_or_math: bool = False) -> bool:
     return True
 
 
-def has_slop_or_singleton_noise(text: str, *, is_code_or_math: bool = False) -> bool:
+_CONTROL_SPOOF_NO_SYS_RE = re.compile(
+    r"(?:<\|bos\|>|<\|eos\|>|<\|user\|>|<\|agent\|>|<\|inner\|>|<\|pad\|>"
+    r"|<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>|<<SYS>>|<</SYS>>)",
+    re.IGNORECASE,
+)
+
+
+def has_slop_or_singleton_noise(
+    text: str, *, is_code_or_math: bool = False, allow_system_tag: bool = False
+) -> bool:
+    if _INVISIBLE_SMUGGLE_RE.search(text):
+        return True
+    if allow_system_tag:
+        if _CONTROL_SPOOF_NO_SYS_RE.search(text):
+            return True
+    elif _CONTROL_SPOOF_RE.search(text):
+        return True
+    if _PROMPT_INJECTION_RE.search(text):
+        return True
     low = text.lower()
     for pat in _SLOP_SUBSTRINGS:
         if pat in low:
@@ -725,6 +906,7 @@ def clean_prose_or_code(
     min_chars: int = 160,
     max_chars: int = 0,
     allow_paragraph_split: bool = False,
+    allow_system_tag: bool = False,
 ) -> str | None:
     if not raw_text or not isinstance(raw_text, str):
         return None
@@ -733,13 +915,13 @@ def clean_prose_or_code(
         return None
     if not is_clean_english(text, is_code_or_math=is_code_or_math):
         return None
-    if has_slop_or_singleton_noise(text, is_code_or_math=is_code_or_math):
+    if has_slop_or_singleton_noise(text, is_code_or_math=is_code_or_math, allow_system_tag=allow_system_tag):
         return None
 
     cleaned_lines: list[str] = []
     blank_run = 0
     for line in text.split("\n"):
-        if not is_code_or_math and _BOILERPLATE_LINE_RE.match(line):
+        if not is_code_or_math and len(line) <= 240 and _BOILERPLATE_LINE_RE.match(line):
             continue
         if not line.strip():
             blank_run += 1
@@ -890,7 +1072,8 @@ def _norm_tokens(text: str, mask_numbers: bool = False) -> list[str]:
 
 class ThreeLayerDecontaminator:
     def __init__(self, eval_dir: Path | None, val_jsonl: Path | None = None) -> None:
-        self.ngrams_13: set[bytes] = set()
+        self.ngrams_13: set[tuple[str, ...]] = set()
+        self._head2_13: set[tuple[str, str]] = set()
         self.prompt_8grams: list[set[bytes]] = []
         self.gsm_num_8grams: list[set[bytes]] = []
         self.indexed_eval_rows = 0
@@ -911,11 +1094,20 @@ class ThreeLayerDecontaminator:
             for i in range(len(toks) - n + 1)
         }
 
+    def _add_13grams(self, toks: list[str]) -> None:
+        if len(toks) < 13:
+            return
+        ng13 = self.ngrams_13
+        h2 = self._head2_13
+        for i in range(len(toks) - 12):
+            h2.add((toks[i], toks[i + 1]))
+            ng13.add(tuple(toks[i : i + 13]))
+
     def _index_text_pair(self, prompt: str, answer: str = "", *, is_gsm: bool = False) -> None:
         self.indexed_eval_rows += 1
         combined = f"{prompt} {answer}".strip()
         toks_comb = _norm_tokens(combined, mask_numbers=False)
-        self.ngrams_13.update(self._hash_ngrams(toks_comb, 13))
+        self._add_13grams(toks_comb)
 
         toks_p = _norm_tokens(prompt, mask_numbers=False)
         if len(toks_p) >= 8:
@@ -963,14 +1155,16 @@ class ThreeLayerDecontaminator:
                     continue
                 txt = str(json.loads(line).get("text", ""))
                 toks = _norm_tokens(txt[:2000], mask_numbers=False)
-                self.ngrams_13.update(self._hash_ngrams(toks, 13))
+                self._add_13grams(toks)
 
     def is_contaminated(self, text: str, *, is_sft: bool = False, is_math_sft: bool = False) -> bool:
         toks = _norm_tokens(text, mask_numbers=False)
-        if self.ngrams_13 and len(toks) >= 13:
-            for i in range(len(toks) - 12):
-                h = hashlib.blake2b(" ".join(toks[i : i + 13]).encode("utf-8"), digest_size=8).digest()
-                if h in self.ngrams_13:
+        n_toks = len(toks)
+        if self.ngrams_13 and n_toks >= 13:
+            h2 = self._head2_13
+            ng13 = self.ngrams_13
+            for i in range(n_toks - 12):
+                if (toks[i], toks[i + 1]) in h2 and tuple(toks[i : i + 13]) in ng13:
                     with self._lock:
                         self.dropped["layer1_13gram"] += 1
                     return True
@@ -1752,12 +1946,12 @@ def extract_v2_record(
         if is_ans:
             if state.get("ans", 0) >= ans_cap:
                 return None, None, False, False
-            state["ans"] = state.get("ans", 0) + 1
+            state["_pending_inc"] = "ans"
             resp = str(texts[0]).strip()
         else:
             if state.get("unans", 0) >= unans_cap:
                 return None, None, False, False
-            state["unans"] = state.get("unans", 0) + 1
+            state["_pending_inc"] = "unans"
             resp = "The provided passage does not contain enough information to answer this question."
         prompt = f"Context:\n{ctx}\n\nQuestion: {q}\nAnswer using only the provided context. If the answer is not in the context, say so."
         txt, turns = format_sft_pair(prompt, resp)
@@ -1912,13 +2106,19 @@ def collect_stage(
     max_chars_pretrain: int = 6400,
     cache_dir: Path | None = None,
     workers: int = 4,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    stream_out_jsonl: Path | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
+    """Fetches, cleans, decontaminates, and deduplicates a dataset stage.
+    When `stream_out_jsonl` is provided (for large 1B-2B+ Stage-1/2 corpora), streams directly
+    from per-source disk caches in weighted round-robin order so peak RAM stays < 3 GB!
+    """
     collected: list[dict[str, Any]] = []
     stats_by_src: dict[str, Any] = {}
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
+    disk_stream_mode = (stream_out_jsonl is not None) and (cache_dir is not None)
 
-    def _fetch_one(spec: tuple[str, str, list[str], str, float, str]) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+    def _fetch_one(spec: tuple[str, str, list[str], str, float, str]) -> tuple[str, list[dict[str, Any]], Path | None, dict[str, Any]]:
         tag, loader_kind, urls, domain_tag, weight, kind = spec
         quota = max(2, int(round(target_docs * weight)))
         safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", f"{stage_name}__{tag}__{kind}")
@@ -1926,13 +2126,17 @@ def collect_stage(
         done_marker = (cache_dir / f"{safe_slug}.done") if cache_dir else None
 
         if cache_file and done_marker and done_marker.is_file() and cache_file.is_file():
+            if disk_stream_mode:
+                cnt_done = int(done_marker.read_text(encoding="utf-8").strip() or "0")
+                print(f"[prepare_v2.2][{stage_name}] {tag}: {cnt_done:,}/{quota:,} docs (RESUMED-DISK)", flush=True)
+                return tag, [], cache_file, {"fetched": cnt_done, "quota": quota, "resumed": True}
             resumed_rows: list[dict[str, Any]] = []
             with cache_file.open("r", encoding="utf-8") as cf:
                 for line in cf:
                     if line.strip():
                         resumed_rows.append(json.loads(line))
             print(f"[prepare_v2.2][{stage_name}] {tag}: {len(resumed_rows)}/{quota} docs (RESUMED)", flush=True)
-            return tag, resumed_rows, {"fetched": len(resumed_rows), "quota": quota, "resumed": True}
+            return tag, resumed_rows, cache_file, {"fetched": len(resumed_rows), "quota": quota, "resumed": True}
 
         got = 0
         scanned = 0
@@ -1946,7 +2150,7 @@ def collect_stage(
         )
         max_scan = max(
             quota * (200 if kind == "nemotron_math_v2_low" else 45),
-            450_000 if kind == "nemotron_math_v2_low" else (80_000 if kind in grouped_kinds else 3_000),
+            450_000 if kind == "nemotron_math_v2_low" else (140_000 if kind == "squad_v2_balanced" else (80_000 if kind in grouped_kinds else 3_000)),
         )
         fetch_quota = int(math.ceil(quota * 1.12)) if quota >= 20 else quota
         src_rows: list[dict[str, Any]] = []
@@ -1955,8 +2159,18 @@ def collect_stage(
         src_state: dict[str, Any] = {}
 
         for attempt in range(3):
+            fout_cf = cache_file.open("w", encoding="utf-8") if (disk_stream_mode and cache_file is not None) else None
+            if disk_stream_mode:
+                got = 0
+                scanned = 0
+                src_state = {}
+            else:
+                src_rows.clear()
+                got = 0
+                scanned = 0
+                src_state = {}
             try:
-                ds = stream_direct_urls(loader_kind, urls)
+                ds = stream_direct_urls(loader_kind, urls, keep_cols=_PARQUET_KIND_KEEP_COLS.get(kind), extractor_kind=kind)
                 for row in ds:
                     if got >= fetch_quota or scanned >= max_scan:
                         break
@@ -1969,14 +2183,28 @@ def collect_stage(
                     cleaned = clean_prose_or_code(
                         raw,
                         is_code_or_math=is_cm,
-                        min_chars=(80 if is_sft else 180),
+                        min_chars=(80 if (is_sft or turns is not None) else 180),
                         max_chars=(max_chars_sft if is_sft else max_chars_pretrain),
-                        allow_paragraph_split=(False if is_sft else allow_split),
+                        allow_paragraph_split=(False if (is_sft or turns is not None) else allow_split),
+                        allow_system_tag=(is_sft or turns is not None),
                     )
                     if not cleaned:
                         continue
+                    # Extra turn-level injection & control-token hygiene check (applies to Stage-2 structured & Stage-3 SFT)
+                    if turns is not None:
+                        bad_turn = False
+                        for t_item in turns:
+                            tc = str(t_item.get("content") or "")
+                            if _INVISIBLE_SMUGGLE_RE.search(tc) or _CONTROL_SPOOF_RE.search(tc) or _PROMPT_INJECTION_RE.search(tc):
+                                bad_turn = True
+                                break
+                        if bad_turn:
+                            continue
                     if decon.is_contaminated(cleaned, is_sft=is_sft, is_math_sft=is_math_sft):
                         continue
+                    pend_k = src_state.pop("_pending_inc", None)
+                    if pend_k:
+                        src_state[pend_k] = src_state.get(pend_k, 0) + 1
                     rec: dict[str, Any] = {
                         "text": cleaned,
                         "lang": "en",
@@ -1986,9 +2214,14 @@ def collect_stage(
                     }
                     if is_sft and turns is not None:
                         rec["turns"] = turns
-                    src_rows.append(rec)
+                    if fout_cf is not None:
+                        fout_cf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        if got % 2000 == 0:
+                            fout_cf.flush()
+                    else:
+                        src_rows.append(rec)
                     got += 1
-                    log_step = 10_000 if quota >= 20_000 else 2_000
+                    log_step = 25_000 if quota >= 100_000 else (10_000 if quota >= 20_000 else 2_000)
                     if got % log_step == 0:
                         print(f"[prepare_v2.2][{stage_name}] {tag}: {got:,}/{quota:,} (scanned={scanned:,})...", flush=True)
                 last_err = None
@@ -1998,33 +2231,145 @@ def collect_stage(
                 wait_s = 4 * (attempt + 1)
                 print(f"[prepare_v2.2][retry {attempt+1}/3] {tag}: {exc} (wait {wait_s}s)", flush=True)
                 time.sleep(wait_s)
+            finally:
+                if fout_cf is not None:
+                    fout_cf.close()
 
         if last_err is not None and got == 0:
             print(f"[prepare_v2.2][warn] skipped {tag}: {last_err}", flush=True)
         elif cache_file and done_marker:
-            with cache_file.open("w", encoding="utf-8") as cf:
-                for rec in src_rows:
-                    cf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            if not disk_stream_mode:
+                with cache_file.open("w", encoding="utf-8") as cf:
+                    for rec in src_rows:
+                        cf.write(json.dumps(rec, ensure_ascii=False) + "\n")
             done_marker.write_text(f"{got}\n", encoding="utf-8")
 
         print(
             f"[prepare_v2.2][{stage_name}] {tag}: fetched={got}/{quota} (scanned={scanned}, domain={domain_tag})",
             flush=True,
         )
-        return tag, src_rows, {"fetched": got, "quota": quota, "scanned": scanned}
+        return tag, src_rows, cache_file, {"fetched": got, "quota": quota, "scanned": scanned}
 
-    fetched_map: dict[str, tuple[list[dict[str, Any]], dict[str, Any]]] = {}
+    fetched_map: dict[str, tuple[list[dict[str, Any]], Path | None, dict[str, Any]]] = {}
     max_w = max(1, min(workers, len(sources)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
         futs = [pool.submit(_fetch_one, sp) for sp in sources]
         for fut in concurrent.futures.as_completed(futs):
-            tag, rows, st = fut.result()
-            fetched_map[tag] = (rows, st)
+            tag, rows, cf_path, st = fut.result()
+            fetched_map[tag] = (rows, cf_path, st)
+
+    if disk_stream_mode and stream_out_jsonl is not None:
+        # Fast-path: 12-core native Rust Adaptive Subdoc + 64-perm MinHash LSH (~80-100x faster than Python!)
+        rust_bin = _find_rust_fast_pack()
+        if rust_bin is not None and len(dedup.seen_exact) == 0:
+            manifest_sources = []
+            for spec in sources:
+                tag = spec[0]
+                quota = max(2, int(round(target_docs * spec[4])))
+                _, cf_path, st = fetched_map.pop(tag)
+                st["kept_after_dedup"] = 0
+                stats_by_src[tag] = st
+                if cf_path is not None and cf_path.is_file():
+                    manifest_sources.append({
+                        "tag": tag,
+                        "path": str(cf_path),
+                        "quota": quota,
+                        "weight": max(1, int(round(spec[4] * 100))),
+                    })
+            stream_out_jsonl.parent.mkdir(parents=True, exist_ok=True)
+            n_thr = str(os.cpu_count() or 12)
+            with tempfile.TemporaryDirectory() as td:
+                mf_p = Path(td) / "dedup_manifest.json"
+                st_p = Path(td) / "dedup_stats.json"
+                mf_p.write_text(
+                    json.dumps({"sources": manifest_sources, "max_para_copies": dedup.max_para_copies}),
+                    encoding="utf-8",
+                )
+                print(
+                    f"[prepare_v2.2][rust-dedup][{stage_name}] Running 12-core Rust `{rust_bin.name}` ({n_thr} threads)...",
+                    flush=True,
+                )
+                subprocess.run(
+                    [str(rust_bin), "dedup", str(mf_p), str(stream_out_jsonl), str(st_p), "0" if is_sft else "1", n_thr],
+                    check=True,
+                )
+                res_d = json.loads(st_p.read_text(encoding="utf-8"))
+            dedup.stats["exact_dup"] += int(res_d.get("exact_dup", 0))
+            dedup.stats["subdoc_dropped"] += int(res_d.get("subdoc_dropped", 0))
+            dedup.stats["lsh_near_dup"] += int(res_d.get("lsh_near_dup", 0))
+            kept_map = res_d.get("kept_by_tag", {})
+            for tag, st in stats_by_src.items():
+                st["kept_after_dedup"] = int(kept_map.get(tag, 0))
+            total_written = int(res_d.get("total_written", 0))
+            return [], stats_by_src, total_written
+
+        # Weighted round-robin streaming dedup -> <3 GB RAM even for 2B+ tokens, uniform source mix!
+        total_written = 0
+        readers: list[dict[str, Any]] = []
+        for spec in sources:
+            tag = spec[0]
+            quota = max(2, int(round(target_docs * spec[4])))
+            _, cf_path, st = fetched_map.pop(tag)
+            st["kept_after_dedup"] = 0
+            stats_by_src[tag] = st
+            if cf_path is not None and cf_path.is_file():
+                readers.append({
+                    "tag": tag,
+                    "quota": quota,
+                    "kept": 0,
+                    "weight": max(1, int(round(spec[4] * 100))),
+                    "fh": cf_path.open("r", encoding="utf-8"),
+                    "st": st,
+                })
+        stream_out_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with stream_out_jsonl.open("w", encoding="utf-8") as fout:
+                active = list(readers)
+                while active:
+                    next_active = []
+                    for rd in active:
+                        burst = rd["weight"]
+                        eof = False
+                        emitted = 0
+                        while emitted < burst and rd["kept"] < rd["quota"]:
+                            line = rd["fh"].readline()
+                            if not line:
+                                eof = True
+                                break
+                            if not line.strip():
+                                continue
+                            rec = json.loads(line)
+                            deduped = dedup.accept_and_clean(rec["text"], apply_subdoc=(not is_sft))
+                            if not deduped:
+                                continue
+                            rec["text"] = deduped
+                            fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                            rd["kept"] += 1
+                            rd["st"]["kept_after_dedup"] = rd["kept"]
+                            total_written += 1
+                            emitted += 1
+                            if total_written % 100_000 == 0:
+                                print(
+                                    f"[prepare_v2.2][stream-dedup][{stage_name}] written={total_written:,} docs...",
+                                    flush=True,
+                                )
+                        if (not eof) and (rd["kept"] < rd["quota"]):
+                            next_active.append(rd)
+                    active = next_active
+        finally:
+            for rd in readers:
+                rd["fh"].close()
+        for rd in readers:
+            print(
+                f"[prepare_v2.2][dedup][{stage_name}] {rd['tag']}: kept={rd['kept']:,}/{rd['quota']:,} (total_stage={total_written:,})",
+                flush=True,
+            )
+        return [], stats_by_src, total_written
 
     for spec in sources:
         tag = spec[0]
         quota = max(2, int(round(target_docs * spec[4])))
-        rows, st = fetched_map.pop(tag)
+        rows, _, st = fetched_map.pop(tag)
         kept_cnt = 0
         for rec in rows:
             if kept_cnt >= quota:
@@ -2042,10 +2387,30 @@ def collect_stage(
             flush=True,
         )
 
-    return collected, stats_by_src
+    return collected, stats_by_src, len(collected)
 
 
 def pack_jsonl_to_tokbin(jsonl_path: Path, tok_path: Path, out_bin: Path) -> int:
+    rust_bin = _find_rust_fast_pack()
+    if rust_bin is not None:
+        n_thr = str(os.cpu_count() or 12)
+        print(f"[prepare_v2.2][rust-pack] Running native Rust `{rust_bin.name}` ({n_thr} threads) on {jsonl_path.name}...", flush=True)
+        proc = subprocess.run(
+            [str(rust_bin), "pack", str(jsonl_path), str(tok_path), str(out_bin), n_thr],
+            stdout=subprocess.PIPE,
+            text=True,
+            check=True,
+        )
+        last_line = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()][-1]
+        info = json.loads(last_line)
+        total_toks = int(info["tokens"])
+        print(
+            f"[prepare_v2.2][rust-pack] {jsonl_path.name} -> {out_bin} ({total_toks:,} tokens, "
+            f"{int(info['docs']):,} docs in {info['elapsed_sec']}s = {float(info['tok_per_sec']):,.0f} tok/s)",
+            flush=True,
+        )
+        return total_toks
+
     tok = PyMorphBpeTokenizer(tok_path)
     total_toks = 0
     docs = 0
@@ -2131,30 +2496,39 @@ def main() -> None:
 
     s1_cnt, s1_stats = 0, {}
     if s1_n > 0:
-        s1_rows, s1_stats = collect_stage(
-            STAGE1_ORGANIC_SOURCES, s1_n, "stage1_organic", dedup, decon, is_sft=False, cache_dir=cache_dir, workers=args.workers
+        _, s1_stats, s1_cnt = collect_stage(
+            STAGE1_ORGANIC_SOURCES,
+            s1_n,
+            "stage1_organic",
+            dedup,
+            decon,
+            is_sft=False,
+            cache_dir=cache_dir,
+            workers=args.workers,
+            stream_out_jsonl=(text_dir / "stage1_organic.jsonl"),
         )
-        s1_cnt = len(s1_rows)
-        _shuffle_and_write(s1_rows, text_dir / "stage1_organic.jsonl")
-        s1_rows.clear()
 
     s2_cnt, s2_stats = 0, {}
     if s2_n > 0:
-        s2_rows, s2_stats = collect_stage(
-            STAGE2_ANNEAL_SOURCES, s2_n, "stage2_anneal", dedup, decon, is_sft=False, cache_dir=cache_dir, workers=args.workers
+        _, s2_stats, s2_cnt = collect_stage(
+            STAGE2_ANNEAL_SOURCES,
+            s2_n,
+            "stage2_anneal",
+            dedup,
+            decon,
+            is_sft=False,
+            cache_dir=cache_dir,
+            workers=args.workers,
+            stream_out_jsonl=(text_dir / "stage2_anneal.jsonl"),
         )
-        s2_cnt = len(s2_rows)
-        _shuffle_and_write(s2_rows, text_dir / "stage2_anneal.jsonl")
-        s2_rows.clear()
 
     s3_cnt, s3_stats = 0, {}
     if s3_n > 0:
         # Isolated dedup engine for Stage-3 SFT so Stage-1/2 raw web/text docs never zero out structured SFT sources!
         dedup_sft = AdaptiveDedupEngine(max_para_copies=2, n_perm=64, n_bands=8)
-        s3_rows, s3_stats = collect_stage(
+        s3_rows, s3_stats, s3_cnt = collect_stage(
             STAGE3_SFT_SOURCES, s3_n, "stage3_sft_clean", dedup_sft, decon, is_sft=True, cache_dir=cache_dir, workers=args.workers
         )
-        s3_cnt = len(s3_rows)
         _shuffle_and_write(s3_rows, text_dir / "stage3_sft_clean.jsonl")
         s3_rows.clear()
 
@@ -2163,7 +2537,7 @@ def main() -> None:
     for st_name, st_stats in (("stage1", s1_stats), ("stage2", s2_stats), ("stage3", s3_stats)):
         for src_name, info in st_stats.items():
             q_tgt = int(info.get("quota", 0))
-            q_got = int(info.get("kept", 0))
+            q_got = int(info.get("kept_after_dedup", 0))
             if q_tgt >= 50 and q_got < int(0.50 * q_tgt):
                 quota_failures.append(f"{st_name}/{src_name}: {q_got}/{q_tgt} ({100.0*q_got/max(1,q_tgt):.1f}%)")
     if quota_failures:

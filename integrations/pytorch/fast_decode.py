@@ -40,6 +40,21 @@ class StaticConsiderDecoder:
     ) -> None:
         self.model = model.eval()
         self.cfg = model.config
+        if (
+            getattr(self.cfg, "use_value_residual", False)
+            or getattr(self.cfg, "use_ssmax", False)
+            or getattr(self.cfg, "use_dory_elr", False)
+            or int(getattr(self.cfg, "core_loops", 1)) > 1
+            or (
+                float(getattr(self.cfg, "rope_theta_local", 0.0)) > 0.0
+                and abs(float(self.cfg.rope_theta_local) - float(self.cfg.rope_theta)) > 1e-3
+            )
+        ):
+            raise NotImplementedError(
+                "StaticConsiderDecoder (fast_decode.py) only supports legacy 1-loop V7/V8/V9 configs "
+                "(missing V0 Value Residual, SSMax, split SWA rope_theta_local, and Dory K>=2). "
+                "Use native `llama.cpp-consider` GGUF or `ConsiderForOmniLM.forward(use_cache=True)` for v10-final."
+            )
         self.device = device
         self.dtype = dtype
         self.max_seq = int(max_seq)
@@ -145,9 +160,16 @@ class StaticConsiderDecoder:
                 x = x + blk.reslorb_up(F.silu(blk.reslorb_down(x_rms)))
 
             h_norm = blk.norm1(x)
-            q = blk.w_q(h_norm).view(1, t_len, self.num_heads, self.head_dim).transpose(1, 2)
-            k = blk.w_k(h_norm).view(1, t_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
-            v = blk.w_v(h_norm).view(1, t_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            if blk.w_qkv is not None:
+                qkv = blk.w_qkv(h_norm)
+                ql, kl, vl = qkv.split((self.cfg.d_model, blk.kv_dim, blk.kv_dim), dim=-1)
+                q = ql.view(1, t_len, self.num_heads, self.head_dim).transpose(1, 2)
+                k = kl.view(1, t_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+                v = vl.view(1, t_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            else:
+                q = blk.w_q(h_norm).view(1, t_len, self.num_heads, self.head_dim).transpose(1, 2)
+                k = blk.w_k(h_norm).view(1, t_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+                v = blk.w_v(h_norm).view(1, t_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
             if blk.q_norm is not None:
                 q = blk.q_norm(q)
             if blk.k_norm is not None:
@@ -192,7 +214,12 @@ class StaticConsiderDecoder:
                 xm_rms = x * torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6).to(self.dtype)
                 x = x + blk.reslorb_ffn_up(F.silu(blk.reslorb_ffn_down(xm_rms)))
             f_in = blk.norm2(x)
-            f_out = blk.ffn_down(F.silu(blk.ffn_gate(f_in)) * blk.ffn_up(f_in))
+            if blk.ffn_gate_up is not None:
+                g_u = blk.ffn_gate_up(f_in)
+                fg, fu = g_u.chunk(2, dim=-1)
+                f_out = blk.ffn_down(F.silu(fg) * fu)
+            else:
+                f_out = blk.ffn_down(F.silu(blk.ffn_gate(f_in)) * blk.ffn_up(f_in))
             if blk.post_norm2 is not None:
                 f_out = blk.post_norm2(f_out)
             x = x + f_out
